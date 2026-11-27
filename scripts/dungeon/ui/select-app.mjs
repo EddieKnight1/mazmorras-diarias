@@ -1,0 +1,239 @@
+// Ventana de selección de mazmorra (v0.6.0): unirse a una sala, crear una o gestionar la propia.
+// Lo que muestra sale del ajuste de mundo (solo lectura); las acciones son peticiones al ejecutor. La comprobación de
+// requisitos del cliente es solo para la interfaz: la que decide es la del ejecutor.
+
+import { PHASE, MEMBER, todayUtc, membershipOf, playedToday, dailyCfg } from "../state.mjs";
+import { CODES } from "../net.mjs";
+
+const { ApplicationV2 } = foundry.applications.api;
+
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// v0.6.0.2: la dificultad de la sala desplaza la de cada región del mapa.
+const OFFSET_ES = ["un nivel menos que el mapa", "como el mapa", "un nivel más que el mapa", "dos niveles más que el mapa"];
+
+const PHASE_ES = {
+  [PHASE.LOBBY]: "sala abierta", [PHASE.CREATING]: "creando la mazmorra", [PHASE.STARTING]: "entrando",
+  [PHASE.RUNNING]: "en juego", [PHASE.REWARDING]: "terminando", [PHASE.CLEANING]: "cerrando"
+};
+
+export class DungeonSelectApp extends ApplicationV2 {
+  static ctx = null; // { core, store, net } (lo fija index.mjs)
+  static flee = null; // v0.6.2: flujo de huida del cliente (lo fija index.mjs)
+  static #instance = null;
+
+  static DEFAULT_OPTIONS = {
+    id: "mazmorra-dg-select",
+    classes: ["mazmorra-dg"],
+    tag: "div",
+    window: { title: "Mazmorra diaria", icon: "fa-solid fa-dungeon", resizable: false },
+    position: { width: 540, height: "auto" },
+    actions: {
+      create: DungeonSelectApp.#onCreate,
+      join: DungeonSelectApp.#onJoin,
+      leave: DungeonSelectApp.#onLeave,
+      cancel: DungeonSelectApp.#onCancel,
+      start: DungeonSelectApp.#onStart,
+      flee: DungeonSelectApp.#onFlee,
+      kick: DungeonSelectApp.#onKick,
+      refresh: DungeonSelectApp.#onRefresh
+    }
+  };
+
+  static open() {
+    this.#instance ??= new DungeonSelectApp();
+    this.#instance.serverProblems = null;
+    this.#instance.message = null;
+    this.#instance.render({ force: true });
+    this.#instance.check();
+    return this.#instance;
+  }
+
+  /** Repinta si está abierta (cambio del estado). */
+  static refresh() {
+    const app = this.#instance;
+    if (!app?.rendered) return;
+    // v0.6.0.5: si la sala del jugador pasa a la mazmorra (deja de estar en LOBBY), la ventana se cierra sola.
+    const { core, store } = this.ctx;
+    const phase = membershipOf(store.get(), core.game().user.id)?.run.phase ?? null;
+    if (app.lastPhase === PHASE.LOBBY && phase && phase !== PHASE.LOBBY) { app.close(); return; }
+    app.render();
+  }
+
+  /** v0.6.0.5: cierra la ventana (al llevar al jugador a la instancia). */
+  static closeIfOpen() {
+    if (this.#instance?.rendered) this.#instance.close();
+  }
+
+  lastPhase = null; // fase de la partida del jugador en el último pintado
+
+  serverProblems = null; // null = sin respuesta aún; [] = cumple
+  message = null; // { level, text }
+  pending = false;
+
+  get ctx() { return DungeonSelectApp.ctx; }
+
+  async check() {
+    try {
+      const r = await this.ctx.net.request("dg.check");
+      this.serverProblems = r.problems ?? [];
+    } catch (err) {
+      this.serverProblems = null;
+      this.message = { level: "error", text: err.message };
+    }
+    if (this.rendered) this.render();
+  }
+
+  async #send(type, data, okText) {
+    if (this.pending) return;
+    this.pending = true;
+    this.message = null;
+    this.render();
+    try {
+      await this.ctx.net.request(type, data);
+      if (okText) this.message = { level: "info", text: okText };
+    } catch (err) {
+      this.message = { level: "error", text: err.message };
+      if (err.code === "room-started" || err.code === "room-full") this.message.text += " Elige otra sala.";
+    } finally {
+      this.pending = false;
+      this.render();
+    }
+  }
+
+  static #onCreate() {
+    const root = this.element;
+    const data = {
+      difficulty: root.querySelector("[name=difficulty]")?.value ?? "auto",
+      template: root.querySelector("[name=template]")?.value ?? "random",
+      mode: root.querySelector("[name=mode]")?.value ?? "solo"
+    };
+    return this.#send("dg.create", data, "Sala creada.");
+  }
+  static #onJoin(event, target) { return this.#send("dg.join", { runId: target.dataset.run }, "Te has unido a la sala."); }
+  static #onLeave(event, target) { return this.#send("dg.leave", { runId: target.dataset.run }, "Has salido de la sala."); }
+  static #onCancel(event, target) { return this.#send("dg.cancel", { runId: target.dataset.run }, "Sala cancelada."); }
+  static #onStart(event, target) { return this.#send("dg.start", { runId: target.dataset.run }, "Iniciando…"); }
+  // v0.6.2: huir (confirmación y petición en fleeFlow) y expulsar de la sala (creador, solo en LOBBY).
+  static async #onFlee() { await DungeonSelectApp.flee?.(); this.render(); }
+  static #onKick(event, target) { return this.#send("dg.kick", { runId: target.dataset.run, userId: target.dataset.user }, "Jugador fuera de la sala."); }
+  static #onRefresh() { this.message = null; this.check(); this.render(); }
+
+  async _renderHTML() {
+    return this.#html();
+  }
+
+  _replaceHTML(result, content) {
+    content.innerHTML = result;
+  }
+
+  #html() {
+    const { core, store } = this.ctx;
+    const g = core.game();
+    const s = store.get();
+    const me = g.user;
+    const ex = core.designatedExecutor();
+    const parts = [];
+    parts.push(`<p class="dg-status">GM-Servidor: ${ex?.active ? `<span class="ok">conectado</span>` : `<span class="bad">no conectado</span>`} · Día ${todayUtc()} (${dailyCfg.tz})${dailyCfg.perDay ? ` · ${dailyCfg.perDay} partida(s) por ${dailyCfg.by === "actor" ? "personaje" : "jugador"}` : " · sin límite diario"}</p>`);
+    if (this.message) parts.push(`<p class="dg-msg dg-${esc(this.message.level)}">${esc(this.message.text)}</p>`);
+
+    const mine = membershipOf(s, me.id);
+    this.lastPhase = mine?.run.phase ?? null;
+    if (mine?.run.phase === PHASE.LOBBY) parts.push(this.#roomHtml(mine.run, s));
+    else if (mine) {
+      const canFlee = mine.member.status === MEMBER.ARRIVED && (mine.run.phase === PHASE.STARTING || mine.run.phase === PHASE.RUNNING);
+      const flee = canFlee ? `<p class="dg-hint">Huir gasta la partida de hoy y no recibes recompensas. En combate, solo en tu turno; necesitas al menos 1 PG y poder moverte.</p>
+        <div class="dg-buttons"><button type="button" data-action="flee"${this.pending ? " disabled" : ""}><i class="fa-solid fa-person-running"></i> Huir de la mazmorra</button></div>` : "";
+      parts.push(`<section><h3>Tienes una mazmorra en curso</h3><p>Estado: <b>${esc(PHASE_ES[mine.run.phase] ?? mine.run.phase)}</b>.</p>${flee}</section>`);
+    } else {
+      const problems = this.#clientProblems(s);
+      const server = this.serverProblems ?? [];
+      const all = [...new Set([...problems, ...server])];
+      if (all.length) {
+        parts.push(`<section><h3>No puedes entrar ahora</h3><ul>${all.map((c) => `<li>${esc(CODES[c] ?? c)}</li>`).join("")}</ul></section>`);
+      } else {
+        parts.push(this.#joinHtml(s));
+        parts.push(this.#createHtml(s));
+      }
+    }
+    parts.push(`<footer class="dg-footer"><button type="button" data-action="refresh"><i class="fa-solid fa-rotate"></i> Actualizar</button></footer>`);
+    return `<div class="dg-body${this.pending ? " dg-pending" : ""}">${parts.join("")}</div>`;
+  }
+
+  #lobbyGraceMs() {
+    const { core } = this.ctx;
+    try { return Math.max(5, Number(core.game().settings.get(core.MOD, "dgGraceLobbySec")) || 120) * 1000; } catch (err) { return 120000; }
+  }
+
+  #clientProblems(s) {
+    const me = this.ctx.core.game().user;
+    const out = [];
+    if (!me.character) out.push("no-actor");
+    else if (me.character.type !== "character") out.push("bad-actor");
+    if (playedToday(s, me.id, todayUtc(), me.character?.id ?? null)) out.push("played-today");
+    return out;
+  }
+
+  #templateName(s, run) {
+    if (run.template === "random") return "Aleatorio";
+    return s.templates.find((t) => t.id === run.template)?.name ?? "(no disponible)";
+  }
+
+  #diffName(run) {
+    return run.difficulty === "auto" ? "Automático" : this.ctx.core.DIFF_LABELS[run.difficulty] ?? run.difficulty;
+  }
+
+  #roomHtml(run, s) {
+    const g = this.ctx.core.game();
+    const isCreator = run.creatorId === g.user.id;
+    const rows = [...run.members].sort((a, b) => a.order - b.order).map((m) => {
+      const u = g.users.get(m.userId);
+      const a = g.actors.get(m.actorId);
+      // v0.6.2: desconectado con la gracia que le queda; el creador puede sacar a los demás de la sala.
+      const left = m.offlineSince ? Math.max(0, Math.ceil((m.offlineSince + this.#lobbyGraceMs() - Date.now()) / 1000)) : null;
+      const off = u?.active ? "" : ` <i>(desconectado${left !== null ? `: sale en ${left} s` : ""})</i>`;
+      const kick = isCreator && m.userId !== run.creatorId
+        ? ` <button type="button" class="dg-kick" data-action="kick" data-run="${esc(run.id)}" data-user="${esc(m.userId)}"${this.pending ? " disabled" : ""}>Expulsar</button>` : "";
+      return `<li>${m.order}. <b>${esc(u?.name ?? "?")}</b> – ${esc(a?.name ?? "?")}${m.userId === run.creatorId ? " (creador)" : ""}${off}${kick}</li>`;
+    }).join("");
+    const btns = isCreator
+      ? `<button type="button" class="dg-primary" data-action="start" data-run="${esc(run.id)}"${this.pending ? " disabled" : ""}><i class="fa-solid fa-play"></i> INICIAR</button>
+         <button type="button" data-action="cancel" data-run="${esc(run.id)}"${this.pending ? " disabled" : ""}>Cancelar sala</button>`
+      : `<button type="button" data-action="leave" data-run="${esc(run.id)}"${this.pending ? " disabled" : ""}>Salir de la sala</button>`;
+    return `<section><h3>Tu sala</h3>
+      <p>Dificultad: <b>${esc(this.#diffName(run))}</b> · Mapa: <b>${esc(this.#templateName(s, run))}</b> · Modo: <b>${run.mode === "solo" ? "SOLO" : `con amigos (${run.members.length}/${run.maxPlayers})`}</b></p>
+      <ul class="dg-members">${rows}</ul>
+      <p class="dg-hint">${isCreator ? "Pulsa INICIAR cuando quieras (funciona aunque no se haya unido nadie)." : "Espera a que el creador pulse INICIAR. Puedes salir sin gastar la partida."} Puedes cerrar esta ventana: la sala sigue abierta.</p>
+      <div class="dg-buttons">${btns}</div></section>`;
+  }
+
+  #joinHtml(s) {
+    const g = this.ctx.core.game();
+    const rooms = Object.values(s.runs).filter((r) => r.phase === PHASE.LOBBY && r.mode === "group")
+      .sort((a, b) => (a.at?.created ?? 0) - (b.at?.created ?? 0));
+    const body = rooms.length ? rooms.map((r) => {
+      const full = r.members.length >= r.maxPlayers;
+      return `<tr><td>${esc(g.users.get(r.creatorId)?.name ?? "?")}</td><td>${esc(this.#diffName(r))}</td><td>${esc(this.#templateName(s, r))}</td>
+        <td>${r.members.length}/${r.maxPlayers}</td>
+        <td><button type="button" data-action="join" data-run="${esc(r.id)}"${full || this.pending ? " disabled" : ""}>${full ? "Llena" : "Unirse"}</button></td></tr>`;
+    }).join("") : `<tr><td colspan="5" class="dg-empty">No hay salas abiertas.</td></tr>`;
+    return `<section><h3>A. Unirse</h3><table class="dg-table"><thead><tr><th>Creador</th><th>Dificultad</th><th>Mapa</th><th>Plazas</th><th></th></tr></thead><tbody>${body}</tbody></table></section>`;
+  }
+
+  #createHtml(s) {
+    const { core } = this.ctx;
+    const valid = s.templates.filter((t) => t.valid);
+    if (!valid.length) return `<section><h3>B. Crear</h3><p>${esc(CODES["no-templates"])}</p></section>`;
+    const max = Math.max(2, Number(core.game().settings.get(core.MOD, "dgMaxPlayers")) || 5);
+    const diffs = [`<option value="auto">Automático (según el nivel del grupo)</option>`,
+      ...core.DIFF_LABELS.map((l, i) => `<option value="${i}">${esc(l)} (${OFFSET_ES[i]})</option>`)].join("");
+    const maps = [`<option value="random">Aleatorio</option>`, ...valid.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`)].join("");
+    return `<section><h3>B. Crear</h3>
+      <div class="form-group"><label>Dificultad</label><select name="difficulty">${diffs}</select></div>
+      <div class="form-group"><label>Mapa</label><select name="template">${maps}</select></div>
+      <div class="form-group"><label>Modo</label><select name="mode"><option value="solo">SOLO</option><option value="group">Con amigos (hasta ${max})</option></select></div>
+      <div class="dg-buttons"><button type="button" class="dg-primary" data-action="create"${this.pending ? " disabled" : ""}><i class="fa-solid fa-door-open"></i> Crear sala</button></div></section>`;
+  }
+}
+
+export { MEMBER };

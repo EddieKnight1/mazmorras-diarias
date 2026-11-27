@@ -1,0 +1,5 @@
+node_modules/
+*.zip
+release-notes.md
+integration.log
+.DS_Store

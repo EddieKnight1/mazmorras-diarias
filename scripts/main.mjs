@@ -1,0 +1,5446 @@
+// Mazmorras diarias (mazmorras-diarias) v1.0.0 — antes "mazmorra-poc-vision" (PoC 2 a 6 y v0.7.0).
+// v1.0.0: nuevo id del módulo y migración de los datos del antiguo (scripts/migrate.mjs); Mella en todos los turnos
+//         (registro de la economía completo); hostil vivo marcado como derrotado → juega; desempate de iniciativa entre
+//         criaturas del mismo actor (no se agrupan); modo de ataque automático sin ventana (cuerpo a cuerpo / lanzada /
+//         mano torpe); movimiento del turno; partidas diarias configurables; derrota tras las salvaciones (opcional).
+// v0.7.0: integración con Midi-QOL con el plan B del módulo (scripts/combat/): la IA ataca con
+//         MidiQOL.completeActivityUse (reacciones de los jugadores, crítico, daño, efectos) y el módulo no aplica el
+//         daño que ya resuelve Midi; sin Midi, todo como antes. Además, en los dos modos: economía de acciones de los
+//         PJ, maestrías de arma, daño directo, puertas que abren los hostiles, acercarse cuando no hay camino hasta el
+//         objetivo, luces (activación por oscuridad, oscuridad mágica, conos), efectos secundarios de los ataques de los
+//         hostiles y avisos de mapa (niveles). Plan B: daño extra ligado al ataque (Hex), curación a aliados y efectos
+//         de los conjuros de salvación sin daño (Expulsar muertos vivientes).
+// v0.6.2: clave del turno sin el índice (salidas de PJ en combate sin repetir el turno de la IA). Las salidas viven en
+//         scripts/dungeon/ (exits.mjs, flee-item.mjs, executor.mjs).
+// v0.6.0.7: herramientas de GM con varias partidas: ventana para elegir sobre cuál actuar (antes fallaban sin avisar);
+//         los errores de las macros se muestran en pantalla.
+// v0.6.0.6 (decisiones del 17/10/2026): al recuperar la consciencia se quita también Derribado y el chat avisa de que
+//         levantarse cuesta la mitad de la velocidad; abortar (GM) no gasta la partida; dg-exit anota la escena de retorno.
+// v0.6.0.5: PJ a 0 PG = Inconsciente (estado puesto y quitado por el módulo) y no puede moverse; un PJ caído no dispara
+//         encuentros (tras una derrota no se volvía a crear el combate); la ventana de la mazmorra se cierra al empezar.
+// v0.6.0.4: muerte de todo el grupo (adelantada de la v0.6.2): ningún PJ en pie con hostiles vivos → mazmorra perdida,
+//         salida de todos (gasta), restauración, vuelta a la escena de retorno y borrado de la instancia.
+// v0.6.0.3: salvaciones contra la muerte automáticas (PJ a 0 PG en su turno; fallos por daño a 0 PG; muerte con 3
+//         fallos o daño masivo; estable con 3 éxitos); el Escondido termina con cualquier conjuro (también los de
+//         salvación, como Llama sagrada) y se quita al entrar en una instancia.
+// v0.6.0.2 (decisiones del 15/10/2026): las regiones se llaman Encuentro-<ID>-<dificultad 0–3>-<tipo de mapa 1–5> y
+//         se pueblan siempre por su tipo (1 Mazmorra, 2 Cueva, 3 Edificio, 4 Ciudad, 5 Campo abierto); la dificultad de
+//         la sala desplaza la de cada región (Moderada = como el mapa); plantillas con regiones mal nombradas = inválidas.
+// v0.6.0.1: plantillas sin criaturas ni estilo = inválidas; mazmorra sin criaturas elegidas = se cierra sin gastar;
+//         escena de retorno al salir (ajuste: la escena desde la que entró, una escena fija o no mover).
+// v0.6.0 (PoC 6, primera parte): sala e instancia. El ciclo de partida vive en scripts/dungeon/ (ventana unirse/crear,
+//         sala virtual, bloqueo por usuario y límite diario, clonado con reescritura de UUID, tokens en INICIO con
+//         bloqueo y plazo de llegada, N mazmorras simultáneas, fin por encuentros resueltos, restauración con el archivo
+//         scripts/rules/restore-rules.js, limpieza y recuperación tras recarga). Aquí solo: objeto `core` para el ciclo,
+//         dificultad forzada en startEncounters, aviso de fin de combate, aviso de cambio de ejecutor y tokensOfActor
+//         limitado a la instancia mientras el PJ está dentro.
+// v0.5.1 (PoC 5, segunda parte): criaturas de varias casillas (camino y alcance con todas sus casillas) y apretarse
+//         (reglas 2024); Sigilo (Escondido: tirada del jugador, Percepción pasiva de los hostiles, fin al atacar, lanzar un
+//         conjuro, ser encontrado o moverse a la vista); crítico automático del jugador también en el diálogo de daño;
+//         sin combatientes duplicados (carrera visión / npc.start); C8 corregida; nota de M1.
+// v0.5.0 (PoC 5, decisiones del 13/10/2026): Hidden en combate = se retira su combatiente; move-false con reintento y
+//         diagnóstico; NPC sin objetivo visible va a la última posición donde vio a un PJ; hostiles de la región nunca
+//         vistos entran al combate (combatiente oculto) y acuden; ventaja/desventaja por estados 2024 (IA y jugadores,
+//         crítico automático a 5 ft, derribado se levanta, asustado no se acerca, la IA prefiere objetivos con ventaja);
+//         conjuros de salvación de los jugadores: el ejecutor tira la salvación y aplica el daño.
+//         Terminología: Hidden = token oculto por el GM (no participa); Escondido (Sigilo, v0.5.1); Invisible = estado.
+// v0.4.10: hostil oculto por el GM dentro de un combate: pasa sus turnos sin actuar y no cuenta para la victoria ni la XP.
+// v0.4.9: poblado: 3 huecos reservados y reparación de cobertura en un solo bucle con un tipo nuevo si hace falta.
+// v0.4.8: carrera al crear el combate (empezaba sin iniciativas); repetición de tipos solo entre regiones de distinta
+//         dificultad; tipo extra si la cobertura queda < 65 %; repoblar borra toda la reserva; llm.plan sin muertos.
+// v0.4.7: sorteo al azar entre las combinaciones válidas; composición por actor base; nueva reserva en cada partida;
+//         historial de tipos entre mazmorras y repetición máxima entre salas; cuerpo a cuerpo con un PJ adyacente;
+//         ventaja/desventaja del jugador en pc-attack.
+// v0.4.6: compendios traducidos (Babele): el catálogo identifica las criaturas por su nombre original en inglés y el
+//         multiataque se lee de la descripción original (flags.babele) o del texto traducido al español.
+// v0.4.5: estado Invisible 2024 en los ataques (ventaja del invisible, desventaja contra él, salvo que el otro lo vea),
+//         para la IA y para las tiradas de los jugadores (hook dnd5e.preRollAttack). npc.invisible no dispara combate.
+// v0.4.4: fin del combate (victoria: hostiles de la región a 0 PG; derrota: todos los PJ a 0 PG), XP acumulada en la escena,
+//         Invisible termina al atacar, dañar o lanzar un conjuro, y los jugadores pasan a la escena del combate.
+// v0.4.3: las preparaciones teletransportan (en v14 cambiar x/y es un movimiento y se para en los muros), daño ≤ 0
+//         ignorado, sin daño a hostiles ya derrotados, turnsTaken a 0 en la preparación y al entrar en combate.
+// v0.4.2: npc.setup arreglado (opciones reutilizadas), objetivos de varias casillas, posición real (_source), aviso si
+//         faltan los tokens de la PoC 3.
+// v0.4.1: correcciones de camino (límites del mapa, tokens ocultos, posiciones caducadas), diagnóstico de caminos,
+//         atajos de consola (poc, npc, enc, llm) y botones de exportar/borrar registro en los ajustes.
+// v0.4.0: reserva oculta por región, inicio al activar la escena, dificultad en el nombre, variedad, poblado por estilo,
+//         plan del LLM por región (rotación) y ataques a distancia + multiataque.
+// v0.3.0: presupuesto de encuentros por regiones "Encuentro-x" (reglas 2024) y LLM opcional con respaldo al motor básico.
+// - Solo ejecuta la cuenta GM fijada en el ajuste `executorUser` (patrón de la PoC 1).
+// - Visión con geometría propia sobre scene.walls / scene.lights / scene.tokens, sin canvas (PoC 2).
+//   v0.2.0: también dispara el encuentro un hostil que ve a un PJ sin ser visto (iniciativa con ventaja).
+// - IA de NPC (PoC 3): turno por eventos, objetivo = PJ visible más cercano (por camino), A* propio sobre la
+//   cuadrícula con los muros de movimiento, TokenDocument#move, ataque cuerpo a cuerpo con la actividad de dnd5e,
+//   daño aplicado con Actor#applyDamage. Vigilante: si un turno se cuelga o falla, se registra y se pasa el turno.
+// - Daño de los jugadores a los NPC: el ejecutor lo aplica si la última tirada de ataque contra ese objetivo impactó.
+// - Una cola por escena serializa las evaluaciones de visión; un turno de IA a la vez por combate.
+
+import { initDungeon } from "./dungeon/index.mjs";
+import { pcIsOut } from "./dungeon/state.mjs";
+import { initCombat } from "./combat/index.mjs";
+import { registerMigrationSetting, migrateClientSettings, migrateWorld, legacyActiveWarning, OLD_ID } from "./migrate.mjs";
+import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFormula, pushSteps, untiePlan } from "./combat/pure.mjs";
+
+const MOD = "mazmorras-diarias";
+const MAX_EVENTS = 4000;
+const VERSION = "1.0.0";
+
+const state = {
+  startedAt: Date.now(),
+  executor: false,
+  hud: null,
+  queues: new Map(),            // sceneId → { busy, pending }
+  lastPos: new Map(),           // tokenId → { x, y } último destino conocido (de updateToken.changes)
+  aiBusy: new Map(),            // combatId → clave del turno en curso
+  aiDone: new Set(),            // claves de turno ya jugadas
+  aiAbort: new Set(),           // claves de turno abortadas por el vigilante
+  aiDeadline: new Map(),        // combatId → { key, deadline }
+  pcAttacks: new Map(),         // `${activityUuid}|${targetUuid}` → { hit, crit, at, used, total, ac }
+  pcLastAttack: new Map(),      // v0.7.0: `${actorId}|${targetUuid}` → { id, hit, crit, at, actUuid } (daño extra ligado)
+  bonusUsed: new Set(),         // v0.7.0: `${activityUuid}|${idDelAtaque}` daños extra ya aplicados
+  usageSeen: new Set(),         // v0.7.0: mensajes de uso de salvaciones sin daño ya procesados
+  forceError: false,
+  forceHang: false,
+  forceMoveFail: 0,             // v0.5.0: nº de movimientos que se fuerzan a fallar (prueba del reintento)
+  saveSeen: new Set(),          // v0.5.0: mensajes de daño de conjuros de salvación ya procesados
+  lastSeen: new Map(),
+  stealthMoved: new Set(),      // v0.5.1: PJ Escondidos que se han movido (pierden el Escondido si un hostil los ve)
+  stealthChecked: new Set(),    // v0.5.1: `${pj}|${hostil}|${escondite}` ya comprobados con la Percepción pasiva
+  combatBusy: new Set(),        // v0.5.1: escenas con un combate creándose (evita combatientes duplicados)          // v0.5.0: tokenId del NPC → { c, r, pc, combat } última casilla donde vio a un PJ
+  counters: { evals: 0, combats: 0, adds: 0, mismatches: 0, canvasChecks: 0, errors: 0, coalesced: 0,
+    aiTurns: 0, aiAttacks: 0, aiHits: 0, aiWatchdog: 0, pcDamage: 0 },
+  last: null,
+  lastAi: null
+};
+
+const log = (...a) => console.log(`${MOD} |`, ...a);
+
+/* ======================= Constantes ======================= */
+
+const C = () => ({
+  SENSE: { NONE: 0, LIMITED: 10, NORMAL: 20, PROXIMITY: 30, DISTANCE: 40, ...(CONST.WALL_SENSE_TYPES ?? {}) },
+  DOOR: { NONE: 0, DOOR: 1, SECRET: 2, ...(CONST.WALL_DOOR_TYPES ?? {}) },
+  DOOR_STATE: { CLOSED: 0, OPEN: 1, LOCKED: 2, ...(CONST.WALL_DOOR_STATES ?? {}) },
+  DIR: { BOTH: 0, LEFT: 1, RIGHT: 2, ...(CONST.WALL_DIRECTIONS ?? {}) },
+  DIAG: { EQUIDISTANT: 0, EXACT: 1, APPROXIMATE: 2, RECTILINEAR: 3, ALTERNATING_1: 4, ALTERNATING_2: 5, ILLEGAL: 6, ...(CONST.GRID_DIAGONALS ?? {}) },
+  HOSTILE: CONST.TOKEN_DISPOSITIONS?.HOSTILE ?? -1,
+  FRIENDLY: CONST.TOKEN_DISPOSITIONS?.FRIENDLY ?? 1
+});
+
+/* ======================= Ejecutor ======================= */
+
+function designatedExecutor() {
+  const id = game.settings.get(MOD, "executorUser");
+  if (!id) return game.users.activeGM ?? null;
+  const u = game.users.get(id);
+  if (u?.active && u.isGM) return u;
+  return game.settings.get(MOD, "fallbackToActiveGM") ? game.users.activeGM ?? null : null;
+}
+
+function configuredExecutorName() {
+  const id = game.settings.get(MOD, "executorUser");
+  return id ? game.users.get(id)?.name ?? "(usuario borrado)" : null;
+}
+
+function isExecutor() {
+  return !!game.user?.isGM && designatedExecutor()?.id === game.user.id;
+}
+
+function refreshExecutor(initial = false) {
+  const now = isExecutor();
+  if (game.user.isGM && (initial || now !== state.executor)) {
+    log(`ejecutor: ${now ? "SÍ" : "no"} (designado = ${configuredExecutorName() ?? "auto"})`);
+    if (now) addEvent({ type: initial ? "executor-start" : "executor-acquired", user: game.user.name });
+    else if (state.executor) addEvent({ type: "executor-lost", user: game.user.name, newExecutor: designatedExecutor()?.name ?? null });
+  }
+  const became = now && !state.executor;
+  const lost = !now && state.executor;
+  state.executor = now;
+  renderHud();
+  if (became || lost) Hooks.callAll(`${MOD}.executor`, now); // v0.6.0: el ciclo de partida retoma o suelta lo pendiente
+  if (became) {
+    for (const c of game.combats) {
+      if (!c.getFlag(MOD, "encounter")) continue;
+      if (!c.started) armTimer(c.id, c.getFlag(MOD, "initDeadline") ?? Date.now());
+      else driveTurn(c, "executor-start");
+    }
+    for (const s of watchedScenes()) schedule(s, { kind: "executor-start" });
+    const active = game.scenes.active;
+    if (active?.getFlag(MOD, "encounters")?.pending || (active && !active.getFlag(MOD, "encounters"))) maybeStartEncounters(active, "arranque-ejecutor");
+  }
+}
+
+/* ======================= Registro persistido ======================= */
+
+let writeQueue = Promise.resolve();
+
+function addEvent(e) {
+  const entry = { t: Date.now(), iso: new Date().toISOString(), vis: document.visibilityState, ...e };
+  if (!isExecutor()) { log("(no ejecutor, no se guarda)", entry); return Promise.resolve(); }
+  writeQueue = writeQueue.then(async () => {
+    try {
+      const arr = foundry.utils.deepClone(game.settings.get(MOD, "events") ?? []);
+      arr.push(entry);
+      if (arr.length > MAX_EVENTS) arr.splice(0, arr.length - MAX_EVENTS);
+      await game.settings.set(MOD, "events", arr);
+    } catch (err) {
+      console.error(`${MOD} | no se pudo guardar el registro`, err);
+    }
+  });
+  return writeQueue;
+}
+
+/* ======================= Geometría (sin canvas) ======================= */
+
+function gridOf(scene) {
+  const size = scene.grid?.size ?? 100;
+  const distance = scene.grid?.distance ?? 5;
+  return { size, distance, pxPerUnit: size / distance };
+}
+
+// Posición del token. En updateToken el documento aún tiene la posición anterior: se usa la de `changes` durante
+// 3 s; después manda el documento (evita posiciones caducadas si un movimiento se detuvo o se corrigió).
+const POS_TTL_MS = 3000;
+function posOf(t) {
+  const p = state.lastPos.get(t.id);
+  if (p && Date.now() - (p.at ?? 0) < POS_TTL_MS) return { x: p.x, y: p.y };
+  // v0.4.2: en v14 los x/y preparados se animan durante el movimiento; la posición real está en _source.
+  return { x: t._source?.x ?? t.x, y: t._source?.y ?? t.y };
+}
+const rememberPos = (id, x, y) => state.lastPos.set(id, { x, y, at: Date.now() });
+
+function tokenCenter(t, scene) {
+  const { size } = gridOf(scene);
+  const p = posOf(t);
+  return { x: p.x + (t.width * size) / 2, y: p.y + (t.height * size) / 2 };
+}
+
+function targetPoints(t, scene) {
+  const { size } = gridOf(scene);
+  const c = tokenCenter(t, scene);
+  const dx = (t.width * size) / 4, dy = (t.height * size) / 4;
+  return [c, { x: c.x - dx, y: c.y - dy }, { x: c.x + dx, y: c.y - dy }, { x: c.x - dx, y: c.y + dy }, { x: c.x + dx, y: c.y + dy }];
+}
+
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const orient = (a, b, c) => (a.y - c.y) * (b.x - c.x) - (a.x - c.x) * (b.y - c.y);
+
+// Intersección del segmento p→q con el muro a→b. Devuelve t en (0, 1] o null. Tocar un extremo del muro cuenta.
+function segT(p, q, a, b) {
+  const rx = q.x - p.x, ry = q.y - p.y, sx = b.x - a.x, sy = b.y - a.y;
+  const den = rx * sy - ry * sx;
+  if (Math.abs(den) < 1e-9) return null;
+  const qpx = a.x - p.x, qpy = a.y - p.y;
+  const t = (qpx * sy - qpy * sx) / den;
+  const u = (qpx * ry - qpy * rx) / den;
+  const EPS = 1e-6;
+  if (t <= EPS || t > 1 + EPS || u < -EPS || u > 1 + EPS) return null;
+  return t;
+}
+
+function distToSegment(p, a, b) {
+  const vx = b.x - a.x, vy = b.y - a.y;
+  const len2 = vx * vx + vy * vy || 1;
+  const k = Math.max(0, Math.min(1, ((p.x - a.x) * vx + (p.y - a.y) * vy) / len2));
+  return Math.hypot(p.x - (a.x + k * vx), p.y - (a.y + k * vy));
+}
+
+function levelExcludes(w, levelId) {
+  const lv = w.levels;
+  return levelId && lv && (lv.size ?? lv.length ?? 0) > 0 && !(lv.has?.(levelId) ?? lv.includes?.(levelId));
+}
+
+/**
+ * ¿Hay muros (sense: "sight" | "light" | "move") entre origin y dest? Reglas de Foundry: NORMAL bloquea; LIMITED a
+ * partir del segundo; puertas abiertas no bloquean; un sentido; PROXIMITY / DISTANCE con umbral.
+ */
+function wallsBlock(scene, sense, origin, dest, levelId = null, walls = null) {
+  const K = C();
+  const { pxPerUnit } = gridOf(scene);
+  let limited = 0;
+  const hits = [];
+  for (const w of walls ?? scene.walls) {
+    const type = w[sense] ?? K.SENSE.NORMAL;
+    if (type === K.SENSE.NONE) continue;
+    if (w.door !== K.DOOR.NONE && w.ds === K.DOOR_STATE.OPEN) continue;
+    if (levelExcludes(w, levelId)) continue;
+    const [x1, y1, x2, y2] = w.c;
+    // Descarte rápido por caja
+    if (Math.max(origin.x, dest.x) < Math.min(x1, x2) - 1 || Math.min(origin.x, dest.x) > Math.max(x1, x2) + 1
+      || Math.max(origin.y, dest.y) < Math.min(y1, y2) - 1 || Math.min(origin.y, dest.y) > Math.max(y1, y2) + 1) continue;
+    const a = { x: x1, y: y1 }, b = { x: x2, y: y2 };
+    const t = segT(origin, dest, a, b);
+    if (t === null) continue;
+    if (w.dir && w.dir !== K.DIR.BOTH) {
+      const o = orient(a, b, origin);
+      const side = o > 0 ? K.DIR.LEFT : o < 0 ? K.DIR.RIGHT : K.DIR.BOTH;
+      if (side === K.DIR.BOTH || side === w.dir) continue;
+    }
+    if (type === K.SENSE.PROXIMITY || type === K.SENSE.DISTANCE) {
+      const th = (w.threshold?.[sense] ?? 0) * pxPerUnit;
+      const within = th > 0 && distToSegment(origin, a, b) <= th;
+      if (type === K.SENSE.PROXIMITY && within) continue;
+      if (type === K.SENSE.DISTANCE && !within) continue;
+    }
+    if (type === K.SENSE.LIMITED) {
+      limited += 1;
+      hits.push({ id: w.id, t: +t.toFixed(3), limited: true });
+      if (limited >= 2) return { blocked: true, hits };
+      continue;
+    }
+    hits.push({ id: w.id, t: +t.toFixed(3) });
+    return { blocked: true, hits };
+  }
+  return { blocked: false, hits };
+}
+
+function globalLightActive(scene) {
+  const env = scene.environment ?? {};
+  const gl = env.globalLight ?? {};
+  if (!gl.enabled) return false;
+  const d = env.darknessLevel ?? 0;
+  const min = gl.darkness?.min ?? 0, max = gl.darkness?.max ?? 1;
+  return d >= min && d <= max;
+}
+
+// v0.7.0: las luces respetan su rango de activación por oscuridad (config.darkness: una antorcha de pared "solo de
+// noche" estaba siempre encendida para el módulo), su cono (angle + rotation) y las fuentes de oscuridad (negative):
+// un punto dentro de una oscuridad mágica no está iluminado por luces ni por la luz global.
+function darknessAt(scene, point) {
+  const { pxPerUnit } = gridOf(scene);
+  const d = scene.environment?.darknessLevel ?? 0;
+  const neg = [];
+  for (const l of scene.lights) {
+    if (l.hidden || !l.config?.negative || !lightActive(l.config, d)) continue;
+    const r = Math.max(l.config?.dim ?? 0, l.config?.bright ?? 0) * pxPerUnit;
+    if (r > 0) neg.push({ id: l.id, x: l.x, y: l.y, r, walls: l.walls !== false, angle: l.config?.angle, rotation: l.rotation });
+  }
+  for (const t of scene.tokens) {
+    if (t.hidden || !t.light?.negative) continue;
+    const r = Math.max(t.light?.dim ?? 0, t.light?.bright ?? 0) * pxPerUnit;
+    if (r > 0) neg.push({ id: t.id, ...tokenCenter(t, scene), r, walls: true, angle: t.light?.angle, rotation: t.rotation });
+  }
+  for (const s of neg) {
+    if (dist(s, point) > s.r || !inLightCone(s, point, s.angle, s.rotation)) continue;
+    if (s.walls && wallsBlock(scene, "light", s, point).blocked) continue;
+    return s.id;
+  }
+  return null;
+}
+
+function isLit(scene, point) {
+  const dark = darknessAt(scene, point);
+  if (dark) return { lit: false, by: null, darkness: dark };
+  if (globalLightActive(scene)) return { lit: true, by: "global" };
+  const { pxPerUnit } = gridOf(scene);
+  const d = scene.environment?.darknessLevel ?? 0;
+  const sources = [];
+  for (const l of scene.lights) {
+    if (l.hidden || l.config?.negative || !lightActive(l.config, d)) continue;
+    const r = Math.max(l.config?.dim ?? 0, l.config?.bright ?? 0) * pxPerUnit;
+    if (r > 0) sources.push({ id: l.id, x: l.x, y: l.y, r, walls: l.walls !== false, angle: l.config?.angle, rotation: l.rotation });
+  }
+  for (const t of scene.tokens) {
+    if (t.hidden || t.light?.negative) continue;
+    const r = Math.max(t.light?.dim ?? 0, t.light?.bright ?? 0) * pxPerUnit;
+    if (r > 0) sources.push({ id: t.id, token: t.name, ...tokenCenter(t, scene), r, walls: true, angle: t.light?.angle, rotation: t.rotation });
+  }
+  for (const s of sources) {
+    if (dist(s, point) > s.r) continue;
+    if (!inLightCone(s, point, s.angle, s.rotation)) continue;
+    if (s.walls && wallsBlock(scene, "light", s, point).blocked) continue;
+    return { lit: true, by: s.token ? `token:${s.token}` : `luz:${s.id}` };
+  }
+  return { lit: false, by: null };
+}
+
+function envSnapshot(scene) {
+  const env = scene.environment ?? {};
+  const gl = env.globalLight ?? {};
+  return {
+    darkness: env.darknessLevel ?? null,
+    globalLight: !!gl.enabled,
+    glRange: [gl.darkness?.min ?? 0, gl.darkness?.max ?? 1],
+    globalActive: globalLightActive(scene),
+    lights: scene.lights.filter((l) => !l.hidden).length
+  };
+}
+
+/* ======================= Sentidos ======================= */
+
+const INVIS_MODES = ["seeAll", "seeInvisibility"];
+
+function darkRange(viewer) {
+  let r = viewer.sight?.range ?? 0;
+  const dm = viewer.detectionModes;
+  const basic = Array.isArray(dm) ? dm.find((m) => m.id === "basicSight") : dm?.basicSight;
+  if (basic && basic.enabled !== false && Number.isFinite(basic.range)) r = Math.max(r, basic.range);
+  return r || 0;
+}
+
+function senseRange(t, ids) {
+  const dm = t.detectionModes ?? {};
+  let r = 0;
+  for (const id of ids) {
+    const m = Array.isArray(dm) ? dm.find((x) => x.id === id) : dm[id];
+    if (m && m.enabled !== false && Number.isFinite(m.range)) r = Math.max(r, m.range);
+  }
+  return r;
+}
+
+// Sentidos del actor de dnd5e (5.x: system.attributes.senses.ranges.*; se acepta también el formato antiguo).
+function actorSenses(actor) {
+  const s = actor?.system?.attributes?.senses ?? {};
+  const r = s.ranges ?? s;
+  const n = (k) => Number(r?.[k]) || 0;
+  return { darkvision: n("darkvision"), blindsight: n("blindsight"), truesight: n("truesight"), tremorsense: n("tremorsense") };
+}
+
+/**
+ * Perfil de visión. PJ: lo que diga su token (como en la PoC 2). Hostil: su token y los sentidos del actor
+ * (aunque el token del NPC no tenga la visión activada, el NPC percibe).
+ */
+function viewerSenses(t) {
+  if (isPC(t)) return { enabled: !(t.sight && t.sight.enabled === false), darkFt: darkRange(t), invisFt: senseRange(t, INVIS_MODES) };
+  const a = actorSenses(t.actor);
+  return {
+    enabled: true,
+    darkFt: Math.max(darkRange(t), a.darkvision, a.blindsight, a.truesight),
+    invisFt: Math.max(senseRange(t, INVIS_MODES), a.blindsight, a.truesight)
+  };
+}
+
+/**
+ * ¿Ve `viewer` a `target`? Sin canvas. reason: ok | muro | oscuridad | distancia | nivel | sin-vision | invisible
+ */
+function canSee(scene, viewer, target, { ignoreStealth = false } = {}) {
+  const { pxPerUnit } = gridOf(scene);
+  const S = viewerSenses(viewer);
+  if (!S.enabled) return { seen: false, reason: "sin-vision" };
+  // v0.5.1: un PJ Escondido (Sigilo) no lo ve ningún hostil mientras no lo encuentre (al encontrarlo deja de estarlo).
+  if (!ignoreStealth && isEscondido(target) && !isPC(viewer)) return { seen: false, reason: "escondido" };
+  if ((viewer.level ?? null) !== (target.level ?? null)) return { seen: false, reason: "nivel" };
+  const origin = tokenCenter(viewer, scene);
+  const maxFt = game.settings.get(MOD, "maxDistanceFt") || 0;
+  const rangePx = S.darkFt * pxPerUnit;
+  const invisible = isInvisible(target) && !target.getFlag(MOD, "revealed");
+  const invRangePx = invisible ? S.invisFt * pxPerUnit : 0;
+  let reason = "muro";
+  let wallFreePoints = 0;
+  for (const p of targetPoints(target, scene)) {
+    if (wallsBlock(scene, "sight", origin, p, viewer.level ?? null).blocked) continue;
+    wallFreePoints += 1;
+    const d = dist(origin, p);
+    if (invisible) {
+      if (d <= invRangePx) return { seen: true, reason: "ok", via: "ver-invisible", distFt: +(d / pxPerUnit).toFixed(1), wallFreePoints };
+      reason = "invisible";
+      continue;
+    }
+    if (maxFt > 0 && d > maxFt * pxPerUnit) { reason = "distancia"; continue; }
+    if (d <= rangePx) return { seen: true, reason: "ok", via: "vision-oscuridad", distFt: +(d / pxPerUnit).toFixed(1), wallFreePoints };
+    const L = isLit(scene, p);
+    if (L.lit) return { seen: true, reason: "ok", via: L.by, distFt: +(d / pxPerUnit).toFixed(1), wallFreePoints };
+    if (reason !== "distancia") reason = "oscuridad";
+  }
+  return { seen: false, reason, wallFreePoints, distFt: +(dist(origin, tokenCenter(target, scene)) / pxPerUnit).toFixed(1) };
+}
+
+function canvasWallsBlocked(scene, viewer, target) {
+  try {
+    if (!game.settings.get(MOD, "crossCheckCanvas")) return null;
+    if (!canvas?.ready || canvas.scene?.id !== scene.id) return null;
+    const backend = CONFIG.Canvas.polygonBackends?.sight;
+    if (!backend?.testCollision) return null;
+    const o = { ...tokenCenter(viewer, scene), elevation: viewer.elevation ?? 0 };
+    return targetPoints(target, scene).every((p) =>
+      backend.testCollision(o, { ...p, elevation: o.elevation }, { type: "sight", mode: "any" })
+    );
+  } catch (err) {
+    return `error: ${err.message}`;
+  }
+}
+
+/* ======================= Clasificación de tokens ======================= */
+
+// v0.5.1: Escondido = estado "hiding" de dnd5e (sin efectos propios en el sistema) puesto por el módulo tras una
+// tirada de Sigilo válida; el total queda en flags.<módulo>.stealth.
+const isEscondido = (t) => !!(t?.actor?.statuses?.has?.("hiding") || t?.hasStatusEffect?.("hiding"));
+
+function isInvisible(t) {
+  return !!(t.actor?.statuses?.has?.("invisible") || t.hasStatusEffect?.("invisible"));
+}
+
+function exclusionReason(t) {
+  const K = C();
+  if (isPC(t)) return null;
+  if (t.disposition !== K.HOSTILE) return "no-hostil";
+  if (t.getFlag(MOD, "ignore")) return "ignorado";
+  if (t.hidden && !game.settings.get(MOD, "hiddenTrigger")) return "oculto-gm";
+  if (!isAlive(t)) return "muerto";
+  return null;
+}
+
+const isPC = (t) => t.actor?.type === "character" && !!t.actor?.hasPlayerOwner;
+
+function hpOf(t) {
+  const hp = t.actor?.system?.attributes?.hp;
+  return { value: hp?.value ?? null, max: hp?.max ?? null };
+}
+
+function isAlive(t) {
+  const hp = t.actor?.system?.attributes?.hp;
+  if (t.actor?.statuses?.has?.("dead")) return false;
+  return !hp || hp.max === 0 || (hp.value ?? 1) > 0;
+}
+
+function isHostileCandidate(t) {
+  const K = C();
+  if (t.disposition !== K.HOSTILE || isPC(t)) return false;
+  if (t.getFlag(MOD, "ignore")) return false;
+  if (t.hidden && !game.settings.get(MOD, "hiddenTrigger")) return false;
+  return isAlive(t);
+}
+
+const watchedScenes = () => game.scenes.filter((s) => s.getFlag(MOD, "watch"));
+
+/* ======================= Encuentros: presupuesto, regiones, reserva y variedad (v0.4.0) ======================= */
+// Reglas 2024 (tabla de CONFIG.DND5E.ENCOUNTER_DIFFICULTY de dnd5e 5.3.3): presupuesto de XP por PJ según el nivel
+// medio del grupo (media redondeada). Sin multiplicadores por número de monstruos.
+// Dificultad por región, en el nombre: "Encuentro-<ID>-<d>", d = 0 Baja, 1 Moderada, 2 Difícil (Alta), 3 Muy difícil
+// (Alta × factor). Sin d → dificultad por defecto del ajuste.
+// Reserva: todas las criaturas de una región empiezan ocultas. Al activar la escena se eligen al azar, por región, las
+// que caben en el presupuesto del grupo; esas se muestran y el resto sigue oculto e ignorado (no dispara ni combate).
+// Variedad: dos regiones con la misma dificultad nunca repiten composición y, si se puede, ni siquiera tipo de criatura.
+
+const XP_BUDGET_2024 = [
+  [0, 0, 0], [50, 75, 100], [100, 150, 200], [150, 225, 400], [250, 375, 500], [500, 750, 1100],
+  [600, 1000, 1400], [750, 1300, 1700], [1000, 1700, 2100], [1300, 2000, 2600], [1600, 2300, 3100],
+  [1900, 2900, 4100], [2200, 3700, 4700], [2600, 4200, 5400], [2900, 4900, 6200], [3300, 5400, 7800],
+  [3800, 6100, 9800], [4500, 7200, 11700], [5000, 8700, 14200], [5500, 10700, 17200], [6400, 13200, 22000]
+];
+const CR_XP_TABLE = [10, 200, 450, 700, 1100, 1800, 2300, 2900, 3900, 5000, 5900, 7200, 8400, 10000, 11500, 13000, 15000,
+  18000, 20000, 22000, 25000, 33000, 41000, 50000, 62000, 75000, 90000, 105000, 120000, 135000, 155000];
+const CR_LIST = [0, 0.125, 0.25, 0.5, ...Array.from({ length: 30 }, (_, i) => i + 1)];
+const MAX_PARTY = 5;
+const DIFF_LABELS = ["Baja", "Moderada", "Difícil", "Muy difícil"];
+
+const budgetTable = () => globalThis.CONFIG?.DND5E?.ENCOUNTER_DIFFICULTY ?? XP_BUDGET_2024;
+
+function crToXp(cr) {
+  cr = Number(cr);
+  if (!Number.isFinite(cr) || cr < 0) return 0;
+  if (cr < 1) return Math.max(Math.round(200 * cr), 10);
+  const t = globalThis.CONFIG?.DND5E?.CR_EXP_LEVELS ?? CR_XP_TABLE;
+  return t[Math.min(Math.floor(cr), t.length - 1)];
+}
+
+const crLabel = (cr) => (cr === null || cr === undefined ? "—" : cr === 0.125 ? "1/8" : cr === 0.25 ? "1/4" : cr === 0.5 ? "1/2" : String(cr));
+
+function xpToCr(xp) {
+  let best = null;
+  for (const cr of CR_LIST) if (crToXp(cr) <= xp) best = cr;
+  return best;
+}
+
+function creatureXp(t) {
+  const a = t.actor;
+  const v = Number(a?.system?.details?.xp?.value);
+  if (Number.isFinite(v) && v > 0) return v;
+  return crToXp(a?.system?.details?.cr ?? 0);
+}
+
+// Acepta 0–3 o los nombres antiguos ("hard" / "veryHard").
+function diffIndex(d) {
+  if (d === "hard") return 2;
+  if (d === "veryHard") return 3;
+  const n = Number(d);
+  return Number.isInteger(n) && n >= 0 && n <= 3 ? n : 2;
+}
+
+/** Presupuesto del grupo: { level, size, diff, perPc, total, crEquivalente }. */
+function encounterBudget(level, size, difficulty = 2) {
+  const lv = Math.min(20, Math.max(1, Math.round(level)));
+  const n = Math.min(MAX_PARTY, Math.max(1, Math.round(size)));
+  const diff = diffIndex(difficulty);
+  const row = budgetTable()[lv];
+  const factor = diff === 3 ? Number(game.settings.get(MOD, "veryHardFactor")) || 1.5 : 1;
+  const perPc = Math.round(row[Math.min(diff, 2)] * factor);
+  return { level: lv, size: n, diff, label: DIFF_LABELS[diff], perPc, total: perPc * n, crEquivalente: crLabel(xpToCr(perPc * n)) };
+}
+
+/** Grupo de héroes de la escena: PJ con jugador. Nivel medio redondeado (mínimo 1). Se puede forzar para pruebas. */
+function partyOf(scene, override = {}) {
+  const pcs = scene.tokens.filter(isPC);
+  const levels = pcs.map((t) => Math.max(1, Number(t.actor?.system?.details?.level) || 0));
+  const size = override.size ?? Math.max(1, pcs.length);
+  const level = override.level ?? (levels.length ? Math.round(levels.reduce((s, l) => s + l, 0) / levels.length) : 1);
+  return { pcs: pcs.map((t) => t.name), levels, size, level, overridden: "size" in override || "level" in override, tooMany: size > MAX_PARTY };
+}
+
+/** "Encuentro-<ID>-<d>" → { id, diff, explicit } o null. */
+function parseEncounterRegion(name) {
+  const prefix = (game.settings.get(MOD, "encounterRegionPrefix") || "Encuentro-").toLowerCase();
+  const n = String(name ?? "").trim();
+  if (!n.toLowerCase().startsWith(prefix)) return null;
+  const rest = n.slice(prefix.length);
+  // v0.6.0.2: formato completo Encuentro-<ID>-<dificultad 0–3>-<tipo>. Tipo desconocido → typeNum sin style.
+  const full = rest.match(/^(.+)-([0-3])-(\d+)$/);
+  if (full) {
+    const typeNum = Number(full[3]);
+    return { id: full[1], diff: Number(full[2]), explicit: true, typeNum, style: MAP_TYPES[typeNum] ?? null, complete: !!MAP_TYPES[typeNum] };
+  }
+  // Formato anterior (escenas de prueba de las PoC 4–5): sin tipo; el estilo sale del flag de la escena.
+  const m = rest.match(/^(.+?)-([0-3])$/);
+  if (m) return { id: m[1], diff: Number(m[2]), explicit: true, typeNum: null, style: null, complete: false };
+  return { id: rest || "?", diff: diffIndex(game.settings.get(MOD, "encounterDefaultDifficulty")), explicit: false, typeNum: null, style: null, complete: false };
+}
+
+const encounterRegions = (scene) => [...(scene.regions ?? [])]
+  .map((r) => { const p = parseEncounterRegion(r.name); return p ? { region: r, ...p } : null; })
+  .filter(Boolean)
+  .sort((a, b) => a.region.name.localeCompare(b.region.name, undefined, { numeric: true }));
+
+function regionElevation(region) {
+  const b = Number(region.elevation?.bottom);
+  return Number.isFinite(b) ? b : 0;
+}
+
+function pointInRegion(region, p) {
+  try {
+    return !!region.testPoint?.({ x: p.x, y: p.y, elevation: regionElevation(region) });
+  } catch (err) {
+    return false;
+  }
+}
+
+function tokenInRegion(t, region) {
+  try {
+    if (typeof t.testInsideRegion === "function") return !!t.testInsideRegion(region);
+  } catch (err) { /* sigue con el respaldo */ }
+  if (region.tokens?.has?.(t)) return true;
+  return pointInRegion(region, tokenCenter(t, region.parent ?? t.parent));
+}
+
+// v0.4.7: nombre del actor base (en v14 el actor de un token sin vincular se llama como el token: "Cuásit B").
+const baseActorName = (t) => game.actors.get(t.actorId)?.name ?? t.baseActor?.name ?? t.name.replace(/\s+[A-Z]$/, "");
+
+// Tipo de criatura para la variedad: el actor base (todas las fichas de "Esqueleto" cuentan como el mismo tipo).
+const kindOf = (t) => t.actorId ?? t.baseActor?.id ?? t.actor?.name ?? t.name;
+
+/** Máxima XP alcanzable sin pasarse (suma de subconjuntos en pasos de 5 XP). */
+function bestFill(cands, budget) {
+  const cap = Math.floor(budget / 5);
+  const ok = new Uint8Array(cap + 1);
+  ok[0] = 1;
+  for (const c of cands) {
+    const w = Math.max(1, Math.round(c.xp / 5));
+    for (let s = cap; s >= w; s--) if (!ok[s] && ok[s - w]) ok[s] = 1;
+  }
+  let s = cap;
+  while (s > 0 && !ok[s]) s--;
+  return s * 5;
+}
+
+/**
+ * Selección aleatoria dentro del presupuesto, con variedad respecto a otras regiones de la misma dificultad.
+ * Intentos aleatorios voraces (sin pasarse) → válidas las combinaciones que llegan a `minFill` × óptimo.
+ * v0.4.7: entre las válidas se elige AL AZAR (antes ganaba siempre la de más XP). Solo se filtra antes por variedad:
+ * composición no usada en otra región de la misma dificultad → menos tipos repetidos con ellas. Cada composición distinta
+ * cuenta una vez (no pesa más la que el muestreo voraz encuentra más a menudo).
+ * usedKinds: Map tipo → veces usado en regiones de la misma dificultad. usedSigs: Set de composiciones ya usadas.
+ */
+function selectVaried(cands, budget, { usedKinds = new Map(), usedSigs = new Set(), minFill = 0.8, attempts = 400 } = {}) {
+  const best = bestFill(cands, budget);
+  if (!best) return { chosen: [], xp: 0, best: 0, sig: "", repeatedKinds: 0, sigRepeated: false, options: 0 };
+  const floor = Math.max(1, Math.floor(best * minFill));
+  const bySig = new Map();
+  for (let k = 0; k < attempts; k++) {
+    const order = cands.map((c) => ({ c, r: Math.random() + (usedKinds.has(c.kind) ? 1 : 0) * (k % 3 === 0 ? 0 : 1) }))
+      .sort((a, b) => a.r - b.r).map((x) => x.c);
+    const chosen = [];
+    let xp = 0;
+    for (const c of order) {
+      if (xp + c.xp > budget) continue;
+      if (k % 2 && Math.random() < 0.3) continue; // salto aleatorio para explorar otras combinaciones
+      chosen.push(c);
+      xp += c.xp;
+    }
+    if (xp < floor) continue;
+    const counts = {};
+    chosen.forEach((c) => { counts[c.kindName ?? c.kind] = (counts[c.kindName ?? c.kind] ?? 0) + 1; });
+    const sig = Object.entries(counts).sort().map(([n, q]) => `${q}×${n}`).join(" + ");
+    if (bySig.has(sig)) continue;
+    const repeatedKinds = new Set(chosen.filter((c) => usedKinds.has(c.kind)).map((c) => c.kind)).size;
+    bySig.set(sig, { chosen, xp, sig, repeatedKinds, sigRepeated: usedSigs.has(sig) });
+  }
+  let valid = [...bySig.values()];
+  if (!valid.length) { // no debería pasar (el óptimo existe); respaldo: voraz de mayor a menor
+    const chosen = []; let xp = 0;
+    for (const c of [...cands].sort((a, b) => b.xp - a.xp)) if (xp + c.xp <= budget) { chosen.push(c); xp += c.xp; }
+    return { chosen, xp, best, sig: chosen.map((c) => c.kindName).join(" + "), repeatedKinds: 0, sigRepeated: false, options: 0 };
+  }
+  const options = valid.length;
+  if (valid.some((v) => !v.sigRepeated)) valid = valid.filter((v) => !v.sigRepeated);
+  const minRep = Math.min(...valid.map((v) => v.repeatedKinds));
+  valid = valid.filter((v) => v.repeatedKinds === minRep);
+  const pick = valid[Math.floor(Math.random() * valid.length)];
+  return { ...pick, best, options };
+}
+
+/**
+ * Inicia los encuentros de la escena (al activarla): elige y muestra criaturas por región.
+ * options: { level, size (pruebas), force (repetir aunque ya se iniciara), dryRun, reason }
+ */
+async function startEncounters(sceneOrName, options = {}) {
+  requireExecutor();
+  const scene = typeof sceneOrName === "string" ? game.scenes.getName(sceneOrName) : sceneOrName ?? canvas.scene;
+  if (!scene) throw new Error("Escena no encontrada.");
+  const regions = encounterRegions(scene);
+  if (!regions.length) return { skipped: "sin regiones de encuentro" };
+  const prev = scene.getFlag(MOD, "encounters");
+  if (prev?.startedAt && !options.force && !options.dryRun) return { skipped: "ya iniciada", startedAt: prev.startedAt };
+  const forced = { ...(options.level ? { level: options.level } : {}), ...(options.size ? { size: options.size } : {}) };
+  const party = partyOf(scene, forced);
+  if (!party.pcs.length && !party.overridden) {
+    if (!options.dryRun) {
+      await scene.setFlag(MOD, "encounters", { pending: true, at: new Date().toISOString() });
+      await addEvent({ type: "encounter-pending", scene: scene.name, reason: options.reason ?? null, note: "sin PJ en la escena: se esperará al primero" });
+    }
+    return { pending: true };
+  }
+  const K = C();
+  const hostiles = scene.tokens.filter((t) => !isPC(t) && t.disposition === K.HOSTILE && isAlive(t));
+  const assigned = new Set();
+  const keep = new Map();
+  const byDiff = new Map(); // diff → { kinds: Map, sigs: Set }
+  const report = [];
+  const minFill = Number(game.settings.get(MOD, "encounterMinFill")) || 0.8;
+  // Orden aleatorio de regiones: así la que "elige primero" cambia cada vez.
+  const order = [...regions].sort(() => Math.random() - 0.5);
+  // v0.6.0: la dificultad de la sala sustituye a la de todas las regiones (options.difficulty 0–3).
+  const forcedDiff = Number.isInteger(options.difficulty) && options.difficulty >= 0 && options.difficulty <= 3 ? options.difficulty : null;
+  // v0.6.0.2: la dificultad de la sala desplaza la de cada región (options.difficultyOffset), entre 0 y 3.
+  const diffOffset = Number.isInteger(options.difficultyOffset) ? options.difficultyOffset : 0;
+  for (const reg of order) {
+    const r = forcedDiff !== null ? { ...reg, diff: forcedDiff, explicit: true, forced: true }
+      : diffOffset ? { ...reg, diff: clampDiff(reg.diff + diffOffset), shifted: reg.diff } : reg;
+    const budget = encounterBudget(party.level, party.size, r.diff);
+    const inside = hostiles.filter((t) => !assigned.has(t.id) && tokenInRegion(t, r.region));
+    inside.forEach((t) => assigned.add(t.id));
+    const cands = inside.map((t) => ({ id: t.id, name: t.name, xp: creatureXp(t), cr: t.actor?.system?.details?.cr ?? null, kind: kindOf(t), kindName: baseActorName(t) }));
+    const used = byDiff.get(r.diff) ?? { kinds: new Map(), sigs: new Set() };
+    const sel = selectVaried(cands, budget.total, { usedKinds: used.kinds, usedSigs: used.sigs, minFill });
+    sel.chosen.forEach((c) => { keep.set(c.id, r.region.name); used.kinds.set(c.kind, (used.kinds.get(c.kind) ?? 0) + 1); });
+    if (sel.sig) used.sigs.add(sel.sig);
+    byDiff.set(r.diff, used);
+    report.push({
+      region: r.region.name, dificultad: `${r.diff} ${DIFF_LABELS[r.diff]}${r.forced ? " (sala)" : r.shifted !== undefined ? ` (mapa ${r.shifted}, sala ${diffOffset > 0 ? "+" : ""}${diffOffset})` : r.explicit ? "" : " (por defecto)"}`, reserva: cands.length,
+      presupuesto: budget.total, xp: sel.xp, optimo: sel.best, uso: budget.total ? `${Math.round((sel.xp / budget.total) * 100)} %` : "—",
+      composicion: sel.sig || "—", opciones: sel.options ?? 0, crConjunto: crLabel(xpToCr(sel.xp)),
+      aviso: !cands.length ? "región sin reserva" : !sel.chosen.length ? "nada cabe en el presupuesto: vacía"
+        : sel.sigRepeated ? "composición repetida (reserva demasiado parecida)" : sel.repeatedKinds ? `${sel.repeatedKinds} tipo(s) repetido(s) con otra región de la misma dificultad` : null
+    });
+  }
+  report.sort((a, b) => a.region.localeCompare(b.region, undefined, { numeric: true }));
+  const outside = hostiles.filter((t) => !assigned.has(t.id)).map((t) => t.name);
+  const summary = { scene: scene.name, party, regions: report, fueraDeRegion: outside, reason: options.reason ?? null };
+  console.log(`${MOD} | encuentros de "${scene.name}": ${party.size} PJ nivel ${party.level}${party.overridden ? " (forzado)" : ""}`);
+  console.table(report);
+  if (outside.length) console.log(`${MOD} | hostiles fuera de regiones (ocultos e ignorados):`, outside);
+  if (party.tooMany) console.warn(`${MOD} | más de ${MAX_PARTY} PJ en la escena: se calcula con ${MAX_PARTY}.`);
+  if (options.dryRun) return summary;
+
+  const updates = hostiles.map((t) => keep.has(t.id)
+    ? { _id: t.id, hidden: false, [`flags.${MOD}.ignore`]: false, [`flags.${MOD}.encounter`]: keep.get(t.id), [`flags.${MOD}.selected`]: true, [`flags.${MOD}.rotation`]: null, [`flags.${MOD}.turnsTaken`]: 0 }
+    : { _id: t.id, hidden: true, [`flags.${MOD}.ignore`]: true, [`flags.${MOD}.selected`]: false, [`flags.${MOD}.rotation`]: null });
+  state.setupInProgress = true;
+  try {
+    await scene.updateEmbeddedDocuments("Token", updates, { [MOD]: { setup: true }, animate: false });
+    await scene.setFlag(MOD, "encounters", {
+      startedAt: new Date().toISOString(), pending: false, party: { level: party.level, size: party.size },
+      regions: report.map(({ region, xp, composicion }) => ({ region, xp, composicion }))
+    });
+  } finally {
+    state.setupInProgress = false;
+  }
+  await addEvent({ type: "encounter-start", ...summary });
+  schedule(scene, { kind: "encounter-start" });
+  // Plan del LLM: una petición por región, sin bloquear (si llega tarde, la IA usa el motor básico hasta entonces).
+  if (llmActive()) {
+    for (const r of regions) {
+      const toks = scene.tokens.filter((t) => keep.get(t.id) === r.region.name);
+      if (toks.length) planRegion(scene, r.region.name, toks).catch((err) => addEvent({ type: "error", where: "planRegion", region: r.region.name, msg: err.message }));
+    }
+  }
+  return summary;
+}
+
+/** Vuelve a ocultar todas las criaturas de las regiones y borra el inicio (la próxima activación vuelve a sortear). */
+async function resetEncounters(sceneOrName) {
+  requireExecutor();
+  const scene = typeof sceneOrName === "string" ? game.scenes.getName(sceneOrName) : sceneOrName ?? canvas.scene;
+  const regions = encounterRegions(scene);
+  const K = C();
+  const updates = scene.tokens.filter((t) => !isPC(t) && t.disposition === K.HOSTILE && regions.some((r) => tokenInRegion(t, r.region)))
+    .map((t) => ({ _id: t.id, hidden: true, [`flags.${MOD}.ignore`]: true, [`flags.${MOD}.selected`]: false, [`flags.${MOD}.rotation`]: null, [`flags.${MOD}.turnsTaken`]: 0 }));
+  state.setupInProgress = true;
+  try {
+    await scene.updateEmbeddedDocuments("Token", updates, { [MOD]: { setup: true }, animate: false });
+    await scene.unsetFlag(MOD, "encounters");
+  } finally {
+    state.setupInProgress = false;
+  }
+  await addEvent({ type: "encounter-reset", scene: scene.name, hidden: updates.length });
+  return `${updates.length} criaturas ocultas; la próxima activación vuelve a sortear.`;
+}
+
+/** Tabla nivel 1–20 → XP por PJ y CR equivalente para 1–5 PJ, por dificultad 0–3. */
+function crTable(diffs = [2, 3]) {
+  const rows = [];
+  for (let lv = 1; lv <= 20; lv++) {
+    const row = { nivel: lv };
+    for (const d of diffs) {
+      const b1 = encounterBudget(lv, 1, d);
+      row[`XP/PJ d${d}`] = b1.perPc;
+      for (let n = 1; n <= MAX_PARTY; n++) row[`d${d} ${n}PJ`] = crLabel(xpToCr(b1.perPc * n));
+    }
+    rows.push(row);
+  }
+  console.table(rows);
+  return rows;
+}
+
+/* ----------------------- Catálogo de criaturas por estilo de mapa ----------------------- */
+// Lista del usuario (SRD 5.2.1) por CR. Todas existen en el compendio de dnd5e 5.3.3 "Actors" (dnd5e.actors24).
+const SRD_CREATURES = {
+  "0": "Awakened Shrub, Baboon, Badger, Bat, Cat, Commoner, Crab, Deer, Eagle, Frog, Giant Fire Beetle, Goat, Hawk, Homunculus, Hyena, Jackal, Lemure, Lizard, Octopus, Owl, Piranha, Rat, Raven, Scorpion, Seahorse, Shrieker Fungus, Spider, Vulture, Weasel",
+  "0.125": "Bandit, Blood Hawk, Camel, Cultist, Flying Snake, Giant Crab, Giant Rat, Giant Weasel, Goblin Minion, Guard, Kobold Warrior, Mastiff, Merfolk Skirmisher, Mule, Noble, Pony, Stirge, Venomous Snake, Warrior Infantry",
+  "0.25": "Animated Flying Sword, Axe Beak, Blink Dog, Boar, Constrictor Snake, Draft Horse, Dretch, Elk, Giant Badger, Giant Bat, Giant Centipede, Giant Frog, Giant Lizard, Giant Owl, Giant Venomous Snake, Giant Wolf Spider, Goblin Warrior, Grimlock, Panther, Priest Acolyte, Pseudodragon, Pteranodon, Riding Horse, Skeleton, Sprite, Steam Mephit, Swarm of Bats, Swarm of Rats, Swarm of Ravens, Violet Fungus, Wolf, Zombie",
+  "0.5": "Ape, Black Bear, Cockatrice, Crocodile, Darkmantle, Dust Mephit, Giant Goat, Giant Seahorse, Giant Wasp, Gnoll Warrior, Gray Ooze, Hobgoblin Warrior, Ice Mephit, Magma Mephit, Magmin, Reef Shark, Rust Monster, Sahuagin Warrior, Satyr, Scout, Shadow, Swarm of Insects, Tough, Troll Limb, Warhorse, Warhorse Skeleton, Worg",
+  "1": "Animated Armor, Brass Dragon Wyrmling, Brown Bear, Bugbear Warrior, Copper Dragon Wyrmling, Death Dog, Dire Wolf, Dryad, Ghoul, Giant Eagle, Giant Hyena, Giant Octopus, Giant Spider, Giant Toad, Giant Vulture, Goblin Boss, Harpy, Hippogriff, Imp, Lion, Pirate, Quasit, Specter, Sphinx of Wonder, Spy, Swarm of Piranhas, Tiger",
+  "2": "Allosaurus, Animated Rug of Smothering, Ankheg, Awakened Tree, Azer Sentinel, Bandit Captain, Berserker, Black Dragon Wyrmling, Bronze Dragon Wyrmling, Centaur Trooper, Cultist Fanatic, Druid, Ettercap, Gargoyle, Gelatinous Cube, Ghast, Giant Boar, Giant Constrictor Snake, Giant Elk, Gibbering Mouther, White Dragon Wyrmling, Will-o'-Wisp",
+  "3": "Ankylosaurus, Basilisk, Bearded Devil, Blue Dragon Wyrmling, Bugbear Stalker, Doppelganger, Giant Scorpion, Gold Dragon Wyrmling, Green Hag, Hell Hound, Hobgoblin Captain, Killer Whale, Knight, Manticore, Minotaur of Baphomet, Mummy, Nightmare, Owlbear, Phase Spider, Swarm of Crawling Claws, Vampire Familiar, Warrior Veteran, Werewolf, Wight, Winter Wolf",
+  "4": "Archelon, Black Pudding, Chuul, Couatl, Elephant, Ettin, Ghost, Guard Captain, Hippopotamus, Incubus, Lamia, Red Dragon Wyrmling, Succubus, Tough Boss, Wereboar, Weretiger",
+  "5": "Air Elemental, Barbed Devil, Bulette, Earth Elemental, Fire Elemental, Flesh Golem, Giant Crocodile, Giant Shark, Gladiator, Gorgon, Half-Dragon, Hill Giant, Night Hag, Otyugh, Roper, Salamander, Shambling Mound, Triceratops, Troll, Unicorn, Vampire Spawn, Water Elemental, Werebear, Wraith, Xorn",
+  "6": "Chimera, Drider, Invisible Stalker, Mage, Mammoth, Medusa, Pirate Captain, Vrock, Wyvern, Young Brass Dragon, Young White Dragon",
+  "7": "Giant Ape, Oni, Shield Guardian, Stone Giant, Young Black Dragon, Young Copper Dragon",
+  "8": "Assassin, Chain Devil, Cloaker, Frost Giant, Hezrou, Hydra, Spirit Naga, Tyrannosaurus Rex, Young Bronze Dragon, Young Green Dragon",
+  "9": "Bone Devil, Clay Golem, Cloud Giant, Fire Giant, Glabrezu, Treant, Young Blue Dragon, Young Silver Dragon",
+  "10": "Aboleth, Deva, Guardian Naga, Stone Golem, Young Gold Dragon, Young Red Dragon",
+  "11": "Behir, Djinni, Efreeti, Horned Devil, Remorhaz, Roc, Sphinx of Lore",
+  "12": "Archmage, Erinyes",
+  "13": "Adult Brass Dragon, Adult White Dragon, Nalfeshnee, Rakshasa, Storm Giant, Vampire",
+  "14": "Adult Black Dragon, Adult Copper Dragon, Ice Devil",
+  "15": "Adult Bronze Dragon, Adult Green Dragon, Mummy Lord, Purple Worm",
+  "16": "Adult Blue Dragon, Adult Silver Dragon, Iron Golem, Marilith, Planetar",
+  "17": "Adult Gold Dragon, Adult Red Dragon, Dragon Turtle, Sphinx of Valor",
+  "19": "Balor",
+  "20": "Ancient Brass Dragon, Ancient White Dragon, Pit Fiend",
+  "21": "Ancient Black Dragon, Ancient Copper Dragon, Lich, Solar",
+  "22": "Ancient Bronze Dragon, Ancient Green Dragon",
+  "23": "Ancient Blue Dragon, Ancient Silver Dragon, Kraken",
+  "24": "Ancient Gold Dragon, Ancient Red Dragon"
+};
+const SRD_ALLOWED = new Set(Object.values(SRD_CREATURES).flatMap((s) => s.split(",").map((n) => n.trim().toLowerCase())));
+
+// Nunca como hostiles de relleno: animales domésticos o inofensivos, PNJ civiles y criaturas buenas.
+const NEVER_HOSTILE = new Set(["commoner", "noble", "mule", "pony", "camel", "draft horse", "riding horse", "deer", "goat", "cat",
+  "owl", "hawk", "eagle", "raven", "lizard", "frog", "crab", "badger", "weasel", "baboon", "homunculus", "seahorse",
+  "couatl", "unicorn", "sphinx of wonder", "sphinx of lore", "sphinx of valor", "deva", "planetar", "solar", "giant owl",
+  "giant eagle", "pegasus", "shrieker fungus", "violet fungus"]);
+
+const SIZES = ["tiny", "sm", "med", "lg", "huge", "grg"];
+const SIZE_CELLS = { tiny: 1, sm: 1, med: 1, lg: 2, huge: 3, grg: 4 };
+
+// Estilos: hábitats (2024) compatibles y tipos de criatura. "any" encaja en todos.
+const MAP_STYLES = {
+  mazmorra: { label: "Mazmorra", hab: ["underdark", "urban", "planar", "any"], types: ["undead", "construct", "ooze", "humanoid", "aberration", "monstrosity", "fiend", "beast", "elemental"], beastMax: "med" },
+  cueva: { label: "Cueva", hab: ["underdark", "mountain", "hill", "any"], types: ["beast", "monstrosity", "ooze", "aberration", "humanoid", "giant", "dragon", "plant", "elemental", "undead"] },
+  edificio: { label: "Edificio", hab: ["urban", "any"], types: ["humanoid", "undead", "construct", "beast", "fiend", "monstrosity", "aberration", "fey"], beastMax: "med" },
+  ciudad: { label: "Ciudad", hab: ["urban", "any"], types: ["humanoid", "beast", "construct", "undead", "monstrosity", "fiend", "celestial", "fey"], beastMax: "lg" },
+  campo: { label: "Campo abierto", hab: ["grassland", "forest", "hill", "desert", "mountain", "swamp", "arctic", "coastal", "any"], types: null }
+};
+const STYLE_ALIASES = { "campo abierto": "campo", "campo-abierto": "campo", dungeon: "mazmorra", cave: "cueva", building: "edificio", city: "ciudad", open: "campo" };
+const styleKey = (s) => { const k = String(s ?? "").trim().toLowerCase(); return MAP_STYLES[k] ? k : STYLE_ALIASES[k] ?? null; };
+// v0.6.0.2: tipo de mapa en el nombre de la región (Encuentro-<ID>-<dificultad>-<tipo>).
+const MAP_TYPES = { 1: "mazmorra", 2: "cueva", 3: "edificio", 4: "ciudad", 5: "campo" };
+const clampDiff = (d) => Math.min(3, Math.max(0, d));
+
+let catalogCache = null;
+
+/** Índice del compendio con los datos necesarios, filtrado a la lista SRD del usuario. */
+async function loadCatalog() {
+  if (catalogCache) return catalogCache;
+  const packId = game.settings.get(MOD, "creaturePack") || "dnd5e.actors24";
+  const pack = game.packs.get(packId);
+  if (!pack) throw new Error(`No encuentro el compendio "${packId}".`);
+  const idx = await pack.getIndex({ fields: ["type", "system.details.cr", "system.details.type.value", "system.details.habitat", "system.traits.size", "system.attributes.movement"] });
+  const seen = new Set();
+  const out = [];
+  let translated = 0;
+  for (const e of idx) {
+    // v0.4.6: con Babele (compendio traducido) el nombre del índice está traducido; la lista SRD y las exclusiones van por
+    // el nombre original en inglés (`originalName`, también en flags.babele). `name` queda traducido para mostrarlo.
+    const name = String(e.name ?? "");
+    const original = String(e.originalName ?? e.flags?.babele?.originalName ?? name);
+    const key = original.toLowerCase();
+    if (e.type !== "npc" || !SRD_ALLOWED.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    if (original !== name) translated += 1;
+    const d = e.system?.details ?? {};
+    const mv = e.system?.attributes?.movement ?? {};
+    const hab = (d.habitat?.value ?? []).map((h) => h.type).filter(Boolean);
+    out.push({ name, original, key, uuid: e.uuid ?? pack.getUuid(e._id), id: e._id, cr: Number(d.cr) || 0, xp: crToXp(d.cr), type: d.type?.value ?? null,
+      size: e.system?.traits?.size ?? "med", hab, walk: Number(mv.walk) || 0, fly: Number(mv.fly) || 0 });
+  }
+  const missing = [...SRD_ALLOWED].filter((k) => !seen.has(k));
+  if (missing.length) console.warn(`${MOD} | ${missing.length} criaturas de la lista no están en ${packId}:`, missing);
+  console.log(`${MOD} | catálogo: ${out.length} criaturas de la lista en ${packId} (${translated} con nombre traducido).`);
+  catalogCache = { pack, entries: out, missing, translated };
+  return catalogCache;
+}
+
+function fitsStyle(c, st) {
+  if (NEVER_HOSTILE.has(c.key)) return false;
+  if (c.walk <= 5 && c.fly === 0) return false; // acuáticas o inmóviles
+  if (c.hab.length && c.hab.every((h) => h === "underwater")) return false;
+  if (!c.hab.some((h) => st.hab.includes(h))) return false;
+  if (st.types && !st.types.includes(c.type)) return false;
+  if (c.type === "beast" && st.beastMax && SIZES.indexOf(c.size) > SIZES.indexOf(st.beastMax)) return false;
+  return true;
+}
+
+/** Criaturas posibles para un estilo (opcional: incluir / excluir nombres). */
+async function styleCatalog(style, { include = [], exclude = [] } = {}) {
+  const k = styleKey(style);
+  if (!k) throw new Error(`Estilo desconocido "${style}". Opciones: ${Object.keys(MAP_STYLES).join(", ")}`);
+  const { entries } = await loadCatalog();
+  const inc = new Set(include.map((n) => n.toLowerCase())), exc = new Set(exclude.map((n) => n.toLowerCase()));
+  const has = (set, c) => set.has(c.key) || set.has(c.name.toLowerCase()); // inglés o traducido
+  return entries.filter((c) => !has(exc, c) && (has(inc, c) || fitsStyle(c, MAP_STYLES[k])));
+}
+
+async function listStyles() {
+  const rows = [];
+  for (const k of Object.keys(MAP_STYLES)) {
+    const list = await styleCatalog(k);
+    const byCr = {};
+    for (const c of list) (byCr[crLabel(c.cr)] ??= []).push(c.name);
+    rows.push({ estilo: k, total: list.length, ...Object.fromEntries(Object.entries(byCr).map(([cr, n]) => [`CR ${cr}`, n.length])) });
+  }
+  console.table(rows);
+  return rows;
+}
+
+// Casillas libres dentro de la región para una criatura de `n`×`n` casillas.
+function freeCellsInRegion(scene, region, n, occupied) {
+  const g = gridOf(scene);
+  const d = scene.dimensions;
+  const rect = d?.sceneRect ?? { x: 0, y: 0, width: scene.width, height: scene.height };
+  // Caja de las formas (rectángulos, elipses, polígonos); si no se puede, toda la escena.
+  let box = null;
+  for (const s of region.shapes ?? []) {
+    let b = null;
+    if (Number.isFinite(s.width) && Number.isFinite(s.x)) b = { x0: s.x, y0: s.y, x1: s.x + s.width, y1: s.y + s.height };
+    else if (s.type === "ellipse") b = { x0: s.x - s.radiusX, y0: s.y - s.radiusY, x1: s.x + s.radiusX, y1: s.y + s.radiusY };
+    else if (Array.isArray(s.points) && s.points.length >= 2) {
+      const xs = s.points.filter((_, i) => i % 2 === 0), ys = s.points.filter((_, i) => i % 2 === 1);
+      b = { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
+    }
+    if (!b || s.hole) continue;
+    box = box ? { x0: Math.min(box.x0, b.x0), y0: Math.min(box.y0, b.y0), x1: Math.max(box.x1, b.x1), y1: Math.max(box.y1, b.y1) } : b;
+  }
+  box ??= { x0: rect.x, y0: rect.y, x1: rect.x + rect.width, y1: rect.y + rect.height };
+  const out = [];
+  for (let c = Math.floor(box.x0 / g.size); c <= Math.ceil(box.x1 / g.size) - n; c++) {
+    for (let r = Math.floor(box.y0 / g.size); r <= Math.ceil(box.y1 / g.size) - n; r++) {
+      let ok = true;
+      for (let dc = 0; dc < n && ok; dc++) {
+        for (let dr = 0; dr < n && ok; dr++) {
+          if (occupied.has(ckey(c + dc, r + dr))) ok = false;
+          else if (!pointInRegion(region, { x: (c + dc) * g.size + g.size / 2, y: (r + dr) * g.size + g.size / 2 })) ok = false;
+        }
+      }
+      // Sin muro de movimiento dentro de una criatura grande
+      if (ok && n > 1) {
+        const a = { x: c * g.size + 2, y: r * g.size + 2 }, b = { x: (c + n) * g.size - 2, y: (r + n) * g.size - 2 };
+        if (wallsBlock(scene, "move", a, b).blocked || wallsBlock(scene, "move", { x: a.x, y: b.y }, { x: b.x, y: a.y }).blocked) ok = false;
+      }
+      if (ok) out.push({ c, r });
+    }
+  }
+  return out.sort(() => Math.random() - 0.5);
+}
+
+function occupiedCells(scene, exceptIds = new Set()) {
+  const g = gridOf(scene);
+  const occ = new Set();
+  for (const t of scene.tokens) {
+    if (exceptIds.has(t.id)) continue;
+    const p = posOf(t);
+    const c0 = Math.round(p.x / g.size), r0 = Math.round(p.y / g.size);
+    for (let dc = 0; dc < Math.max(1, Math.round(t.width)); dc++) for (let dr = 0; dr < Math.max(1, Math.round(t.height)); dr++) occ.add(ckey(c0 + dc, r0 + dr));
+  }
+  return occ;
+}
+
+const artChecked = new Set(); // v0.7.0: actores cuya imagen ya se revisó en esta sesión
+async function worldActorFor(entry) {
+  const found = game.actors.find((a) => a._stats?.compendiumSource === entry.uuid || a.getFlag?.("core", "sourceId") === entry.uuid || a.getFlag?.(MOD, "source") === entry.uuid);
+  // v0.7.0: criaturas sin imagen (p. ej. Piratas): si falta el retrato o el token, se copia el otro; si faltan los dos,
+  // queda en el registro (macro "PoC7 · Criaturas sin imagen").
+  if (found) {
+    if (!artChecked.has(found.id)) { artChecked.add(found.id); await combatApi?.ensureArt(found).catch(() => {}); }
+    return found;
+  }
+  let folder = game.folders.find((f) => f.type === "Actor" && f.name === "Mazmorra – Criaturas");
+  if (!folder) folder = await Folder.implementation.create({ name: "Mazmorra – Criaturas", type: "Actor" });
+  const actor = await game.actors.importFromCompendium(catalogCache.pack, entry.id, { folder: folder.id, flags: { [MOD]: { source: entry.uuid } } });
+  if (actor) { artChecked.add(actor.id); await combatApi?.ensureArt(actor).catch(() => {}); }
+  return actor;
+}
+
+function pickWeighted(arr, w) {
+  const total = arr.reduce((s, x) => s + w(x), 0);
+  let r = Math.random() * total;
+  for (const x of arr) { r -= w(x); if (r <= 0) return x; }
+  return arr.at(-1);
+}
+
+/**
+ * Puebla las regiones "Encuentro-x" de una escena con criaturas del estilo del mapa, ocultas (reserva).
+ * options: { style, levels: [min, max], maxPerRegion, include, exclude, keepExisting, regions: [nombres] }
+ * La reserva de cada región cubre del grupo más débil (1 PJ, nivel mínimo) al más fuerte (5 PJ, nivel máximo).
+ */
+async function populateScene(sceneOrName, options = {}) {
+  requireExecutor();
+  const scene = typeof sceneOrName === "string" ? game.scenes.getName(sceneOrName) : sceneOrName ?? canvas.scene;
+  if (!scene) throw new Error("Escena no encontrada.");
+  // v0.6.0.2: cada región se puebla con el estilo de su tipo (nombre de la región); options.style lo fuerza para todas;
+  // sin tipo, el estilo de la escena (escenas de prueba anteriores).
+  const forcedStyle = options.style ? styleKey(options.style) : null;
+  if (options.style && !forcedStyle) throw new Error(`Estilo desconocido "${options.style}". Opciones: ${Object.keys(MAP_STYLES).join(", ")}`);
+  const sceneStyle = styleKey(scene.getFlag(MOD, "style"));
+  const styleOf = (r) => forcedStyle ?? r.style ?? sceneStyle;
+  const offset = Number.isInteger(options.difficultyOffset) ? options.difficultyOffset : 0;
+  const [lmin, lmax] = (options.levels ?? scene.getFlag(MOD, "levels") ?? [1, 4]).map((n) => Math.min(20, Math.max(1, Number(n) || 1)));
+  if (lmin > lmax) throw new Error("levels: [mínimo, máximo]");
+  const maxPer = Math.max(2, Number(options.maxPerRegion ?? game.settings.get(MOD, "poolMaxPerRegion")) || 14);
+  let regions = encounterRegions(scene).map((r) => (offset ? { ...r, diff: clampDiff(r.diff + offset) } : r));
+  if (options.regions?.length) regions = regions.filter((r) => options.regions.includes(r.region.name));
+  if (!regions.length) throw new Error("La escena no tiene regiones de encuentro (Encuentro-<ID>-<dificultad>-<tipo>).");
+  const noStyle = regions.filter((r) => !styleOf(r));
+  if (noStyle.length === regions.length) throw new Error(`Ninguna región tiene tipo de mapa (Encuentro-<ID>-<dificultad>-<tipo 1–5>) ni la escena estilo: ${regions.map((r) => r.region.name).join(", ")}`);
+  const catalogs = new Map();
+  for (const st of new Set(regions.map(styleOf).filter(Boolean))) catalogs.set(st, await styleCatalog(st, options));
+  const style = forcedStyle ?? sceneStyle; // lo que se guarda en la escena (puede ser null: los tipos van en las regiones)
+
+  // Borra la reserva anterior creada por el módulo (no toca criaturas puestas a mano, salvo keepExisting=false explícito).
+  if (!options.keepExisting) {
+    // v0.4.8: también la reserva que salió de su región (p. ej. criaturas muertas en el pasillo).
+    const regionNames = new Set(regions.map((r) => r.region.name));
+    const old = scene.tokens.filter((t) => t.getFlag(MOD, "pool") && (regionNames.has(t.getFlag(MOD, "encounter")) || regions.some((r) => tokenInRegion(t, r.region)))).map((t) => t.id);
+    if (old.length) {
+      state.setupInProgress = true;
+      try { await scene.deleteEmbeddedDocuments("Token", old, { [MOD]: { setup: true } }); } finally { state.setupInProgress = false; }
+    }
+  }
+  const occ = occupiedCells(scene);
+  const usedKinds = new Map(); // nombre → regiones que ya lo usan (variedad entre regiones)
+  // v0.4.7 (decisiones del 13/10/2026):
+  // - Entre mazmorras: se evitan los tipos usados en las últimas N mazmorras (historial del mundo; el mismo mapa en otro
+  //   día cuenta como otra mazmorra). Si no queda alternativa, se usa el menos reciente.
+  // - Dentro de una mazmorra: hasta un % de los tipos de las regiones puede repetir un tipo de otra región del mismo mapa
+  //   (0 / 25 / 50 / 75 %). Mientras quede cupo, los tipos ya usados en el mapa pesan más (coherencia temática).
+  const depth = Math.max(0, Number(game.settings.get(MOD, "historyDepth")) || 0);
+  const history = depth ? (game.settings.get(MOD, "creatureHistory") ?? []).slice(-depth) : [];
+  const recent = new Map(); // tipo → antigüedad (1 = la mazmorra anterior)
+  history.forEach((h, i) => (h.kinds ?? []).forEach((k) => recent.set(k, Math.min(recent.get(k) ?? Infinity, history.length - i))));
+  const repeatPct = Math.min(75, Math.max(0, Number(options.repeatPct ?? game.settings.get(MOD, "mapRepeatPct")) || 0));
+  const repeatCap = Math.floor((repeatPct / 100) * regions.length * 3);
+  let repeats = 0, forcedRepeats = 0, historyHits = 0, extraKinds = 0;
+  // v0.4.8 (decisión del 13/10/2026): la repetición solo entre regiones de DISTINTA dificultad; con la misma, tipos distintos.
+  const usedByDiff = new Map(); // dificultad → Set de tipos
+  const report = [];
+  const creates = [];
+  const g = gridOf(scene);
+  const K = C();
+  for (const r of [...regions].sort(() => Math.random() - 0.5)) {
+    const rStyle = styleOf(r);
+    if (!rStyle) {
+      report.push({ region: r.region.name, dificultad: `${r.diff} ${DIFF_LABELS[r.diff]}`, tipo: "—", criaturas: 0, aviso: "sin tipo de mapa: no se puebla" });
+      continue;
+    }
+    const catalog = catalogs.get(rStyle);
+    const weakest = encounterBudget(lmin, 1, r.diff).total;
+    const strongest = encounterBudget(lmax, MAX_PARTY, r.diff).total;
+    const target = Math.round(strongest * 1.25);
+    const lo = Math.max(10, Math.floor(weakest / 4));
+    const hi = Math.max(lo, Math.floor(strongest / 2));
+    const window = catalog.filter((c) => c.xp >= lo && c.xp <= hi);
+    // Historial: fuera los tipos recientes; si no queda nada, los menos recientes.
+    const notRecent = (arr) => {
+      if (!recent.size) return arr;
+      const f = arr.filter((c) => !recent.has(c.key));
+      if (f.length) return f;
+      const oldest = Math.max(...arr.map((c) => recent.get(c.key) ?? Infinity));
+      return arr.filter((c) => (recent.get(c.key) ?? Infinity) === oldest);
+    };
+    // Relleno: cabe en el presupuesto del grupo más débil (1 PJ, nivel mínimo): garantiza que siempre haya encuentro.
+    const fillers = window.filter((c) => c.xp <= weakest);
+    // Tres escalones para que cualquier grupo de la banda tenga una combinación cercana a su presupuesto:
+    // relleno (grupo más débil), medio (grupo típico: 3 PJ del nivel central) y grande (grupo más fuerte).
+    const typical = encounterBudget(Math.round((lmin + lmax) / 2), 3, r.diff).total;
+    const bigMin = Math.min(hi, Math.ceil(target / maxPer));
+    const mids = window.filter((c) => c.xp > weakest && c.xp <= Math.max(weakest * 2, typical / 2));
+    const bigs = window.filter((c) => c.xp >= bigMin && c.xp > weakest);
+    const kinds = [];
+    const take = (arr, w = () => 1) => {
+      const base = notRecent(arr.filter((c) => !kinds.includes(c)));
+      if (!base.length) return null;
+      const sameDiff = usedByDiff.get(r.diff) ?? new Set();
+      const fresh = base.filter((c) => !usedKinds.has(c.key));
+      const canRepeat = repeats < repeatCap;
+      const repeatable = canRepeat ? base.filter((c) => usedKinds.has(c.key) && !sameDiff.has(c.key)) : [];
+      const notSameDiff = base.filter((c) => !sameDiff.has(c.key));
+      const pool = [...fresh, ...repeatable].length ? [...fresh, ...repeatable] : notSameDiff.length ? notSameDiff : base;
+      const k = pickWeighted(pool, (c) => w(c) * (canRepeat && usedKinds.has(c.key) ? 3 : 1));
+      if (usedKinds.has(k.key)) { if (canRepeat) repeats += 1; else forcedRepeats += 1; }
+      if (recent.has(k.key)) historyHits += 1;
+      kinds.push(k);
+      return k;
+    };
+    const filler = take(fillers, (c) => c.xp);
+    const mid = take(mids.length ? mids : window.filter((c) => c.xp > (filler?.xp ?? 0)));
+    const big = lmax > lmin || !mid ? take(bigs.length ? bigs : window.filter((c) => c.xp > (mid?.xp ?? 0))) : null;
+    const placed = [];
+    let poolXp = 0;
+    const counts = new Map();
+    const place = (k) => {
+      const n = SIZE_CELLS[k.size] ?? 1;
+      const cells = freeCellsInRegion(scene, r.region, n, occ);
+      if (!cells.length) return false;
+      const cellPos = cells[0];
+      for (let dc = 0; dc < n; dc++) for (let dr = 0; dr < n; dr++) occ.add(ckey(cellPos.c + dc, cellPos.r + dr));
+      counts.set(k.key, (counts.get(k.key) ?? 0) + 1);
+      placed.push({ k, cell: cellPos, num: counts.get(k.key) });
+      poolXp += k.xp;
+      return true;
+    };
+    // v0.4.9: se reservan 3 huecos para la reparación de cobertura (en E6/R1 la región se llenaba con relleno y no quedaba
+    // sitio para el tipo que cubría a los grupos pequeños: 44 % para 4 PJ de nivel 1).
+    const cap = Math.max(2, maxPer - 3);
+    const fillTier = (k, goal, maxN) => { if (!k) return; let n = 0; while (n < maxN && n * k.xp < goal && placed.length < cap && place(k)) n++; };
+    // 1) Relleno: hasta el presupuesto de 2 PJ del nivel mínimo (máx. 5).
+    fillTier(filler, encounterBudget(lmin, 2, r.diff).total, 5);
+    // 2) Medio: hasta el presupuesto del grupo típico (máx. 4).
+    fillTier(mid, typical, 4);
+    // 3) Resto con el tipo que permita llegar al objetivo del grupo más fuerte con los huecos que quedan.
+    let live = [big, mid, filler].filter(Boolean);
+    let guard = 0;
+    const fillTo = (limit) => {
+      while (poolXp < target && placed.length < limit && live.length && guard++ < 200) {
+        const need = (target - poolXp) / Math.max(1, limit - placed.length);
+        const enough = live.filter((k) => k.xp >= need);
+        const k = enough.length ? enough[Math.floor(Math.random() * enough.length)] : live.reduce((a, b) => (b.xp > a.xp ? b : a));
+        if (!place(k)) live = live.filter((x) => x !== k);
+      }
+    };
+    fillTo(cap);
+    // Cobertura: para cada grupo posible de la banda (nivel × 1–5 PJ), % del presupuesto que la reserva puede llenar.
+    const coverage = (xps) => {
+      let w = { pct: 100, grupo: null };
+      for (let lv = lmin; lv <= lmax; lv++) {
+        for (let size = 1; size <= MAX_PARTY; size++) {
+          const b = encounterBudget(lv, size, r.diff).total;
+          const pct = Math.round((bestFill(xps.map((xp) => ({ xp })), b) / b) * 100);
+          if (pct < w.pct) w = { pct, grupo: `${size} PJ nv ${lv}` };
+        }
+      }
+      return w;
+    };
+    // Reparación de huecos: mientras quede sitio, añade la criatura que más sube la peor cobertura. Candidatos: los tipos ya
+    // elegidos y, si la peor cobertura está por debajo del 65 %, UN tipo nuevo (sin repetir tipos de la mazmorra ni del
+    // historial). v0.4.9: un solo bucle (antes el relleno ocupaba los huecos y el tipo nuevo no cabía).
+    let worst = coverage(placed.map((p) => p.k.xp));
+    const used = [...new Set(placed.map((p) => p.k))];
+    const sameDiffX = usedByDiff.get(r.diff) ?? new Set();
+    const extraPool = notRecent(window.filter((c) => !kinds.includes(c) && !usedKinds.has(c.key) && !sameDiffX.has(c.key)));
+    let extraDone = false;
+    for (let extra = 0; worst.pct < 85 && placed.length < maxPer && extra < 8; extra++) {
+      const cands = extraDone || worst.pct >= 65 ? used : [...used, ...extraPool];
+      let bestK = null, bestW = worst;
+      for (const k of cands) {
+        const w = coverage([...placed.map((p) => p.k.xp), k.xp]);
+        if (w.pct > bestW.pct) { bestW = w; bestK = k; }
+      }
+      if (!bestK || !place(bestK)) break;
+      if (!used.includes(bestK)) { used.push(bestK); kinds.push(bestK); live.push(bestK); extraDone = true; extraKinds += 1; }
+      worst = bestW;
+    }
+    // Completar con los huecos que queden si la reserva no llega al objetivo del grupo más fuerte.
+    fillTo(maxPer);
+    worst = coverage(placed.map((p) => p.k.xp));
+    kinds.forEach((k) => usedKinds.set(k.key, (usedKinds.get(k.key) ?? 0) + 1));
+    usedByDiff.set(r.diff, new Set([...(usedByDiff.get(r.diff) ?? []), ...kinds.map((k) => k.key)]));
+    for (const p of placed) {
+      const actor = await worldActorFor(p.k);
+      const td = (await actor.getTokenDocument({
+        x: p.cell.c * g.size, y: p.cell.r * g.size, hidden: true, disposition: K.HOSTILE, actorLink: false,
+        name: `${actor.name} ${String.fromCharCode(64 + p.num)}`,
+        flags: { [MOD]: { pool: true, ignore: true, encounter: r.region.name, selected: false } }
+      })).toObject();
+      creates.push(td);
+    }
+    report.push({
+      region: r.region.name, dificultad: `${r.diff} ${DIFF_LABELS[r.diff]}`, tipo: `${r.typeNum ?? "escena"} ${MAP_STYLES[rStyle].label}`, objetivoXp: target, reservaXp: poolXp, criaturas: placed.length,
+      tipos: [...counts.entries()].map(([k, q]) => `${q}× ${catalog.find((c) => c.key === k)?.name}`).join(", "),
+      CR: `${crLabel(xpToCr(lo))}–${crLabel(xpToCr(hi))}`, coberturaMin: `${worst.pct} %${worst.grupo ? ` (${worst.grupo})` : ""}`,
+      aviso: !placed.length ? "sin hueco o sin criaturas del estilo" : poolXp < strongest ? `reserva < presupuesto máximo (${strongest}); región pequeña o tope de ${maxPer}` : null
+    });
+  }
+  state.setupInProgress = true;
+  try {
+    if (creates.length) await scene.createEmbeddedDocuments("Token", creates, { [MOD]: { setup: true } });
+    await scene.update({ ...(style ? { [`flags.${MOD}.style`]: style } : {}), [`flags.${MOD}.levels`]: [lmin, lmax], [`flags.${MOD}.watch`]: true }, { [MOD]: { setup: true } });
+    if (scene.getFlag(MOD, "encounters")) await scene.unsetFlag(MOD, "encounters");
+  } finally {
+    state.setupInProgress = false;
+  }
+  report.sort((a, b) => a.region.localeCompare(b.region, undefined, { numeric: true }));
+  const kindsUsed = [...usedKinds.keys()];
+  const hist = [...(game.settings.get(MOD, "creatureHistory") ?? []), { scene: scene.name, at: new Date().toISOString(), kinds: kindsUsed }].slice(-20);
+  await game.settings.set(MOD, "creatureHistory", hist);
+  const variedad = { repeticionMax: `${repeatPct} %`, cupo: repeatCap, repetidos: repeats, repetidosForzados: forcedRepeats, tiposExtraCobertura: extraKinds,
+    historial: depth ? `${history.length} mazmorra(s), ${recent.size} tipos evitados` : "desactivado", tiposDelHistorial: historyHits, reason: options.reason ?? null };
+  await addEvent({ type: "encounter-populate", scene: scene.name, style: style ?? "por región", difficultyOffset: offset, levels: [lmin, lmax], variedad, regions: report });
+  console.log(`${MOD} | variedad:`, variedad);
+  console.log(`${MOD} | "${scene.name}" poblada (${style ? MAP_STYLES[style].label : "tipo por región"}, niveles ${lmin}–${lmax}${offset ? `, dificultad ${offset > 0 ? "+" : ""}${offset}` : ""}): ${creates.length} criaturas ocultas.`);
+  console.table(report);
+  return report;
+}
+
+/* ======================= Evaluación por eventos (visión) ======================= */
+
+function schedule(scene, trigger) {
+  if (!state.executor || state.setupInProgress || !scene?.getFlag(MOD, "watch")) return;
+  checkPendingStarts(`evento:${trigger.kind}`);
+  checkAiWatchdogs(`evento:${trigger.kind}`);
+  trigger.at ??= Date.now();
+  let q = state.queues.get(scene.id);
+  if (!q) state.queues.set(scene.id, (q = { busy: false, pending: null }));
+  if (q.busy) {
+    if (q.pending) state.counters.coalesced += 1;
+    q.pending = trigger;
+    return;
+  }
+  q.busy = true;
+  (async () => {
+    let t = trigger;
+    while (t) {
+      try {
+        await evaluate(scene, t);
+      } catch (err) {
+        state.counters.errors += 1;
+        console.error(`${MOD} | error evaluando`, err);
+        await addEvent({ type: "error", where: "evaluate", scene: scene.name, msg: err.message });
+      }
+      t = q.pending;
+      q.pending = null;
+    }
+    q.busy = false;
+  })();
+}
+
+function computeSightings(scene) {
+  const tokens = [...scene.tokens];
+  const pcs = tokens.filter(isPC);
+  const hostiles = tokens.filter(isHostileCandidate);
+  const excluded = tokens.filter((t) => !isPC(t) && exclusionReason(t))
+    .map((t) => ({ name: t.name, reason: exclusionReason(t), disposition: t.disposition, invisible: isInvisible(t) }));
+  const npcSight = game.settings.get(MOD, "npcSightTriggers");
+  const pairs = [];
+  for (const pc of pcs) {
+    // v0.6.0.5: un PJ a 0 PG (inconsciente) o muerto no ve ni dispara encuentros (tras una derrota se volvía a crear el
+    // combate con los PJ caídos). Sigue entrando en el combate si lo dispara otro PJ.
+    if (!isAlive(pc)) continue;
+    for (const h of hostiles) {
+      const r = canSee(scene, pc, h);
+      const cw = canvasWallsBlocked(scene, pc, h);
+      const geoWall = r.reason === "muro";
+      const comparable = ["ok", "muro", "oscuridad", "distancia", "invisible"].includes(r.reason);
+      const mismatch = comparable && typeof cw === "boolean" && cw !== geoWall;
+      pairs.push({ dir: "pj", pc: pc.name, pcId: pc.id, h: h.name, hId: h.id, ...r, canvasWalls: cw === null ? "n/a" : cw, mismatch });
+      // El hostil ve al PJ (PJ visible: no oculto por el GM, vivo)
+      if (npcSight && !pc.hidden && isAlive(pc)) {
+        const rn = canSee(scene, h, pc);
+        pairs.push({ dir: "npc", pc: pc.name, pcId: pc.id, h: h.name, hId: h.id, ...rn, canvasWalls: "n/a", mismatch: false });
+      }
+    }
+  }
+  return { pcs, hostiles, pairs, excluded };
+}
+
+async function evaluate(scene, trigger) {
+  // v0.5.1: Sigilo antes de calcular quién ve a quién.
+  if (!trigger.dryRun) await checkStealth(scene);
+  const t0 = performance.now();
+  const { pcs, pairs, excluded } = computeSightings(scene);
+  const ms = +(performance.now() - t0).toFixed(2);
+  state.counters.evals += 1;
+  state.counters.canvasChecks += pairs.filter((p) => p.canvasWalls !== "n/a").length;
+  const mism = pairs.filter((p) => p.mismatch);
+  state.counters.mismatches += mism.length;
+
+  const seen = pairs.filter((p) => p.seen);
+  state.last = { scene: scene.name, trigger: trigger.kind, ms, seen: seen.length, pairs: pairs.length, at: new Date().toLocaleTimeString() };
+
+  await addEvent({
+    type: "eval",
+    scene: scene.name,
+    trigger: trigger.kind,
+    by: trigger.user ?? null,
+    doc: trigger.doc ?? null,
+    queueMs: Date.now() - trigger.at,
+    calcMs: ms,
+    viewing: canvas?.scene?.id === scene.id ? "esta" : canvas?.scene?.name ?? "ninguna",
+    env: envSnapshot(scene),
+    pcs: pcs.map((t) => ({ name: t.name, ...posOf(t), docX: t.x, docY: t.y, darkFt: darkRange(t), invisFt: senseRange(t, INVIS_MODES), sight: t.sight?.enabled !== false })),
+    pairs: pairs.map(({ dir, pc, h, hId, seen, reason, via, distFt, canvasWalls, mismatch }) => {
+      const ht = scene.tokens.get(hId);
+      const hp = ht ? posOf(ht) : {};
+      return { dir, pc, h, hx: hp.x, hy: hp.y, seen, reason, via, distFt, canvasWalls, mismatch };
+    }),
+    excluded
+  });
+  if (mism.length) await addEvent({ type: "mismatch", scene: scene.name, pairs: mism.map(({ pc, h, reason, canvasWalls }) => ({ pc, h, geo: reason, canvasWalls })) });
+
+  // v0.5.0: memoria de la última posición vista por cada hostil en combate y combatientes ocultos que ya se ven.
+  const current = ourCombat(scene.id);
+  if (current && seen.length && !trigger.dryRun) {
+    noteSightings(scene, current, seen);
+    await revealSeenCombatants(scene, current, seen);
+  }
+  if (seen.length && !trigger.dryRun) await ensureCombat(scene, pcs, seen, trigger);
+  renderHud();
+}
+
+function noteSightings(scene, combat, seen) {
+  const inCombat = new Set(combat.combatants.map((c) => c.tokenId));
+  const pairs = seen.filter((p) => p.dir === "npc" && inCombat.has(p.hId));
+  if (!pairs.length) return;
+  const g = gridInfo(scene);
+  if (!g.ok) return;
+  for (const p of pairs) {
+    const pc = scene.tokens.get(p.pcId);
+    if (pc) rememberSighting({ id: p.hId }, { token: pc, pc: pc.name }, combat, g);
+  }
+}
+
+// v0.5.0: un hostil de la región que entró al combate sin ser visto tiene el combatiente oculto; en cuanto un PJ lo ve,
+// se muestra en el registro de combate.
+async function revealSeenCombatants(scene, combat, seen) {
+  const seenByPc = new Set(seen.filter((p) => p.dir === "pj").map((p) => p.hId));
+  for (const c of combat.combatants) {
+    if (!c.hidden || !seenByPc.has(c.tokenId) || scene.tokens.get(c.tokenId)?.hidden) continue;
+    await revealCombatant(combat, c, "un PJ lo ve");
+  }
+}
+
+// v0.5.0 (decisión del 13/10/2026): los hostiles elegidos de las regiones del combate que nadie ha visto entran también
+// (lo "oyen") con el combatiente oculto, tiran iniciativa y acuden hacia el PJ más cercano. No entran los Hidden ni los
+// que el GM retiró del combate (esos solo vuelven si un PJ los ve).
+async function joinRegionMates(combat, scene) {
+  const K = C();
+  const inCombat = new Set(combat.combatants.map((c) => c.tokenId));
+  const regions = new Set([...(combat.getFlag(MOD, "regions") ?? []),
+    ...combat.combatants.map((c) => scene.tokens.get(c.tokenId)).filter((t) => t && !isPC(t)).map((t) => t.getFlag(MOD, "encounter")).filter(Boolean)]);
+  if (!regions.size) return [];
+  if (regions.size !== (combat.getFlag(MOD, "regions") ?? []).length) await combat.setFlag(MOD, "regions", [...regions]);
+  const mates = scene.tokens.filter((t) => !inCombat.has(t.id) && !isPC(t) && t.disposition === K.HOSTILE && !t.hidden && isAlive(t)
+    && regions.has(t.getFlag(MOD, "encounter")) && t.getFlag(MOD, "selected") && !t.getFlag(MOD, "gmRemoved"));
+  if (!mates.length) return [];
+  await scene.updateEmbeddedDocuments("Token", mates.map((t) => ({ _id: t.id, [`flags.${MOD}.heard`]: true, [`flags.${MOD}.turnsTaken`]: 0 })), { [MOD]: { setup: true } });
+  const created = await combat.createEmbeddedDocuments("Combatant", mates.map((t) => ({ ...combatantData(scene, t.id), hidden: true })));
+  await dedupeCombatants(combat, "region-mates");
+  await addEvent({ type: "combat-join-unseen", scene: scene.name, combat: combat.id, regions: [...regions], joined: mates.map((t) => t.name), note: "combatiente oculto hasta que un PJ lo vea" });
+  return created;
+}
+
+// Hostiles con ventaja en la iniciativa: los que ven a un PJ sin que ningún PJ los vea a ellos.
+function ambushIds(seen) {
+  const seenByPc = new Set(seen.filter((p) => p.dir === "pj").map((p) => p.hId));
+  return new Set(seen.filter((p) => p.dir === "npc" && !seenByPc.has(p.hId)).map((p) => p.hId));
+}
+
+// v0.4.3: el contador de turnos (índice de la rotación del LLM) empieza en 0 en cada combate.
+// v0.5.0: también quita "heard" (entró por el ruido) y "gmRemoved" (retirado por el GM): ahora entra porque se ve.
+async function resetTurns(scene, ids) {
+  const ups = ids.map((id) => scene.tokens.get(id)).filter((t) => t && !isPC(t) && (t.getFlag(MOD, "turnsTaken") || t.getFlag(MOD, "heard") || t.getFlag(MOD, "gmRemoved")))
+    .map((t) => ({ _id: t.id, [`flags.${MOD}.turnsTaken`]: 0, [`flags.${MOD}.heard`]: false, [`flags.${MOD}.gmRemoved`]: false }));
+  if (ups.length) await scene.updateEmbeddedDocuments("Token", ups, { [MOD]: { setup: true } });
+}
+
+// v0.5.1: un tokenId solo una vez por combate (en C8 se duplicaron PJ y hostiles por una carrera con npc.start).
+async function dedupeCombatants(combat, why) {
+  const seenIds = new Set(), extra = [];
+  const list = [...combat.combatants].sort((a, b) => (b.initiative !== null) - (a.initiative !== null));
+  for (const c of list) { if (seenIds.has(c.tokenId)) extra.push(c); else seenIds.add(c.tokenId); }
+  if (!extra.length) return 0;
+  await combat.deleteEmbeddedDocuments("Combatant", extra.map((c) => c.id));
+  await addEvent({ type: "combat-dedupe", combat: combat.id, why, removed: extra.map((c) => c.name) });
+  return extra.length;
+}
+
+async function ensureCombat(scene, pcs, seen, trigger) {
+  // v0.5.1: si ya se está creando un combate en esta escena (visión o npc.start), no se toca.
+  if (state.combatBusy.has(scene.id)) {
+    await addEvent({ type: "combat-skip", scene: scene.name, reason: "combate creándose en esta escena" });
+    return;
+  }
+  state.combatBusy.add(scene.id);
+  try {
+    return await ensureCombatInner(scene, pcs, seen, trigger);
+  } finally {
+    state.combatBusy.delete(scene.id);
+  }
+}
+
+async function ensureCombatInner(scene, pcs, seen, trigger) {
+  const scope = game.settings.get(MOD, "combatScope");
+  const pcIds = scope === "party" ? pcs.map((t) => t.id) : [...new Set(seen.map((p) => p.pcId))];
+  const hIds = [...new Set(seen.map((p) => p.hId))];
+  const wanted = [...pcIds, ...hIds];
+  const adv = game.settings.get(MOD, "npcAmbushAdvantage") ? ambushIds(seen) : new Set();
+
+  const existing = game.combats.find((c) => (c.scene?.id ?? c._source?.scene) === scene.id);
+  const t0 = Date.now();
+  if (existing) {
+    const have = new Set(existing.combatants.map((c) => c.tokenId));
+    const missing = wanted.filter((id) => !have.has(id));
+    if (!missing.length) {
+      await addEvent({ type: "combat-skip", scene: scene.name, combat: existing.id, reason: "ya existe con todos" });
+      return;
+    }
+    await resetTurns(scene, missing);
+    const created = await existing.createEmbeddedDocuments("Combatant", missing.map((id) => combatantData(scene, id)));
+    await dedupeCombatants(existing, "combat-add");
+    state.counters.adds += 1;
+    await addEvent({ type: "combat-add", scene: scene.name, combat: existing.id, started: existing.started, added: missing.map((id) => scene.tokens.get(id)?.name) });
+    const npcs = created.filter((c) => !c.hasPlayerOwner);
+    if (npcs.length) {
+      await rollNpcInit(existing, npcs, adv, "npc-joined");
+      await say(scene, `<p><b>${npcs.map((c) => c.name).join(", ")}</b> se une${npcs.length > 1 ? "n" : ""} al combate.</p>`);
+    }
+    // v0.5.0: si entra un hostil de otra región, sus compañeros no vistos también acuden.
+    const mates = await joinRegionMates(existing, scene);
+    if (mates.length) await rollNpcInit(existing, mates, new Set(), "npc-oido");
+    return;
+  }
+  await resetTurns(scene, wanted);
+  const combat = await Combat.implementation.create({
+    scene: scene.id,
+    active: true,
+    // v0.4.8: el plazo de iniciativa existe desde la creación (antes se fijaba después, y un evento en ese hueco empezaba
+    // el combate sin iniciativas).
+    flags: { [MOD]: { encounter: true, trigger: trigger.kind, createdAt: Date.now(), initDeadline: Date.now() + game.settings.get(MOD, "initiativeTimeoutSec") * 1000 } }
+  });
+  await combat.createEmbeddedDocuments("Combatant", wanted.map((id) => combatantData(scene, id)));
+  await dedupeCombatants(combat, "combat-create");
+  // v0.5.0: hostiles de las mismas regiones que nadie ha visto: entran con el combatiente oculto (tiran iniciativa en
+  // openEncounter, como el resto de hostiles).
+  const mates = await joinRegionMates(combat, scene);
+  state.counters.combats += 1;
+  await addEvent({
+    type: "combat-create",
+    scene: scene.name,
+    combat: combat.id,
+    trigger: trigger.kind,
+    by: trigger.user ?? null,
+    eventToCombatMs: Date.now() - trigger.at,
+    createMs: Date.now() - t0,
+    combatants: wanted.map((id) => scene.tokens.get(id)?.name),
+    seenPairs: seen.map((p) => `${p.dir === "npc" ? `${p.h}→${p.pc}` : `${p.pc}→${p.h}`} (${p.dir}, ${p.via}, ${p.distFt} ft)`),
+    ambush: [...adv].map((id) => scene.tokens.get(id)?.name),
+    unseenJoined: mates.map((c) => c.name)
+  });
+  await openEncounter(combat, scene, seen, adv);
+}
+
+/* ======================= Inicio del combate ======================= */
+
+const pendingTimers = new Map();
+
+const ourCombat = (sceneId) =>
+  game.combats.find((c) => c.getFlag(MOD, "encounter") && (c.scene?.id ?? c._source?.scene) === sceneId);
+
+async function say(scene, html) {
+  return ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: html, flags: { [MOD]: { notice: true, scene: scene?.id ?? null } } });
+}
+
+async function rollInit(combat, combatantIds, why) {
+  state.rolling ??= new Set();
+  if (!combatantIds.length) return;
+  if (state.rolling.has(combat.id)) {
+    await addEvent({ type: "initiative-skip", combat: combat.id, why, note: "ya había una tirada en curso" });
+    return;
+  }
+  state.rolling.add(combat.id);
+  try {
+    await combat.rollInitiative(combatantIds);
+    await addEvent({ type: "initiative-roll", combat: combat.id, why, names: combatantIds.map((id) => combat.combatants.get(id)?.name) });
+  } catch (err) {
+    state.counters.errors += 1;
+    await addEvent({ type: "error", where: "rollInitiative", why, msg: err.message });
+  } finally {
+    state.rolling.delete(combat.id);
+  }
+}
+
+// Iniciativa de los hostiles; los de emboscada (ven sin ser vistos) tiran con ventaja.
+// dnd5e: Combatant5e#getInitiativeRoll → Actor5e#getInitiativeRoll, que usa _cachedInitiativeRoll si existe.
+async function rollNpcInit(combat, npcCombatants, adv, why) {
+  const normal = npcCombatants.filter((c) => !adv.has(c.tokenId)).map((c) => c.id);
+  const withAdv = npcCombatants.filter((c) => adv.has(c.tokenId));
+  if (normal.length) await rollInit(combat, normal, why);
+  for (const c of withAdv) {
+    const actor = c.actor;
+    try {
+      if (actor?.getInitiativeRoll) actor._cachedInitiativeRoll = actor.getInitiativeRoll({ advantage: true });
+      await rollInit(combat, [c.id], `${why}+ventaja`);
+      await addEvent({ type: "initiative-advantage", combat: combat.id, name: c.name, initiative: combat.combatants.get(c.id)?.initiative ?? null, formula: actor?._cachedInitiativeRoll?.formula ?? null });
+    } finally {
+      if (actor) delete actor._cachedInitiativeRoll;
+    }
+  }
+}
+
+// v1.0.0: Foundry (v13+) agrupa en el registro de combate a los combatientes con el mismo actor base, la misma
+// disposición y la misma iniciativa. Agrupados, marcar a uno como derrotado (Midi) alcanzaba a los demás. Los empates
+// entre criaturas del mismo actor se deshacen con centésimas: primero el de más Destreza, después al azar. Solo se baja
+// la iniciativa de los que van detrás (N → N−0,01, N−0,02…), así que el orden respecto a los demás no cambia.
+async function untieSameActor(combat, why) {
+  if (!combat || !game.combats.has(combat.id)) return;
+  const list = combat.combatants.map((c) => ({ id: c.id, name: c.name, actorId: c.actorId, disposition: c.token?.disposition ?? null,
+    initiative: c.initiative, hasPlayerOwner: c.hasPlayerOwner, dex: Number(c.actor?.system?.abilities?.dex?.mod) || 0 }));
+  const plan = untiePlan(list);
+  if (!plan.length) return;
+  try {
+    await combat.updateEmbeddedDocuments("Combatant", plan.map(({ _id, initiative }) => ({ _id, initiative })));
+    await addEvent({ type: "initiative-untie", combat: combat.id, why, changes: plan.map((p) => `${p.name}: ${p.from} → ${p.initiative}`) });
+  } catch (err) {
+    await addEvent({ type: "error", where: "initiative-untie", msg: err.message });
+  }
+}
+
+async function openEncounter(combat, scene, seen, adv = new Set()) {
+  const timeout = game.settings.get(MOD, "initiativeTimeoutSec");
+  const deadline = Date.now() + timeout * 1000;
+  await combat.setFlag(MOD, "initDeadline", deadline);
+  const npcs = combat.combatants.filter((c) => !c.hasPlayerOwner);
+  const pcs = combat.combatants.filter((c) => c.hasPlayerOwner);
+  const quien = [...new Set(seen.map((p) => p.h))].join(", ");
+  const ambush = adv.size ? `<p><b>¡Emboscada!</b> ${[...adv].map((id) => scene.tokens.get(id)?.name).join(", ")} os ha${adv.size > 1 ? "n" : ""} visto primero.</p>` : "";
+  const text = `¡Combate! Os enfrentáis a ${quien}. Tirad iniciativa en el registro de combate (${timeout} s). No podéis moveros hasta que empiece.`;
+  await say(scene, `<h3>¡Combate!</h3><p>Os enfrentáis a <b>${quien}</b>.</p>${ambush}<p>Tirad <b>iniciativa</b> en el registro de combate: ${pcs.map((c) => c.name).join(", ")}. Tenéis ${timeout} s; si no, se tirará automáticamente.</p><p>No podéis moveros hasta que empiece el combate.</p>`);
+  game.socket.emit(`module.${MOD}`, { type: "encounter", sceneId: scene.id, combatId: combat.id, text });
+  pullPlayers(scene, combat, "encuentro");
+  await addEvent({ type: "encounter-open", scene: scene.name, combat: combat.id, deadline: new Date(deadline).toISOString(), pcs: pcs.map((c) => c.name), npcs: npcs.map((c) => c.name) });
+  await rollNpcInit(combat, npcs, adv, "npc-auto");
+  armTimer(combat.id, deadline);
+  await checkStart(combat);
+}
+
+function armTimer(combatId, deadline) {
+  clearTimeout(pendingTimers.get(combatId));
+  pendingTimers.set(combatId, setTimeout(() => {
+    const c = game.combats.get(combatId);
+    if (c) checkStart(c, "timer");
+  }, Math.max(0, deadline - Date.now()) + 500));
+}
+
+async function checkStart(combat, via = "event") {
+  if (!state.executor || !combat?.getFlag(MOD, "encounter") || combat.started) return;
+  // v0.4.8: un combate sin combatientes (aún creándose) nunca empieza.
+  if (!combat.combatants.size) return;
+  state.starting ??= new Set();
+  if (state.starting.has(combat.id) || state.rolling?.has(combat.id)) return;
+  const missing = combat.combatants.filter((c) => c.initiative === null || c.initiative === undefined);
+  const deadline = combat.getFlag(MOD, "initDeadline") ?? 0;
+  if (missing.length) {
+    if (Date.now() < deadline) return;
+    await addEvent({ type: "initiative-timeout", combat: combat.id, via, lateMs: Date.now() - deadline, names: missing.map((c) => c.name) });
+    await rollInit(combat, missing.map((c) => c.id), "timeout");
+    if (combat.combatants.some((c) => c.initiative === null || c.initiative === undefined)) return;
+  }
+  state.starting.add(combat.id);
+  try {
+    await combat.startCombat();
+    clearTimeout(pendingTimers.get(combat.id));
+    pendingTimers.delete(combat.id);
+    const order = combat.turns.map((c) => `${c.name} (${c.initiative})`).join(", ");
+    await addEvent({ type: "combat-start", combat: combat.id, via, order, firstTurn: combat.combatant?.name ?? null });
+    const scene = combat.scene ?? game.scenes.get(combat._source?.scene);
+    if (scene) await say(scene, `<p><b>Empieza el combate.</b> Orden: ${order}.</p><p>Turno de <b>${combat.combatant?.name ?? "?"}</b>.</p>`);
+  } catch (err) {
+    state.counters.errors += 1;
+    await addEvent({ type: "error", where: "startCombat", msg: err.message });
+  } finally {
+    state.starting.delete(combat.id);
+  }
+  driveTurn(combat, "combat-start");
+}
+
+function checkPendingStarts(via) {
+  for (const c of game.combats) if (c.getFlag(MOD, "encounter") && !c.started) checkStart(c, via);
+}
+
+function movementBlock(doc, changes) {
+  if (game.user.isGM || !game.settings.get(MOD, "lockMovement")) return null;
+  if (!["x", "y", "elevation"].some((k) => k in changes)) return null;
+  // v0.6.0.5: un PJ a 0 PG (inconsciente) o muerto no puede moverse, esté o no en combate.
+  if (isPC(doc) && doc.actor) {
+    const hp = hpOf(doc).value;
+    if (doc.actor.statuses?.has?.("dead")) return "Tu personaje está muerto: no puede moverse.";
+    if ((hp !== null && hp <= 0) || doc.actor.statuses?.has?.("unconscious")) return "Tu personaje está a 0 PG (inconsciente): no puede moverse.";
+  }
+  const combat = ourCombat(doc.parent?.id);
+  if (!combat || !combat.combatants.some((c) => c.tokenId === doc.id)) return null;
+  if (!combat.started) return "Esperando iniciativa: no puedes moverte hasta que empiece el combate.";
+  if (combat.combatant?.tokenId !== doc.id) return `No es tu turno (turno de ${combat.combatant?.name ?? "?"}).`;
+  return null;
+}
+
+function combatantData(scene, tokenId) {
+  const t = scene.tokens.get(tokenId);
+  return { tokenId, sceneId: scene.id, actorId: t?.actorId ?? null, hidden: false };
+}
+
+/* ======================= IA de NPC: turno ======================= */
+
+// v0.6.2: la clave del turno no lleva el índice del turno. Al borrar un combatiente anterior al actual (un PJ que sale de
+// la mazmorra, un hostil Hidden, un duplicado), Foundry reajusta el índice para mantener al combatiente actual; con el
+// índice en la clave, la IA de ese NPC se cortaba y volvía a empezar su turno. Un combatiente juega una vez por ronda.
+const turnKey = (c) => `${c.id}:${c.round}:${c.combatant?.id ?? "-"}`;
+const INCAP = ["incapacitated", "paralyzed", "petrified", "stunned", "unconscious", "dead"];
+
+function sceneOfCombat(combat) {
+  return combat.scene ?? game.scenes.get(combat._source?.scene) ?? null;
+}
+
+/* ======================= Fin del combate, invisibilidad y escena de los jugadores (v0.4.4) ======================= */
+// Decisiones (13/10/2026):
+// - Victoria: todos los hostiles de la región del encuentro (los elegidos y visibles; si no hay región, los del combate) a 0 PG.
+// - Derrota: todos los PJ del combate a 0 PG.
+// - XP: se acumula en la escena (flag xpPool) y se entrega al completar la mazmorra (fase posterior). Derrota = 0.
+// - Invisible: termina al hacer una tirada de ataque, causar daño o lanzar un conjuro (como el conjuro Invisibilidad 2024).
+// - Al empezar un combate, los jugadores con PJ en él pasan a ver su escena.
+
+const downed = (t) => !!t?.actor?.statuses?.has?.("dead") || (hpOf(t).value !== null && hpOf(t).value <= 0);
+
+function combatSides(combat) {
+  const scene = sceneOfCombat(combat);
+  if (!scene) return null;
+  const toks = combat.combatants.map((c) => scene.tokens.get(c.tokenId)).filter(Boolean);
+  const pcs = toks.filter(isPC);
+  const hostilesInCombat = toks.filter((t) => !isPC(t) && t.disposition === C().HOSTILE);
+  // v0.5.0: las regiones del combate quedan en sus flags (si el GM retira al último hostil de una región, sigue contando).
+  const regions = new Set([...(combat.getFlag(MOD, "regions") ?? []), ...hostilesInCombat.map((t) => t.getFlag(MOD, "encounter")).filter(Boolean)]);
+  const fromRegions = scene.tokens.filter((t) => !isPC(t) && regions.has(t.getFlag(MOD, "encounter"))
+    && t.getFlag(MOD, "selected") && t.actor);
+  // v0.5.0: los retirados del combate por el GM (Hidden) siguen contando como Hidden para el final.
+  const removed = (combat.getFlag(MOD, "gmRemoved") ?? []).map((id) => scene.tokens.get(id)).filter((t) => t?.actor);
+  const all = [...new Map([...hostilesInCombat, ...fromRegions, ...removed].map((t) => [t.id, t])).values()];
+  // v0.4.10: los hostiles Hidden (ocultos por el GM) no cuentan para la victoria ni para la XP.
+  // Uno retirado por el GM que vuelve a mostrarse no cuenta hasta que un PJ lo vea y entre de nuevo al combate.
+  const inCombat = new Set(hostilesInCombat.map((t) => t.id));
+  const outByGm = (t) => !inCombat.has(t.id) && !!t.getFlag(MOD, "gmRemoved");
+  const hostiles = all.filter((t) => !t.hidden && !outByGm(t));
+  const hiddenHostiles = all.filter((t) => t.hidden || outByGm(t));
+  return { scene, pcs, hostiles, hiddenHostiles, regions: [...regions] };
+}
+
+async function checkCombatEnd(combat, via) {
+  if (!state.executor || !combat?.getFlag(MOD, "encounter") || !combat.started || !game.combats.has(combat.id)) return null;
+  state.ending ??= new Set();
+  if (state.ending.has(combat.id)) return "terminando";
+  const sides = combatSides(combat);
+  if (!sides || !sides.pcs.length || !(sides.hostiles.length + sides.hiddenHostiles.length)) return null;
+  const victory = sides.hostiles.every(downed);
+  // v1.0.0: con "Derrota del grupo = tras las salvaciones", un PJ a 0 PG que aún tira salvaciones no cuenta como caído.
+  const defeatMode = game.settings.get(MOD, "defeatMode") === "deathSaves" ? "deathSaves" : "zero";
+  const defeat = !victory && sides.pcs.every((t) => pcIsOut(t.actor, defeatMode, MOD));
+  if (!victory && !defeat) return null;
+  state.ending.add(combat.id);
+  try {
+    const { scene } = sides;
+    const xp = victory ? sides.hostiles.reduce((s, t) => s + crToXp(t.actor?.system?.details?.cr ?? 0), 0) : 0;
+    let pool = Number(scene.getFlag(MOD, "xpPool")) || 0;
+    if (xp) { pool += xp; await scene.setFlag(MOD, "xpPool", pool); }
+    await addEvent({ type: "combat-end", combat: combat.id, scene: scene.name, result: victory ? "victoria" : "derrota", via, round: combat.round,
+      xp, xpPool: pool, regions: sides.regions, hostiles: sides.hostiles.map((t) => `${t.name} ${hpOf(t).value}`), ignoredHidden: sides.hiddenHostiles.map((t) => t.name), pcs: sides.pcs.map((t) => `${t.name} ${hpOf(t).value}`) });
+    Hooks.callAll(`${MOD}.combatEnd`, { scene, combat, xp, victory }); // v0.6.0: XP acumulada en la partida
+    if (victory) await say(scene, `<h3>¡Victoria!</h3><p>No quedan enemigos en pie${sides.regions.length ? ` en ${sides.regions.join(", ")}` : ""}. XP del combate: <b>${xp}</b> (acumulada: ${pool}; se entrega al completar la mazmorra).</p>`);
+    else await say(scene, `<h3>Derrota</h3><p>Todo el grupo ha caído. El combate termina.</p>`);
+    clearTimeout(pendingTimers.get(combat.id));
+    state.aiDeadline.delete(combat.id);
+    await combat.delete();
+    return victory ? "victoria" : "derrota";
+  } catch (err) {
+    state.counters.errors += 1;
+    await addEvent({ type: "error", where: "checkCombatEnd", msg: err.message });
+    return null;
+  } finally {
+    state.ending.delete(combat.id);
+  }
+}
+
+// v0.5.0: retira del combate a un hostil que el GM ha pasado a Hidden. Queda anotado en el combate (flag gmRemoved) para
+// el final del combate y para que no vuelva a entrar "por el ruido".
+async function removeHiddenCombatant(combat, cbt, tokenDoc) {
+  state.removing ??= new Set();
+  if (state.removing.has(cbt.id)) return;
+  state.removing.add(cbt.id);
+  try {
+    const wasCurrent = combat.started && combat.combatant?.id === cbt.id;
+    const removed = [...new Set([...(combat.getFlag(MOD, "gmRemoved") ?? []), tokenDoc.id])];
+    await combat.setFlag(MOD, "gmRemoved", removed);
+    await tokenDoc.update({ [`flags.${MOD}.gmRemoved`]: true, [`flags.${MOD}.heard`]: false }, { [MOD]: { setup: true } });
+    await cbt.delete();
+    state.lastSeen.delete(tokenDoc.id);
+    await addEvent({ type: "gm-hide", npc: tokenDoc.name, hidden: true, combat: combat.id, action: "retirado del combate", wasCurrent, started: combat.started, now: combat.combatant?.name ?? null });
+    if (!game.combats.has(combat.id)) return;
+    if (combat.started) {
+      if (await checkCombatEnd(combat, "hidden-gm")) return;
+      // Si era su turno, el turno pasa al siguiente: que la IA lo juegue si es un hostil.
+      if (wasCurrent) driveTurn(combat, "hidden-gm");
+    }
+  } catch (err) {
+    state.counters.errors += 1;
+    await addEvent({ type: "error", where: "removeHiddenCombatant", npc: tokenDoc.name, msg: err.message });
+  } finally {
+    state.removing.delete(cbt.id);
+  }
+}
+
+function checkEndForActor(actor, via) {
+  for (const c of game.combats) {
+    if (!c.getFlag(MOD, "encounter") || !c.started) continue;
+    if (c.combatants.some((x) => x.actor?.id === actor.id || x.actorId === actor.id) || combatSides(c)?.hostiles.some((t) => t.actor?.id === actor.id)) {
+      checkCombatEnd(c, via);
+    }
+  }
+}
+
+async function endInvisibility(tokenDoc, why) {
+  const actor = tokenDoc?.actor;
+  if (!actor || !isInvisible(tokenDoc)) return false;
+  state.unhiding ??= new Set();
+  if (state.unhiding.has(tokenDoc.id)) return false;
+  state.unhiding.add(tokenDoc.id);
+  try {
+    // Efectos del propio actor (estado o conjuro). Los de objetos (rasgo permanente) no se tocan.
+    const own = actor.effects.filter((e) => e.statuses?.has?.("invisible"));
+    for (const e of own) await e.delete();
+    if (actor.statuses?.has?.("invisible")) await actor.toggleStatusEffect("invisible", { active: false }).catch(() => {});
+    const still = isInvisible(tokenDoc);
+    await tokenDoc.setFlag(MOD, "revealed", true).catch(() => {});
+    await addEvent({ type: "invisible-ended", token: tokenDoc.name, why, removed: own.length, still });
+    if (!still) await say(tokenDoc.parent, `<p><b>${tokenDoc.name}</b> deja de ser invisible (${why}).</p>`);
+    return !still;
+  } catch (err) {
+    await addEvent({ type: "error", where: "endInvisibility", msg: err.message });
+    return false;
+  } finally {
+    state.unhiding.delete(tokenDoc.id);
+  }
+}
+
+// Reglas 2024, estado Invisible – "Ataques afectados": las tiradas de ataque contra el invisible tienen desventaja y
+// las suyas, ventaja; no contra (ni de) una criatura que pueda verlo de alguna forma (vista ciega, visión verdadera,
+// ver invisibilidad dentro de su alcance). "Sorpresa" (ventaja en iniciativa) ya la aplica dnd5e 5.3.3
+// (CONFIG.DND5E.conditionEffects.initiativeAdvantage). "Oculto": sin efecto aún (la IA no lanza conjuros).
+// v0.6.1.2 (decisión 21): motivos de "no lo ve" que no ocultan la posición. Solo Escondido (Sigilo) la oculta; Invisible
+// tiene sus propias reglas (arriba); otro nivel de la escena no cuenta.
+const UNSEEN_REASONS = new Set(["oscuridad", "muro", "sin-vision", "distancia"]);
+// v0.7.0: motivo legible para el jugador ("no ve a … (oscuridad)" se entendía como que no había línea de visión).
+const UNSEEN_ES = {
+  oscuridad: "hay línea de visión, pero está a oscuras y no tiene visión en la oscuridad que llegue",
+  muro: "un muro o una puerta cerrada tapa la vista",
+  "sin-vision": "su token no tiene la visión activada",
+  distancia: "está más lejos que la distancia máxima de visión configurada"
+};
+const whyEs = (w) => String(w).replace(/\((oscuridad|muro|sin-vision|distancia)\)$/, (m, r) => `(${UNSEEN_ES[r]})`);
+/** ¿Sabe `viewer` dónde está `target`? v = resultado de canSee. Lo ve, o no está Escondido ni en otro nivel. */
+const locates = (v) => !!v?.seen || (v?.reason !== "escondido" && v?.reason !== "nivel");
+
+function invisibilityMods(scene, attacker, target) {
+  const out = { advantage: false, disadvantage: false, why: [] };
+  if (!scene || !attacker || !target) return out;
+  try {
+    if (isInvisible(attacker) && !canSee(scene, target, attacker).seen) { out.advantage = true; out.why.push(`${attacker.name} invisible`); }
+    if (isInvisible(target) && !canSee(scene, attacker, target).seen) { out.disadvantage = true; out.why.push(`${target.name} invisible`); }
+    // v0.5.1: Escondido (Sigilo) funciona como Invisible frente a quien no lo ha encontrado.
+    if (!isInvisible(attacker) && isEscondido(attacker) && !canSee(scene, target, attacker).seen) { out.advantage = true; out.why.push(`${attacker.name} escondido`); }
+    if (!isInvisible(target) && isEscondido(target) && !canSee(scene, attacker, target).seen) { out.disadvantage = true; out.why.push(`${target.name} escondido`); }
+    // v0.6.1.2 (decisión 21, reglas 2024 "atacantes y objetivos que no se ven"): sin ver al otro por oscuridad, muro,
+    // distancia o falta de visión → ventaja si el objetivo no ve al atacante, desventaja si el atacante no ve al objetivo.
+    if (!out.advantage) {
+      const ts = canSee(scene, target, attacker);
+      if (!ts.seen && UNSEEN_REASONS.has(ts.reason)) { out.advantage = true; out.why.push(`${target.name} no ve a ${attacker.name} (${ts.reason})`); }
+    }
+    if (!out.disadvantage) {
+      const as = canSee(scene, attacker, target);
+      if (!as.seen && UNSEEN_REASONS.has(as.reason)) { out.disadvantage = true; out.why.push(`${attacker.name} no ve a ${target.name} (${as.reason})`); }
+    }
+  } catch (err) {
+    console.warn(`${MOD} | invisibilityMods`, err);
+  }
+  return out;
+}
+
+/* ----------------------- Estados 2024: ventaja, desventaja y crítico automático (v0.5.0) ----------------------- */
+// Decisión del 13/10/2026: para la IA y para las tiradas de los jugadores.
+// - Del atacante: Derribado, Cegado, Apresado, Envenenado → desventaja; Asustado → desventaja si ve la fuente de su miedo
+//   (si no se conoce la fuente, se aplica); Agarrado → desventaja contra quien no sea su agarrador (si se conoce).
+// - Del objetivo: Derribado → ventaja a 5 ft o menos, desventaja más lejos; Cegado, Apresado, Paralizado, Aturdido,
+//   Inconsciente, Petrificado → ventaja. Paralizado o Inconsciente: un impacto a 5 ft o menos es crítico.
+// - Salvaciones: Paralizado, Aturdido, Inconsciente y Petrificado fallan solas las de Fue y Des. La desventaja de Des por
+//   Apresado y la de los ataques por Envenenado ya las aplica dnd5e 5.3.3 en las salvaciones (no se duplica).
+// La ventaja y la desventaja no se acumulan: con una de cada, tirada normal.
+const ADV_AGAINST = ["blinded", "restrained", "paralyzed", "stunned", "unconscious", "petrified"];
+const AUTO_CRIT_5FT = ["paralyzed", "unconscious"];
+const SAVE_AUTOFAIL_STR_DEX = ["paralyzed", "stunned", "unconscious", "petrified"];
+const STATUS_ES = { prone: "derribado", blinded: "cegado", restrained: "apresado", poisoned: "envenenado", frightened: "asustado",
+  grappled: "agarrado", paralyzed: "paralizado", stunned: "aturdido", unconscious: "inconsciente", petrified: "petrificado", invisible: "invisible" };
+const COMBAT_STATUSES = ["prone", "blinded", "restrained", "poisoned", "frightened", "grappled", "paralyzed", "stunned", "unconscious", "petrified"];
+const hasStatus = (t, s) => !!(t?.actor?.statuses?.has?.(s) || t?.hasStatusEffect?.(s));
+const statusList = (t) => COMBAT_STATUSES.filter((s) => hasStatus(t, s)).map((s) => STATUS_ES[s]);
+
+// Fuente de un estado (asustado: quién le da miedo; agarrado: quién lo agarra). Primero la marcada con npc.condition; si
+// no, el origen del efecto (conjuro o rasgo de otra criatura). null = desconocida.
+function statusSource(t, status) {
+  const scene = t?.parent;
+  if (!scene) return null;
+  const flagged = t.getFlag?.(MOD, `source.${status}`);
+  if (flagged) {
+    const s = scene.tokens.get(flagged) ?? scene.tokens.find((x) => x.name === flagged);
+    if (s) return s;
+  }
+  const eff = t.actor?.effects?.find?.((e) => e.statuses?.has?.(status) && e.origin);
+  if (!eff) return null;
+  try {
+    const o = fromUuidSync(eff.origin, { strict: false });
+    const a = o instanceof Actor ? o : o?.actor ?? (o?.parent instanceof Actor ? o.parent : null);
+    if (!a || a.id === t.actor?.id) return null;
+    return (a.isToken ? a.token : null) ?? scene.tokens.find((x) => x.actor?.id === a.id) ?? null;
+  } catch (err) {
+    return null;
+  }
+}
+
+// Distancia en pies entre dos tokens (casillas más cercanas de sus huellas, regla de diagonales de la escena).
+function tokenDistFt(scene, a, b) {
+  const g = gridInfo(scene);
+  if (!g.ok) return dist(tokenCenter(a, scene), tokenCenter(b, scene)) / gridOf(scene).pxPerUnit;
+  const fa = bodyCells(a, g), fb = bodyCells(b, g);
+  return Math.min(...fa.map((c) => distToCells(c, fb, g)));
+}
+
+function conditionMods(scene, attacker, target, distFt = null) {
+  const out = { advantage: false, disadvantage: false, why: [], autoCrit: false };
+  if (!scene || !attacker || !target) return out;
+  try {
+    const d = distFt ?? tokenDistFt(scene, attacker, target);
+    const near = d <= 5 + 1e-6;
+    const A = (s) => hasStatus(attacker, s), T = (s) => hasStatus(target, s);
+    for (const s of ["prone", "blinded", "restrained", "poisoned"]) if (A(s)) { out.disadvantage = true; out.why.push(`${attacker.name} ${STATUS_ES[s]}`); }
+    if (A("frightened")) {
+      const src = statusSource(attacker, "frightened");
+      if (!src || canSee(scene, attacker, src).seen) { out.disadvantage = true; out.why.push(`${attacker.name} asustado${src ? ` (ve a ${src.name})` : ""}`); }
+    }
+    if (A("grappled")) {
+      const src = statusSource(attacker, "grappled");
+      if (src && src.id !== target.id) { out.disadvantage = true; out.why.push(`${attacker.name} agarrado por ${src.name}`); }
+    }
+    if (T("prone")) {
+      if (near) { out.advantage = true; out.why.push(`${target.name} derribado (a 5 ft)`); }
+      else { out.disadvantage = true; out.why.push(`${target.name} derribado (a más de 5 ft)`); }
+    }
+    for (const s of ADV_AGAINST) if (T(s)) { out.advantage = true; out.why.push(`${target.name} ${STATUS_ES[s]}`); }
+    if (near && AUTO_CRIT_5FT.some(T)) out.autoCrit = true;
+    // v0.5.1: apretándose (espacio de un tamaño menor).
+    if (isSqueezing(attacker)) { out.disadvantage = true; out.why.push(`${attacker.name} apretándose`); }
+    if (isSqueezing(target)) { out.advantage = true; out.why.push(`${target.name} apretándose`); }
+  } catch (err) {
+    console.warn(`${MOD} | conditionMods`, err);
+  }
+  return out;
+}
+
+// Invisible + estados. advMode: ventaja | desventaja | normal (las dos se anulan).
+function combinedMods(scene, attacker, target, distFt = null) {
+  const i = invisibilityMods(scene, attacker, target);
+  const c = conditionMods(scene, attacker, target, distFt);
+  const advantage = i.advantage || c.advantage, disadvantage = i.disadvantage || c.disadvantage;
+  return { advantage, disadvantage, why: [...i.why, ...c.why], autoCrit: c.autoCrit,
+    advMode: advantage && disadvantage ? "normal" : advantage ? "ventaja" : disadvantage ? "desventaja" : "normal" };
+}
+
+function rollerContext(actor) {
+  const scene = canvas?.scene;
+  if (!actor || !scene?.getFlag(MOD, "watch")) return null;
+  const attacker = (actor.isToken ? actor.token : null) ?? scene.tokens.find((t) => t.actor?.id === actor.id);
+  if (!attacker || attacker.parent?.id !== scene.id) return null;
+  const targets = [...(game.user.targets ?? [])].map((t) => t.document).filter((d) => d?.parent?.id === scene.id);
+  if (targets.length !== 1) return null;
+  return { scene, attacker, target: targets[0] };
+}
+
+// En el cliente de quien tira (jugador o GM): fija ventaja/desventaja por defecto en el diálogo de ataque.
+// v0.5.0: Invisible + estados 2024.
+function onPreRollAttack(config) {
+  try {
+    const ctx = rollerContext(config?.subject?.actor);
+    if (!ctx) return;
+    const m = combinedMods(ctx.scene, ctx.attacker, ctx.target);
+    // v0.7.0: maestría Hostigar (Vex): ventaja en el siguiente ataque contra ese objetivo.
+    const vex = ctx.attacker.getFlag?.(MOD, "vex");
+    if (vex?.target === ctx.target.id) { m.advantage = true; m.why.push(`Hostigar (maestría) contra ${ctx.target.name}`); }
+    if (!m.why.length) return;
+    if (m.advantage) config.advantage = true;
+    if (m.disadvantage) config.disadvantage = true;
+    const mode = m.advantage && m.disadvantage ? "se anulan (tirada normal)" : m.advantage ? "ventaja" : "desventaja";
+    // v0.7.0: texto más claro (antes "X no ve a Y (oscuridad)" se leía como un fallo de la línea de visión).
+    ui.notifications.info(`${mode[0].toUpperCase()}${mode.slice(1)}: ${m.why.map(whyEs).join("; ")}.`);
+  } catch (err) {
+    console.warn(`${MOD} | preRollAttack`, err);
+  }
+}
+
+function onPostDamageConfig(rolls, config) {
+  try {
+    if (!autoCritConfigs.has(config)) return;
+    let forced = 0;
+    for (const roll of rolls ?? []) {
+      if (roll.options?.isCritical) continue;
+      roll.options.isCritical = true;
+      roll.configureDamage?.({ critical: config.critical ?? {} });
+      forced += 1;
+    }
+    if (forced) { config.isCritical = true; ui.notifications.info("Crítico automático: se mantiene aunque se eligiera Normal."); }
+  } catch (err) {
+    console.warn(`${MOD} | postDamageRollConfiguration`, err);
+  }
+}
+
+// v0.5.0: crítico automático en el daño del jugador contra un objetivo paralizado o inconsciente a 5 ft o menos.
+// (El daño solo se aplica si el ataque impactó, así que marcarlo crítico aquí es seguro.)
+// v0.5.1: en dnd5e 5.3.3 el botón resaltado del diálogo de daño sale de dialog.options.defaultButton y, al pulsar un
+// botón, el diálogo fija config.isCritical. Se resalta "Crítico" y, como es automático por regla, se fuerza después en
+// dnd5e.postDamageRollConfiguration aunque el jugador pulse "Normal".
+const autoCritConfigs = new WeakSet();
+function onPreRollDamage(config, dialog) {
+  try {
+    const act = config?.subject;
+    if (act?.type === "save") return;
+    const ctx = rollerContext(act?.actor ?? act?.item?.actor);
+    if (!ctx) return;
+    const c = conditionMods(ctx.scene, ctx.attacker, ctx.target);
+    if (!c.autoCrit || config.isCritical) return;
+    config.isCritical = true;
+    for (const r of config.rolls ?? []) { r.options ??= {}; r.options.isCritical = true; }
+    autoCritConfigs.add(config);
+    if (dialog) dialog.options = { ...(dialog.options ?? {}), defaultButton: "critical" };
+    ui.notifications.info(`${ctx.target.name} ${statusList(ctx.target).join(", ")} a 5 ft: crítico automático.`);
+  } catch (err) {
+    console.warn(`${MOD} | preRollDamage`, err);
+  }
+}
+
+function pullPlayers(scene, combat, why) {
+  const owners = new Set();
+  for (const c of combat.combatants) {
+    const t = scene.tokens.get(c.tokenId);
+    if (!t || !isPC(t)) continue;
+    for (const u of game.users) if (!u.isGM && u.active && t.actor.testUserPermission(u, "OWNER")) owners.add(u);
+  }
+  const away = [...owners].filter((u) => u.viewedScene !== scene.id);
+  if (!away.length) return;
+  game.socket.emit(`module.${MOD}`, { type: "pull", sceneId: scene.id, userIds: away.map((u) => u.id) });
+  addEvent({ type: "players-pulled", scene: scene.name, why, users: away.map((u) => u.name) });
+}
+
+// Punto de entrada: cada cambio de turno/ronda, inicio de combate, recarga del ejecutor.
+async function driveTurn(combat, via) {
+  if (!state.executor || !combat?.getFlag(MOD, "encounter") || !combat.started) return;
+  if (await checkCombatEnd(combat, `turno:${via}`)) return;
+  const cbt = combat.combatant;
+  if (!cbt) return;
+  // v0.6.0.3: turno de un PJ a 0 PG → salvación contra la muerte automática.
+  if (cbt.hasPlayerOwner) {
+    // v0.7.0: caducan Debilitar y Ralentizar que puso este PJ, y su Hostigar de hace más de un turno.
+    const k = turnKey(combat);
+    if (combatApi && state.pcTurnStarted !== k) {
+      state.pcTurnStarted = k;
+      await combatApi.turnStart(combat, cbt).catch((err) => addEvent({ type: "error", where: "turnStart", msg: err.message }));
+    }
+    await pcDownedTurn(combat, cbt).catch((err) => addEvent({ type: "error", where: "pcDownedTurn", msg: err.message }));
+    return;
+  }
+  const key = turnKey(combat);
+  if (state.aiBusy.get(combat.id) === key || state.aiDone.has(key)) return;
+
+  const aiOn = game.settings.get(MOD, "aiEnabled");
+  if (!aiOn && !game.settings.get(MOD, "autoSkipNpcTurns")) return; // el GM juega a mano
+
+  // Tras recargar: si el flag dice que este turno ya empezó, no lo repetimos (pudo haber movido o atacado).
+  const prev = combat.getFlag(MOD, "aiTurn");
+  if (prev?.key === key && !state.aiBusy.has(combat.id)) {
+    state.aiDone.add(key);
+    await addEvent({ type: "ai-turn-resumed", combat: combat.id, npc: cbt.name, note: "turno empezado antes de recargar: se pasa" });
+    await passTurnIf(combat, key, "reanudado");
+    return;
+  }
+
+  state.aiBusy.set(combat.id, key);
+  const timeoutMs = Math.max(5, game.settings.get(MOD, "aiTurnTimeoutSec")) * 1000;
+  const deadline = Date.now() + timeoutMs;
+  state.aiDeadline.set(combat.id, { key, deadline });
+  const t0 = Date.now();
+  let result = "?";
+  try {
+    await combat.setFlag(MOD, "aiTurn", { key, startedAt: t0, deadline });
+    state.counters.aiTurns += 1;
+    await addEvent({ type: "ai-turn-start", combat: combat.id, key, npc: cbt.name, round: combat.round, via, viewing: canvas?.scene?.id === combat.scene?.id ? "esta" : canvas?.scene?.name ?? "ninguna" });
+    if (!aiOn) result = "sin-ia (se pasa)";
+    else {
+      // v0.7.0: el plazo puede alargarse durante el turno (reacciones de Midi-QOL): el vigilante mira el plazo vigente.
+      let backup;
+      const watchdog = new Promise((res) => {
+        const check = () => {
+          const d = state.aiDeadline.get(combat.id);
+          if (!d || d.key !== key || Date.now() >= d.deadline + 250) return res("vigilante");
+          backup = setTimeout(check, Math.min(1000, Math.max(50, d.deadline + 250 - Date.now())));
+        };
+        backup = setTimeout(check, Math.min(1000, timeoutMs + 250));
+      });
+      result = await Promise.race([npcTurn(combat, cbt, key), watchdog]);
+      clearTimeout(backup);
+      if (result === "vigilante") {
+        state.aiAbort.add(key);
+        state.counters.aiWatchdog += 1;
+        await addEvent({ type: "ai-watchdog", combat: combat.id, key, npc: cbt.name, via: "temporizador" });
+      }
+    }
+  } catch (err) {
+    state.counters.errors += 1;
+    result = `error: ${err.message}`;
+    console.error(`${MOD} | error en el turno de ${cbt.name}`, err);
+    await addEvent({ type: "ai-error", combat: combat.id, key, npc: cbt.name, msg: err.message, stack: String(err.stack ?? "").split("\n").slice(0, 4).join(" | ") });
+    await say(sceneOfCombat(combat), `<p><i>${cbt.name} no pudo actuar (error registrado). Se pasa su turno.</i></p>`).catch(() => {});
+  } finally {
+    state.aiDone.add(key);
+    if (state.aiBusy.get(combat.id) === key) state.aiBusy.delete(combat.id);
+    if (state.aiDeadline.get(combat.id)?.key === key) state.aiDeadline.delete(combat.id);
+    state.lastAi = { npc: cbt.name, result, ms: Date.now() - t0, at: new Date().toLocaleTimeString() };
+    await addEvent({ type: "ai-turn-end", combat: combat.id, key, npc: cbt.name, result, ms: Date.now() - t0 });
+    await passTurnIf(combat, key, result);
+    renderHud();
+  }
+}
+
+// v0.7.0: alarga el plazo del turno de la IA en curso (p. ej. mientras Midi-QOL espera la reacción de un jugador).
+function extendAiDeadline(combatId, ms) {
+  const d = state.aiDeadline.get(combatId);
+  if (!d) return;
+  d.deadline = Math.max(d.deadline, Date.now() + Math.max(0, Number(ms) || 0));
+}
+
+// Pasa el turno solo si sigue siendo el mismo (evita pasar dos veces si llegan dos eventos).
+async function passTurnIf(combat, key, why) {
+  state.passing ??= new Set();
+  if (state.passing.has(key)) return;
+  const c = game.combats.get(combat.id);
+  if (!c || turnKey(c) !== key) return;
+  state.passing.add(key);
+  try {
+    await c.nextTurn();
+    await addEvent({ type: "ai-turn-passed", combat: c.id, key, why, now: c.combatant?.name ?? null, round: c.round });
+  } catch (err) {
+    state.counters.errors += 1;
+    await addEvent({ type: "error", where: "nextTurn", msg: err.message });
+  }
+}
+
+// Vigilante por eventos (la pestaña oculta retrasa los temporizadores, no los eventos).
+function checkAiWatchdogs(via) {
+  for (const [combatId, { key, deadline }] of state.aiDeadline) {
+    if (Date.now() < deadline || state.aiAbort.has(key)) continue;
+    state.aiAbort.add(key);
+    state.counters.aiWatchdog += 1;
+    addEvent({ type: "ai-watchdog", combat: combatId, key, via });
+    state.aiBusy.delete(combatId);
+    state.aiDeadline.delete(combatId);
+    state.aiDone.add(key);
+    const c = game.combats.get(combatId);
+    if (c) passTurnIf(c, key, "vigilante");
+  }
+}
+
+const stillMyTurn = (combat, key) => turnKey(combat) === key && !state.aiAbort.has(key);
+
+/**
+ * Turno de un hostil (v0.4.0): paso de la rotación del LLM (si hay) → plan de ataques (multiataque o ataque concreto)
+ * → objetivo según preferencia → moverse a alcance (cuerpo a cuerpo) o a rango con línea de visión (distancia) →
+ * atacar. Conjuros y rasgos no soportados se sustituyen por el mejor plan de ataque y se registra.
+ */
+async function npcTurn(combat, cbt, key) {
+  if (state.forceError) { state.forceError = false; throw new Error("Error forzado (prueba N9)"); }
+  if (state.forceHang) { state.forceHang = false; await addEvent({ type: "ai-hang", npc: cbt.name, note: "cuelgue forzado (prueba N9b)" }); return new Promise(() => {}); }
+  const scene = sceneOfCombat(combat);
+  const token = cbt.token;
+  if (!scene || !token) return "sin-escena-o-token";
+  const actor = token.actor;
+  if (!actor) return "sin-actor";
+
+  const statuses = [...(actor.statuses ?? [])];
+  // v1.0.0: Midi (Mark defeated in combat tracker) o Foundry pueden marcar como derrotado a un combatiente vivo (p. ej. si
+  // estaba agrupado con otro del mismo actor que murió). Manda el token: con PG y sin Muerto, se desmarca y juega.
+  if (cbt.defeated && isAlive(token)) {
+    await addEvent({ type: "defeated-mismatch", npc: token.name, hp: hpOf(token).value, note: "marcado derrotado pero vivo: se desmarca y juega" });
+    try { await cbt.update({ defeated: false }); } catch (err) { await addEvent({ type: "error", where: "defeated-mismatch", msg: err.message }); }
+  } else if (!isAlive(token) || cbt.defeated) { await addEvent({ type: "ai-skip", npc: token.name, why: "muerto" }); return "muerto"; }
+  // v0.4.10 (respaldo de la v0.5.0, que retira del combate a los Hidden): un Hidden nunca actúa ni escribe en el chat.
+  if (token.hidden) { await addEvent({ type: "ai-skip", npc: token.name, why: "Hidden (oculto por el GM)" }); return "hidden-gm"; }
+  const incap = statuses.find((s) => INCAP.includes(s));
+  if (incap) { await addEvent({ type: "ai-skip", npc: token.name, why: `incapacitado (${incap})` }); return `incapacitado (${incap})`; }
+
+  const grid = gridInfo(scene);
+  if (!grid.ok) { await addEvent({ type: "ai-skip", npc: token.name, why: grid.why }); return grid.why; }
+  // v0.5.1: Sigilo con las posiciones actuales (Percepción pasiva de los hostiles con línea de visión).
+  await checkStealth(scene);
+  // v0.5.0: mientras su combatiente esté oculto (hostil de la región que aún no ha visto ningún PJ), nada en el chat.
+  const tell = (html) => (cbt.hidden ? Promise.resolve() : say(scene, html));
+
+  // v0.5.0: derribado → se levanta gastando la mitad de su velocidad (sin velocidad no puede levantarse).
+  let standCost = 0;
+  if (hasStatus(token, "prone")) {
+    const full = speedOf(actor);
+    if (full > 0) {
+      standCost = Math.floor(full / 2);
+      const own = actor.effects.filter((e) => e.statuses?.has?.("prone"));
+      for (const e of own) await e.delete();
+      if (actor.statuses?.has?.("prone")) await actor.toggleStatusEffect("prone", { active: false }).catch(() => {});
+      await addEvent({ type: "ai-stand-up", npc: token.name, costFt: standCost, speedFt: full, still: hasStatus(token, "prone") });
+      await tell(`<p><i>${token.name} se levanta.</i></p>`);
+    } else {
+      await addEvent({ type: "ai-stand-up", npc: token.name, costFt: 0, speedFt: 0, note: "sin velocidad: sigue derribado" });
+    }
+  }
+
+  // Paso de la rotación
+  const turnNo = (Number(token.getFlag(MOD, "turnsTaken")) || 0) + 1;
+  await token.update({ [`flags.${MOD}.turnsTaken`]: turnNo }, { [MOD]: { setup: true } });
+  const step = rotationStep(token, turnNo);
+  const attacks = attackOptions(actor);
+  const resolved = resolvePlan(actor, attacks, step);
+  if (!resolved.plan.length) {
+    await addEvent({ type: "ai-skip", npc: token.name, why: "sin ataques ejecutables", step });
+    await tell(`<p><i>${token.name} no tiene ataques que pueda usar y espera.</i></p>`);
+    return "sin-ataque";
+  }
+  const pref = step?.objetivo && TARGET_PREFS.includes(step.objetivo) ? step.objetivo : "cercano";
+  const primary = resolved.plan[0];
+
+  const speedFt = Math.max(0, speedOf(actor) - standCost);
+  const blockers = occupancy(scene, token);
+  let walls = moveWalls(scene, token.level ?? null);
+  // v0.5.1: criatura de varias casillas → camino con todas sus casillas (y apretándose si hace falta).
+  blockers.body = makeBody(scene, grid, token, blockers, walls);
+  const start = cellOf(token, grid);
+  if (blockers.body) start.o = blockers.body.startState(start.c, start.r, token.getFlag(MOD, "squeezing"));
+  // v0.5.0: asustado con fuente conocida → el camino nunca lo acerca a ella.
+  if (hasStatus(token, "frightened")) {
+    const src = statusSource(token, "frightened");
+    if (src) blockers.fear = footprint(src, grid);
+    await addEvent({ type: "ai-fear", npc: token.name, source: src?.name ?? null, note: src ? "no se acerca a la fuente" : "fuente desconocida: solo desventaja" });
+  }
+
+  // v0.7.0: puertas cerradas (no atrancadas) que este hostil puede abrir: solo criaturas de una casilla.
+  const doorMode = game.settings.get(MOD, "npcOpenDoors") ?? "smart";
+  const canOpen = !blockers.body && opensDoors({ int: actor.system?.abilities?.int?.value, type: actor.system?.details?.type?.value }, doorMode);
+  const doorWalls = canOpen ? moveWallsNoDoors(scene, token.level ?? null) : null;
+  // Candidatos: PJ en el combate, vivos, no Hidden, visibles para el NPC, con camino a una posición de ataque.
+  const pcs = scene.tokens.filter((t) => isPC(t) && combat.combatants.some((c) => c.tokenId === t.id));
+  const cand = [];
+  for (const pc of pcs) {
+    const hp = hpOf(pc);
+    const info = { pc: pc.name, hp: hp.value, ac: pc.actor?.system?.attributes?.ac?.value ?? null };
+    if (pc.hidden) { cand.push({ ...info, why: "hidden-gm" }); continue; }
+    if (!isAlive(pc)) { cand.push({ ...info, why: "0 PG" }); continue; }
+    const v = canSee(scene, token, pc);
+    // v0.6.1.2 (decisión 21): un PJ del combate que no está Escondido está localizado aunque no se le vea (oscuridad,
+    // muro…): el hostil va hacia él y le ataca con desventaja.
+    if (!v.seen && !locates(v)) { cand.push({ ...info, why: `no lo ve (${v.reason})` }); continue; }
+    const goals = goalsFor(scene, grid, pc, primary, blockers, walls);
+    let path = findPath(scene, grid, start, goals, blockers, walls);
+    // v0.7.0: sin camino con las puertas cerradas → camino abriendo puertas (si sabe abrirlas).
+    if (!path && doorWalls && doorWalls.length !== walls.length) {
+      const p2 = findPath(scene, grid, start, goalsFor(scene, grid, pc, primary, blockers, doorWalls), blockers, doorWalls);
+      if (p2) { path = p2; path.doors = doorsOnPath(scene, grid, p2.cells, closedDoors(scene, token.level ?? null)); }
+    }
+    // v0.5.0: ventaja o desventaja que tendría contra él (cuerpo a cuerpo: desde 5 ft; distancia: desde lejos).
+    const m = combinedMods(scene, token, pc, primary.mode === "melee" ? 5 : 30);
+    const edge = m.advMode === "ventaja" ? 1 : m.advMode === "desventaja" ? -1 : 0;
+    cand.push({ ...info, token: pc, seen: !!v.seen, located: !v.seen, via: v.seen ? v.via : `localizado (no lo ve: ${v.reason})`, path, pathFt: path ? path.costFt : null, caster: isCaster(pc), edge, edgeWhy: m.why, why: path ? "ok" : "sin-camino" });
+  }
+  const reachable = cand.filter((c) => c.path);
+  const target = chooseTarget(reachable, pref);
+  // v0.5.0: memoria de la última posición donde vio a un PJ (para cuando lo pierda de vista).
+  const seenNow = cand.filter((c) => c.seen);
+  if (seenNow.length) rememberSighting(token, target ?? seenNow.sort((a, b) => (a.pathFt ?? 999) - (b.pathFt ?? 999))[0], combat, grid);
+  await addEvent({
+    type: "ai-target", combat: combat.id, npc: token.name, turno: turnNo, speedFt, standCost, statuses: statusList(token),
+    plan: resolved.plan.map((a) => a.label), source: resolved.source, step: step ?? null, pref,
+    candidates: cand.map(({ pc, hp, ac, why, via, pathFt, edge, edgeWhy }) => ({ pc, hp, ac, why, via, pathFt, edge, edgeWhy })), chosen: target?.pc ?? null,
+    decidedBy: step ? `llm:${token.getFlag(MOD, "rotation")?.backend ?? "?"}` : "basico", hiddenCombatant: !!cbt.hidden
+  });
+  if (resolved.substituted) await addEvent({ type: "ai-substitute", npc: token.name, wanted: resolved.wanted, used: resolved.plan.map((a) => a.label), why: resolved.substituted });
+
+  if (!target) {
+    // v0.6.1.2: también los localizados sin verlos (decisión 21).
+    const known = cand.filter((c) => c.token);
+    const seenAny = known.length > 0;
+    if (seenAny) {
+      // Diagnóstico (v0.4.1): por qué no hay camino hasta cada PJ visto.
+      const diag = known.map((c) => pathDiagnostics(scene, grid, token, c.token, primary, blockers, walls));
+      await addEvent({ type: "ai-path-debug", npc: token.name, start, bounds: [grid.minC, grid.minR, grid.maxC, grid.maxR], fear: !!blockers.fear, diag });
+    }
+    const standing = cand.some((c) => c.why !== "0 PG" && c.why !== "hidden-gm");
+    const why = seenAny ? "sin-camino" : standing ? "sin-objetivo-visible" : "sin-objetivo-en-pie";
+    // v0.7.0: sabe dónde está un PJ pero no hay camino hasta una casilla de ataque (pasillo tapado por otros hostiles,
+    // casillas de alrededor ocupadas, enemigos en medio): se acerca todo lo que pueda en vez de quedarse quieto.
+    if (seenAny && stillMyTurn(combat, key)) {
+      const r = await approachKnown(scene, combat, key, cbt, token, grid, speedFt, blockers, doorWalls ?? walls, start, known, resolved, tell);
+      if (r) return r;
+    }
+    // v0.5.0 (decisiones del 13/10/2026): sin objetivo visible → a la última posición donde vio a un PJ; si nunca vio a
+    // ninguno y entró al combate "por el ruido" (hostil de la región), hacia el PJ más cercano por camino.
+    if (why === "sin-objetivo-visible") {
+      const r = await seekUnseen(scene, combat, key, cbt, token, grid, speedFt, blockers, walls, start, pcs, resolved, tell);
+      if (r) return r;
+    }
+    const txt = { "sin-camino": "no encuentra camino hasta sus enemigos", "sin-objetivo-visible": "no ve a ningún enemigo", "sin-objetivo-en-pie": "no tiene enemigos en pie" }[why];
+    await tell(`<p><i>${token.name} ${txt} y espera.</i></p>`);
+    return why;
+  }
+  if (!stillMyTurn(combat, key)) return "abortado";
+
+  // Movimiento. Si cuerpo a cuerpo no llega este turno y tiene ataque a distancia, cambia a distancia.
+  let plan = truncatePath(target.path, speedFt, blockers, grid);
+  if (!plan.reached && resolved.altRanged?.length) {
+    const rp = findPath(scene, grid, start, goalsFor(scene, grid, target.token, resolved.altRanged[0], blockers, walls), blockers, walls);
+    const rt = rp ? truncatePath(rp, speedFt, blockers, grid) : null;
+    if (rt?.reached) {
+      await addEvent({ type: "ai-switch-ranged", npc: token.name, target: target.pc, from: resolved.plan.map((a) => a.label), to: resolved.altRanged.map((a) => a.label) });
+      resolved.plan = resolved.altRanged;
+      plan = rt;
+    }
+  }
+  // v0.7.0: camino que cruza una puerta cerrada: hasta la puerta, la abre y sigue (una puerta por turno).
+  if (target.path.doors?.length && plan.cells.length > 1) {
+    const moved = await moveThroughDoors(scene, token, plan.cells, grid, { combat, occ: blockers }, target.path.doors, tell);
+    await addEvent({ type: "ai-move", npc: token.name, target: target.pc, from: cellXY(plan.cells[0]), to: cellXY(moved.at ?? plan.cells.at(-1)), cells: plan.cells.length - 1, ft: plan.costFt, speedFt, pathFt: target.pathFt, reached: plan.reached && moved.complete, mode: resolved.plan[0].mode, ok: moved.ok, via: moved.via, doors: moved.opened });
+    walls = moveWalls(scene, token.level ?? null);
+  } else if (plan.cells.length > 1) {
+    const moved = await moveWithRetry(scene, token, plan.cells, grid, { combat, occ: blockers, action: plan.squeezePath ? "displace" : "walk" });
+    await addEvent({ type: "ai-move", npc: token.name, target: target.pc, from: cellXY(plan.cells[0]), to: cellXY(plan.cells.at(-1)), cells: plan.cells.length - 1, ft: plan.costFt, speedFt, pathFt: target.pathFt, reached: plan.reached, mode: resolved.plan[0].mode, ok: moved.ok, waitMs: moved.ms, via: moved.via, retried: !!moved.retried,
+      ...(blockers.body ? { size: `${blockers.body.n}x${blockers.body.n}`, squeezeCells: plan.cells.filter((x) => x.squeeze).map(cellXY), endsSqueezed: !!plan.squeeze, action: plan.squeezePath ? "displace" : "walk" } : {}) });
+    if (blockers.body && moved.ok) await setSqueezing(token, squeezeFlag(blockers.body, plan.endState));
+    // v0.5.0: si el movimiento falla también en el reintento, ataca desde donde está (si puede).
+  } else {
+    await addEvent({ type: "ai-move", npc: token.name, target: target.pc, cells: 0, ft: 0, reached: plan.reached, mode: resolved.plan[0].mode, note: "ya estaba en posición" });
+  }
+
+  await checkStealth(scene);
+  const results = await runAttacks(scene, combat, key, cbt, token, grid, resolved.plan, target.token, pcs, walls);
+  if (results.includes("abortado")) return "abortado";
+  if (results.every((r) => r === "sin-objetivo")) {
+    await tell(`<p><i>${token.name} avanza hacia ${target.pc}, pero no llega.</i></p>`);
+    return "se-acerca-sin-alcance";
+  }
+  return results.join(", ");
+}
+
+// Ataques del plan: cada uno busca objetivo válido (el preferido si sigue en pie y a alcance, si no otro).
+async function runAttacks(scene, combat, key, cbt, token, grid, planList, preferred, pcs, walls) {
+  const results = [];
+  for (const atk0 of planList) {
+    if (!stillMyTurn(combat, key)) { results.push("abortado"); break; }
+    let atk = atk0;
+    // v0.4.7 (decisión del 13/10/2026): con un PJ en pie a 5 ft, un ataque a distancia se cambia por el cuerpo a cuerpo.
+    if (atk.mode === "ranged" && atk.meleeSwap) {
+      const mine = bodyCells(token, grid);
+      const adjacent = pcs.some((p) => !p.hidden && isAlive(p) && !isEscondido(p) && !INCAP.some((st) => p.actor?.statuses?.has?.(st))
+        && Math.min(...mine.map((m) => distToCells(m, footprint(p, grid), grid))) <= grid.distance + 1e-6);
+      const mt = adjacent ? targetForAttack(scene, grid, token, atk.meleeSwap, preferred, pcs, walls) : null;
+      if (mt) {
+        await addEvent({ type: "ai-melee-swap", npc: token.name, from: atk.label, to: atk.meleeSwap.label, target: mt.token.name });
+        atk = atk.meleeSwap;
+      }
+    }
+    const tgt = targetForAttack(scene, grid, token, atk, preferred, pcs, walls);
+    if (!tgt) { results.push("sin-objetivo"); await addEvent({ type: "ai-attack", npc: token.name, activity: atk.label, note: "ningún objetivo a alcance" }); continue; }
+    // v0.5.0: un combatiente oculto (hostil de la región aún no visto) se descubre al atacar.
+    if (cbt.hidden) await revealCombatant(combat, cbt, "ataca");
+    results.push(await doAttack(scene, token, tgt.token, atk, { disadvantage: tgt.disadvantage, why: tgt.why }));
+  }
+  return results;
+}
+
+/* ----------------------- NPC sin objetivo visible (v0.5.0) ----------------------- */
+// Memoria por NPC (en este navegador): última casilla donde vio a un PJ en este combate. Se actualiza en su turno y en
+// cada evaluación de visión (pares hostil → PJ). Se pierde si se recarga GM-Servidor (entonces el NPC espera).
+
+function rememberSighting(npcToken, c, combat, grid) {
+  if (!c?.token || !combat) return;
+  const cell = cellOf(c.token, grid);
+  state.lastSeen.set(npcToken.id, { c: cell.c, r: cell.r, pc: c.pc ?? c.token.name, combat: combat.id, at: Date.now() });
+}
+
+async function seekUnseen(scene, combat, key, cbt, token, grid, speedFt, blockers, walls, start, pcs, resolved, tell) {
+  const mem = state.lastSeen.get(token.id);
+  const memOk = mem && mem.combat === combat.id;
+  let mode, path = null, info;
+  if (memOk) {
+    mode = "ultima-posicion";
+    info = { to: [mem.c, mem.r], pc: mem.pc };
+    if (cellDistFt(start, mem, grid) <= grid.distance + 1e-6) {
+      state.lastSeen.delete(token.id);
+      await addEvent({ type: "ai-seek", npc: token.name, mode, ...info, arrived: true, note: "ya está en la última posición: espera" });
+      await tell(`<p><i>${token.name} no encuentra a nadie y espera.</i></p>`);
+      return "espera (última posición alcanzada)";
+    }
+    const k = ckey(mem.c, mem.r);
+    const goals = blockers.body || blockers.blockEnd.has(k) ? reachGoals(scene, grid, { c: mem.c, r: mem.r }, blockers, walls) : new Set([k]);
+    path = findPath(scene, grid, start, goals, blockers, walls);
+  } else if (token.getFlag(MOD, "heard")) {
+    mode = "ruido";
+    let best = null;
+    for (const pc of pcs) {
+      if (pc.hidden || !isAlive(pc)) continue;
+      const p = findPath(scene, grid, start, reachGoals(scene, grid, pc, blockers, walls), blockers, walls);
+      if (p && (!best || p.costFt < best.p.costFt)) best = { pc, p };
+    }
+    path = best?.p ?? null;
+    info = { pc: best?.pc.name ?? null };
+  } else {
+    await addEvent({ type: "ai-seek", npc: token.name, mode: "ninguno", note: "sin posición recordada (ya la visitó o no vio a ningún PJ en este combate) y no entró por el ruido: espera" });
+    return null;
+  }
+  if (!path) {
+    await addEvent({ type: "ai-seek", npc: token.name, mode, ...info, note: "sin camino" });
+    return null;
+  }
+  if (!stillMyTurn(combat, key)) return "abortado";
+  const tr = truncatePath(path, speedFt, blockers, grid);
+  if (tr.cells.length <= 1) {
+    await addEvent({ type: "ai-seek", npc: token.name, mode, ...info, note: "no puede avanzar (velocidad 0 o casilla ocupada)" });
+    return null;
+  }
+  const moved = await moveWithRetry(scene, token, tr.cells, grid, { combat, occ: blockers, action: tr.squeezePath ? "displace" : "walk" });
+  if (blockers.body && moved.ok) await setSqueezing(token, squeezeFlag(blockers.body, tr.endState));
+  await addEvent({ type: "ai-seek", npc: token.name, mode, ...info, from: tr.cells[0], to: tr.cells.at(-1), ft: tr.costFt, pathFt: path.costFt, reached: tr.reached, ok: moved.ok, via: moved.via, retried: !!moved.retried });
+  if (mode === "ultima-posicion" && tr.reached && moved.ok) state.lastSeen.delete(token.id);
+  // Tras moverse: si ahora ve a algún PJ al alcance, ataca (solo a los que ve).
+  const visible = pcs.filter((p) => !p.hidden && isAlive(p) && canSee(scene, token, p).seen);
+  if (visible.length && stillMyTurn(combat, key)) {
+    const near = visible.map((p) => ({ p, d: tokenDistFt(scene, token, p) })).sort((a, b) => a.d - b.d)[0].p;
+    rememberSighting(token, { token: near, pc: near.name }, combat, grid);
+    const results = await runAttacks(scene, combat, key, cbt, token, grid, resolved.plan, near, visible, walls);
+    if (results.includes("abortado")) return "abortado";
+    if (results.some((r) => r !== "sin-objetivo")) return `${mode}: ${results.join(", ")}`;
+  }
+  if (mode === "ultima-posicion") await tell(`<p><i>${token.name} va a donde vio a ${info.pc} por última vez.</i></p>`);
+  return mode === "ruido" ? "acude (ruido)" : tr.reached ? "busca (llega a la última posición)" : "busca (hacia la última posición)";
+}
+
+const cellXY = (x) => ({ c: x.c, r: x.r });
+
+/* ----------------------- Sigilo: Escondido (v0.5.1, decisión del 13/10/2026) ----------------------- */
+// - El jugador tira Sigilo desde la ficha. Con 15 o más y si ningún hostil lo ve, queda Escondido (estado "hiding" de
+//   dnd5e) con su total. Si no, se le avisa (en privado) del motivo.
+// - Mientras está Escondido ningún hostil lo ve (no dispara encuentros, no es objetivo) y se aplica como Invisible en
+//   los ataques. Un hostil que tendría línea de visión lo encuentra si su Percepción pasiva ≥ total de Sigilo.
+// - Termina al atacar, al lanzar un conjuro, al ser encontrado o al moverse él mismo a la vista de un hostil.
+const STEALTH_DC = 15;
+const stealthOf = (t) => t?.getFlag?.(MOD, "stealth") ?? null;
+
+function passivePerception(t) {
+  const a = t?.actor;
+  const p = Number(a?.system?.skills?.prc?.passive);
+  if (Number.isFinite(p)) return p;
+  return 10 + (Number(a?.system?.abilities?.wis?.mod) || 0);
+}
+
+async function whisperOwners(actor, html) {
+  const ids = game.users.filter((u) => u.isGM || actor?.testUserPermission?.(u, "OWNER")).map((u) => u.id);
+  return ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: html, whisper: ids });
+}
+
+// Tirada de Sigilo de un jugador (mensaje de dnd5e: flags.dnd5e.roll = { type: "skill", skillId: "ste" }).
+async function onStealthRoll(msg) {
+  const d = msg.flags?.dnd5e?.roll ?? {};
+  if (d.type !== "skill" || d.skillId !== "ste") return;
+  const actor = msg.speakerActor ?? ChatMessage.getSpeakerActor?.(msg.speaker) ?? game.actors.get(msg.speaker?.actor);
+  if (!actor || actor.type !== "character" || !actor.hasPlayerOwner) return;
+  const sp = msg.speaker ?? {};
+  const scene = game.scenes.get(sp.scene) ?? canvas?.scene;
+  const token = scene?.tokens.get(sp.token) ?? scene?.tokens.find((t) => t.actor?.id === actor.id);
+  if (!token || !scene.getFlag(MOD, "watch")) return;
+  const total = Number(msg.rolls?.[0]?.total);
+  if (!Number.isFinite(total)) return;
+  if (total < STEALTH_DC) {
+    await addEvent({ type: "stealth-hide", pc: token.name, ok: false, total, why: `tirada ${total} < ${STEALTH_DC}` });
+    await whisperOwners(actor, `<p><i>${token.name} no consigue esconderse (Sigilo ${total} &lt; ${STEALTH_DC}).</i></p>`);
+    return;
+  }
+  const watchers = scene.tokens.filter((h) => isHostileCandidate(h) && canSee(scene, h, token, { ignoreStealth: true }).seen);
+  if (watchers.length) {
+    await addEvent({ type: "stealth-hide", pc: token.name, ok: false, total, why: `lo ve ${watchers.map((h) => h.name).join(", ")}` });
+    await whisperOwners(actor, `<p><i>${token.name} no puede esconderse: lo ve ${watchers.map((h) => h.name).join(", ")}.</i></p>`);
+    return;
+  }
+  const at = Date.now();
+  await token.update({ [`flags.${MOD}.stealth`]: { total, at } }, { [MOD]: { setup: true } });
+  if (!isEscondido(token)) await actor.toggleStatusEffect("hiding", { active: true });
+  state.stealthMoved.delete(token.id);
+  await addEvent({ type: "stealth-hide", pc: token.name, ok: true, total });
+  await whisperOwners(actor, `<p><b>${token.name}</b> se esconde (Sigilo ${total}).</p>`);
+}
+
+async function endStealth(tokenDoc, why, extra = {}) {
+  if (!tokenDoc?.actor || !isEscondido(tokenDoc)) return false;
+  state.unstealthing ??= new Set();
+  if (state.unstealthing.has(tokenDoc.id)) return false;
+  state.unstealthing.add(tokenDoc.id);
+  try {
+    const own = tokenDoc.actor.effects.filter((e) => e.statuses?.has?.("hiding"));
+    for (const e of own) await e.delete();
+    if (tokenDoc.actor.statuses?.has?.("hiding")) await tokenDoc.actor.toggleStatusEffect("hiding", { active: false }).catch(() => {});
+    await tokenDoc.update({ [`flags.${MOD}.stealth`]: null }, { [MOD]: { setup: true } });
+    state.stealthMoved.delete(tokenDoc.id);
+    await addEvent({ type: "stealth-ended", pc: tokenDoc.name, why, ...extra, still: isEscondido(tokenDoc) });
+    await say(tokenDoc.parent, `<p><b>${tokenDoc.name}</b> deja de estar escondido (${why}).</p>`);
+    return true;
+  } catch (err) {
+    await addEvent({ type: "error", where: "endStealth", msg: err.message });
+    return false;
+  } finally {
+    state.unstealthing.delete(tokenDoc.id);
+  }
+}
+
+// Hostiles que tendrían línea de visión de un PJ Escondido: si el PJ se movió a su vista, pierde el Escondido; si no,
+// cada hostil lo busca una vez (por escondite) con su Percepción pasiva.
+async function checkStealth(scene) {
+  const hidden = scene.tokens.filter((t) => isPC(t) && isEscondido(t) && !t.hidden);
+  if (!hidden.length) return;
+  const hostiles = scene.tokens.filter(isHostileCandidate);
+  for (const pc of hidden) {
+    const st = stealthOf(pc) ?? { total: STEALTH_DC, at: 0 };
+    const moved = state.stealthMoved.has(pc.id);
+    state.stealthMoved.delete(pc.id);
+    for (const h of hostiles) {
+      if (!canSee(scene, h, pc, { ignoreStealth: true }).seen) continue;
+      if (moved) { await endStealth(pc, `sale de su escondite a la vista de ${h.name}`, { by: h.name }); break; }
+      const key = `${pc.id}|${h.id}|${st.at}`;
+      if (state.stealthChecked.has(key)) continue;
+      state.stealthChecked.add(key);
+      const passive = passivePerception(h);
+      if (passive >= st.total) {
+        await addEvent({ type: "stealth-found", pc: pc.name, by: h.name, passive, total: st.total });
+        await endStealth(pc, `${h.name} lo encuentra (Percepción pasiva ${passive} ≥ ${st.total})`, { by: h.name, passive, total: st.total });
+        break;
+      }
+      await addEvent({ type: "stealth-check", pc: pc.name, by: h.name, passive, total: st.total, found: false });
+    }
+  }
+}
+
+// v0.5.1: marca de "apretándose" (posición final en un espacio de un tamaño menor).
+const squeezeFlag = (body, o) => (Number.isFinite(o) && o >= 0 ? { ox: body.OFFS[o][0], oy: body.OFFS[o][1], s: body.S } : false);
+async function setSqueezing(token, val) {
+  const cur = token.getFlag(MOD, "squeezing") || false;
+  if (JSON.stringify(cur) === JSON.stringify(val)) return;
+  await token.update({ [`flags.${MOD}.squeezing`]: val }, { [MOD]: { setup: true } });
+  await addEvent({ type: "ai-squeeze", npc: token.name, squeezing: val });
+  if (val && !cur) await say(token.parent, `<p><i>${token.name} se aprieta para pasar por un hueco estrecho.</i></p>`);
+}
+
+async function revealCombatant(combat, cbt, why) {
+  try {
+    if (!cbt?.hidden) return;
+    await cbt.update({ hidden: false });
+    await addEvent({ type: "combatant-revealed", combat: combat.id, npc: cbt.name, why });
+    const scene = sceneOfCombat(combat);
+    if (scene) await say(scene, `<p><b>${cbt.name}</b> aparece y se une al combate.</p>`);
+  } catch (err) {
+    await addEvent({ type: "error", where: "revealCombatant", msg: err.message });
+  }
+}
+
+function pathDiagnostics(scene, grid, token, pc, atk, occ, walls) {
+  const empty = { blockPass: new Set(), blockEnd: new Set() };
+  if (occ.body) empty.body = makeBody(scene, grid, token, empty, walls);
+  const goals = goalsFor(scene, grid, pc, atk, occ, walls);
+  const goalsFree = goalsFor(scene, grid, pc, atk, empty, walls);
+  const start = cellOf(token, grid);
+  const withOcc = findPath(scene, grid, start, goals, occ, walls);
+  const noOcc = findPath(scene, grid, start, goalsFree, empty, walls);
+  const startWalled = [[1, 0], [-1, 0], [0, 1], [0, -1]].filter(([dc, dr]) =>
+    wallsBlock(scene, "move", cellCenter(start, grid), cellCenter({ c: start.c + dc, r: start.r + dr }, grid), null, walls).blocked).length;
+  const nearOcc = [...occ.blockPass].filter((k) => { const [c, r] = k.split(",").map(Number); return Math.abs(c - start.c) <= 1 && Math.abs(r - start.r) <= 1; });
+  return {
+    pc: pc.name, pcCell: cellOf(pc, grid), pcDoc: [pc.x, pc.y], modo: atk.mode, metas: goals.size, metasSinTokens: goalsFree.size,
+    camino: !!withOcc, caminoSinTokens: noOcc ? noOcc.costFt : null, ladosConMuroEnInicio: startWalled, bloqueosJunto: nearOcc,
+    muros: walls.length, enLimites: start.c >= grid.minC && start.c <= grid.maxC && start.r >= grid.minR && start.r <= grid.maxR
+  };
+}
+
+/* ======================= IA de NPC: ataques ======================= */
+
+const TARGET_PREFS = ["cercano", "herido", "ca_baja", "lanzador"];
+
+// v0.5.0 (decisión del 13/10/2026): primero los objetivos contra los que tiene ventaja (edge +1), luego los normales (0) y
+// por último los de desventaja (−1); dentro de cada grupo, la preferencia del paso (LLM) o el más cercano.
+function chooseTarget(reachable, pref) {
+  if (!reachable.length) return null;
+  const by = (f) => [...reachable].sort((a, b) => ((b.edge ?? 0) - (a.edge ?? 0)) || f(a, b) || (a.pathFt - b.pathFt) || ((a.hp ?? 0) - (b.hp ?? 0)))[0];
+  switch (pref) {
+    case "herido": return by((a, b) => (a.hp ?? 0) - (b.hp ?? 0));
+    case "ca_baja": return by((a, b) => (a.ac ?? 99) - (b.ac ?? 99));
+    case "lanzador": return by((a, b) => Number(b.caster) - Number(a.caster));
+    default: return by(() => 0);
+  }
+}
+
+function isCaster(t) {
+  const a = t.actor;
+  if (!a) return false;
+  if (a.system?.attributes?.spellcasting) return true;
+  return a.items?.some?.((i) => i.type === "class" && i.system?.spellcasting?.progression && i.system.spellcasting.progression !== "none") ?? false;
+}
+
+/**
+ * Ataques ejecutables del actor: actividades de ataque de armas, rasgos y trucos (conjuros de nivel 0).
+ * mode: "melee" (alcance) o "ranged" (rango normal/largo). Un arma natural con alcance y rango da dos opciones.
+ */
+function attackOptions(actor) {
+  const opts = [];
+  for (const item of actor.items) {
+    const acts = item.system?.activities;
+    if (!acts) continue;
+    if (item.type === "spell" && Number(item.system?.level) > 0) continue; // conjuros con espacio: fuera (v0.4.0)
+    const uses = item.system?.uses;
+    if (uses?.max && (uses.value ?? 1) <= 0) continue;
+    const r = item.system?.range ?? {};
+    const props = item.system?.properties;
+    const thrownOnly = props?.has?.("thr");
+    const valid = (a) => {
+      const src = a._source?.attack?.type?.value;
+      if (src) return new Set([src]);
+      const v = a.validAttackTypes ?? item.system?.validAttackTypes;
+      if (v?.size) return v;
+      return new Set([a.attack?.type?.value || "melee"]);
+    };
+    for (const a of acts) {
+      if (a.type !== "attack") continue;
+      const au = a.uses;
+      if (au?.max && (au.value ?? 1) <= 0) continue;
+      const types = valid(a);
+      const reachFt = Number(r.reach) || 5;
+      const rangeFt = Number(a.range?.override ? a.range?.value : r.value) || 0;
+      const longFt = Number(a.range?.override ? a.range?.long : r.long) || rangeFt;
+      const avg = avgDamage(a);
+      const base = { activity: a, item, avg, itemId: item.id, name: item.name };
+      const label = `${item.name}${acts.size > 1 ? ` / ${a.name}` : ""}`;
+      const melee = types.has("melee") || (item.system?.type?.value === "natural" && !rangeFt);
+      if (melee) opts.push({ ...base, mode: "melee", reachFt, label });
+      if ((types.has("ranged") || (rangeFt > 0 && item.system?.type?.value === "natural")) && rangeFt > 0 && !thrownOnly) {
+        opts.push({ ...base, mode: "ranged", rangeFt, longFt: Math.max(longFt, rangeFt), label: melee ? `${label} (distancia)` : label });
+      }
+    }
+  }
+  // Una opción por objeto y modo (el de más daño medio si hay varias actividades)
+  const best = new Map();
+  for (const o of opts) {
+    const k = `${o.itemId}|${o.mode}`;
+    if (!best.has(k) || best.get(k).avg < o.avg) best.set(k, o);
+  }
+  return [...best.values()].sort((a, b) => b.avg - a.avg);
+}
+
+const NUM_WORDS = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
+  un: 1, una: 1, uno: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6 };
+const numOf = (w) => NUM_WORDS[String(w).toLowerCase()] ?? (Number(w) || 0);
+const NUM_RE = "a|an|one|two|three|four|five|six|un|una|uno|dos|tres|cuatro|cinco|seis|\\d+";
+const NUM_MULTI_RE = "two|three|four|five|six|dos|tres|cuatro|cinco|seis|\\d+";
+
+/** Texto del multiataque. v0.4.6: con Babele, primero la descripción original en inglés (flags.babele.originalPayload). */
+function multiattackSources(actor, feat) {
+  const out = [];
+  const items = actor.flags?.babele?.originalPayload?.items ?? actor.getFlag?.("babele", "originalPayload")?.items ?? null;
+  if (items) {
+    const k = Object.keys(items).find((n) => /^multiattack/i.test(n));
+    const d = k ? items[k]?.description : null;
+    if (d) out.push({ lang: "en-original", html: String(d) });
+  }
+  out.push({ lang: "ficha", html: String(feat.system?.description?.value ?? "") });
+  return out;
+}
+
+/**
+ * Multiataque de una ficha 2024. Devuelve { featId, groups: [{ itemIds: Set|null, count, anyCombination? }], text, lang } o null.
+ * Inglés: "makes two [[/item .id]] attacks", "makes one A attack and two B attacks", "makes three attacks, using A or B in
+ * any combination". Español (Babele): "realiza un ataque de A y un ataque de B", "realiza 2 ataques de A y usa B",
+ * "realiza tres ataques, usando A o B en cualquier combinación". "can replace…" / "puede sustituir…" y "uses X" / "usa X"
+ * se ignoran. Las referencias [[/item …]] (id o nombre) no dependen del idioma.
+ */
+function parseMultiattack(actor) {
+  const feat = actor.items.find((i) => (i.system?.identifier ?? "") === "multiattack" || /^(multiattack|multiataque)/i.test(i.name));
+  if (!feat) return null;
+  const norm = (x) => String(x ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().trim();
+  const resolveRef = (ref) => {
+    ref = ref.replace(/^\./, "").trim();
+    return actor.items.get(ref) ?? actor.items.find((i) => norm(i.name) === norm(ref) || i.system?.identifier === ref.toLowerCase());
+  };
+  const parse = (raw) => {
+    // [[/item ref]]{label} → «id»
+    let t = raw.replace(/\[\[\/item\s+([^\]]+)\]\](?:\{[^}]*\})?/gi, (_, ref) => { const it = resolveRef(ref); return it ? ` «${it.id}» ` : ` «?${ref}» `; });
+    t = t.replace(/\[\[[^\]]*\]\](?:\{([^}]*)\})?/g, "$1").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ");
+    const main = t.split(/\.\s|It can replace|can replace|puede (?:sustituir|reemplazar|cambiar)/i)[0];
+    const groups = [];
+    const push = (id, n) => { if (id && !id.startsWith("?") && n > 0) groups.push({ itemIds: new Set([id]), count: n }); };
+    let m;
+    // Inglés: "two «id» attacks"
+    const reEn = new RegExp(`\\b(${NUM_RE})\\s+«([^»]+)»\\s+attacks?`, "gi");
+    while ((m = reEn.exec(main))) push(m[2], numOf(m[1]));
+    // Español: "dos ataques de «id»" / "un ataque con «id»"
+    const reEs = new RegExp(`(?:^|[^\\p{L}])(${NUM_RE})\\s+ataques?\\s+(?:de|con)\\s+(?:su\\s+|sus\\s+)?«([^»]+)»`, "giu");
+    while ((m = reEs.exec(main))) push(m[2], numOf(m[1]));
+    // "three attacks, using A or B (in any combination)" / "tres ataques, usando A o B (en cualquier combinación)"
+    const any = main.match(new RegExp(`(?:^|[^\\p{L}])(${NUM_MULTI_RE})\\s+(?:attacks?|ataques?),?\\s+(?:using|usando|utilizando|con)\\s+(.+?)(?:in any combination|en cualquier combinaci[oó]n|$)`, "iu"));
+    if (!groups.length && any) {
+      const ids = [...any[2].matchAll(/«([^»?]+)»/g)].map((x) => x[1]);
+      if (ids.length) groups.push({ itemIds: new Set(ids), count: numOf(any[1]), anyCombination: true });
+    }
+    if (!groups.length) {
+      const n = main.match(new RegExp(`(?:^|[^\\p{L}])(${NUM_MULTI_RE})\\s+(?:attacks|ataques)`, "iu"));
+      if (n) groups.push({ itemIds: null, count: numOf(n[1]) });
+    }
+    return { groups, text: main.trim().slice(0, 200) };
+  };
+  for (const src of multiattackSources(actor, feat)) {
+    const r = parse(src.html);
+    if (r.groups.length) return { featId: feat.id, groups: r.groups, text: r.text, lang: src.lang };
+  }
+  return null;
+}
+
+/**
+ * Plan de ataques para el turno. Prioridad: paso del LLM → multiataque → mejor ataque.
+ * Para "cualquier combinación" (melee o distancia), se usa el modo del primer ataque (el de más daño).
+ */
+function resolvePlan(actor, attacks, step) {
+  const multi = parseMultiattack(actor);
+  const multiPlan = (want = null) => {
+    if (!multi) return null;
+    const plan = [];
+    for (const g of multi.groups) {
+      const pool = g.itemIds ? attacks.filter((a) => g.itemIds.has(a.itemId)) : attacks;
+      if (!pool.length) continue;
+      const mode = want ?? plan[0]?.mode ?? pool[0].mode;
+      const pick = pool.find((a) => a.mode === mode) ?? pool[0];
+      // v0.4.7: si el ataque elegido es a distancia y el grupo permite otro, el mejor cuerpo a cuerpo del grupo.
+      const swap = pick.mode === "ranged" && (g.anyCombination || !g.itemIds) ? pool.find((a) => a.mode === "melee") ?? null : null;
+      for (let i = 0; i < g.count; i++) plan.push(swap ? { ...pick, meleeSwap: swap } : pick);
+    }
+    return plan.length ? plan : null;
+  };
+  const bestMelee = attacks.find((a) => a.mode === "melee") ?? null;
+  const single = (a) => (a.mode === "ranged" && bestMelee ? { ...a, meleeSwap: bestMelee } : a);
+  const basic = () => multiPlan() ?? (attacks[0] ? [single(attacks[0])] : []);
+  // Alternativa a distancia (si el plan es cuerpo a cuerpo y no se llega este turno).
+  const ranged = () => {
+    const p = multiPlan("ranged");
+    if (p && p.every((a) => a.mode === "ranged")) return p;
+    const r = attacks.find((a) => a.mode === "ranged");
+    return r ? [single(r)] : null;
+  };
+  const withAlt = (o) => ({ ...o, altRanged: o.plan[0]?.mode === "melee" ? ranged() : null });
+  if (!step) return withAlt({ plan: basic(), source: multi ? "multiataque" : "mejor-ataque" });
+  const wanted = step.accion ?? null;
+  if (wanted === "MULTI" || (multi && wanted === multi.featId)) {
+    const p = multiPlan();
+    return withAlt(p ? { plan: p, source: "llm:multiataque" } : { plan: basic(), source: "llm→basico", wanted, substituted: "sin multiataque ejecutable" });
+  }
+  const direct = attacks.filter((a) => a.itemId === wanted);
+  if (direct.length) return withAlt({ plan: [single(direct[0])], source: "llm:ataque" });
+  const item = actor.items.get(wanted);
+  const why = !wanted ? "paso sin acción" : !item ? "acción desconocida" : item.type === "spell" ? `conjuro no soportado (${item.name})` : `rasgo no soportado (${item.name})`;
+  return withAlt({ plan: basic(), source: "llm→basico", wanted: item?.name ?? wanted, substituted: why });
+}
+
+// Casillas desde las que se puede usar el ataque contra el objetivo.
+function attackCells(scene, g, pcToken, atk, occ, walls) {
+  if (atk.mode === "melee") return reachCells(scene, g, pcToken, atk.reachFt, occ, walls);
+  const tcell = cellOf(pcToken, g);
+  const tcells = footprint(pcToken, g);
+  // Distancia: dentro del rango normal y con línea de visión (muros de visión).
+  const out = new Set();
+  const span = Math.ceil(atk.rangeFt / g.distance) + Math.max(Math.round(pcToken.width ?? 1), Math.round(pcToken.height ?? 1));
+  const tc = tokenCenter(pcToken, scene);
+  for (let dc = -span; dc <= span; dc++) {
+    for (let dr = -span; dr <= span; dr++) {
+      const cell = { c: tcell.c + dc, r: tcell.r + dr };
+      if ((!dc && !dr) || cell.c < g.minC || cell.c > g.maxC || cell.r < g.minR || cell.r > g.maxR) continue;
+      if (distToCells(cell, tcells, g) > atk.rangeFt + 1e-6) continue;
+      if (tcells.some((t) => t.c === cell.c && t.r === cell.r)) continue;
+      if (occ.blockEnd.has(ckey(cell.c, cell.r))) continue;
+      if (wallsBlock(scene, "sight", cellCenter(cell, g), tc).blocked) continue;
+      out.add(ckey(cell.c, cell.r));
+    }
+  }
+  return out;
+}
+
+// Objetivo para un ataque concreto desde la posición actual. Desventaja a distancia: rango largo o enemigo a 5 ft.
+// v0.5.1: distancias y alcance desde cualquiera de las casillas del atacante (criaturas grandes).
+function targetForAttack(scene, g, token, atk, preferred, pcs, walls) {
+  const mine = bodyCells(token, g);
+  const dFrom = (cells) => Math.min(...mine.map((m) => distToCells(m, cells, g)));
+  const alive = pcs.filter((p) => !p.hidden && isAlive(p) && !isEscondido(p));
+  const adjacentEnemy = alive.some((p) => dFrom(footprint(p, g)) <= g.distance + 1e-6 && !INCAP.some((s) => p.actor?.statuses?.has?.(s)));
+  const check = (p) => {
+    const cells = footprint(p, g);
+    const d = dFrom(cells);
+    if (atk.mode === "melee") {
+      const pairs = mine.flatMap((m) => cells.filter((t) => cellDistFt(m, t, g) <= atk.reachFt + 1e-6).map((t) => [m, t]));
+      if (!pairs.length) return null;
+      if (pairs.every(([m, t]) => wallsBlock(scene, "move", cellCenter(m, g), cellCenter(t, g), null, walls).blocked)) return null;
+      return { token: p, d, disadvantage: false };
+    }
+    if (d > atk.longFt + 1e-6) return null;
+    // v0.6.1.2 (decisión 21): a distancia, contra un PJ localizado que no ve, si no hay muro de visión en medio (la
+    // desventaja la pone doAttack).
+    const v = canSee(scene, token, p);
+    if (!v.seen && !(locates(v) && !wallsBlock(scene, "sight", tokenCenter(token, scene), tokenCenter(p, scene), token.level ?? null).blocked)) return null;
+    const long = d > atk.rangeFt + 1e-6;
+    return { token: p, d, disadvantage: long || adjacentEnemy, why: [long && "rango largo", adjacentEnemy && "enemigo adyacente"].filter(Boolean).join(", ") || null };
+  };
+  if (preferred && alive.includes(preferred)) { const r = check(preferred); if (r) return r; }
+  return alive.map(check).filter(Boolean).sort((a, b) => a.d - b.d)[0] ?? null;
+}
+
+function avgDamage(activity) {
+  try {
+    const cfg = activity.getDamageConfig?.({}) ?? {};
+    let total = 0;
+    for (const r of cfg.rolls ?? []) {
+      const formula = (r.parts ?? []).join(" + ");
+      if (!formula) continue;
+      const mk = () => new Roll(formula, r.data ?? activity.getRollData?.() ?? {});
+      const mn = mk().evaluateSync({ minimize: true, strict: false }).total;
+      const mx = mk().evaluateSync({ maximize: true, strict: false }).total;
+      total += (mn + mx) / 2;
+    }
+    return total;
+  } catch (err) {
+    return 0;
+  }
+}
+
+function targetDescriptor(targetToken) {
+  const a = targetToken.actor;
+  return { name: targetToken.name, img: a?.img, uuid: a?.uuid, ac: a?.system?.attributes?.ac?.value ?? null };
+}
+
+async function doAttack(scene, token, targetToken, pick, { disadvantage = false, why = null } = {}) {
+  const { activity } = pick;
+  const tActor = targetToken.actor;
+  const ac = tActor?.system?.attributes?.ac?.value ?? 10;
+  const desc = targetDescriptor(targetToken);
+  const msgFlags = { data: { flags: { dnd5e: { targets: [desc] } } } };
+  const cfg = { target: ac };
+  const inv = invisibilityMods(scene, token, targetToken);
+  // v0.5.0: estados 2024 del atacante y del objetivo.
+  const cond = conditionMods(scene, token, targetToken);
+  // v0.7.0: maestría Debilitar (Sap) de un PJ: desventaja en su próximo ataque (se gasta al atacar).
+  const sap = token.getFlag(MOD, "sap");
+  if (sap) { cond.disadvantage = true; cond.why.push(`${token.name} debilitado (maestría)`); await token.unsetFlag(MOD, "sap").catch(() => {}); }
+  if (inv.advantage || cond.advantage) cfg.advantage = true;
+  if (disadvantage || inv.disadvantage || cond.disadvantage) cfg.disadvantage = true;
+  // v0.7.0: con Midi-QOL, el ataque lo resuelve Midi (reacciones del jugador, crítico, daño y efectos). Si Midi no
+  // arranca el uso, sigue el plan B de abajo.
+  if (combatApi?.useMidi()) {
+    const combat = game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === token.id)) ?? null;
+    const adv = !!cfg.advantage && !cfg.disadvantage, dis = !!cfg.disadvantage && !cfg.advantage;
+    const r = await combatApi.npcAttack({ scene, combat, token, targetToken, pick, advantage: adv, disadvantage: dis }).catch(async (err) => {
+      await addEvent({ type: "error", where: "npcAttackMidi", npc: token.name, msg: err.message });
+      return null;
+    });
+    if (r) {
+      if (isInvisible(token)) await endInvisibility(token, "ataca");
+      state.counters.aiAttacks += 1;
+      if (r.hit) state.counters.aiHits += 1;
+      const advMode = adv ? "ventaja" : dis ? "desventaja" : "normal";
+      await addEvent({ type: "ai-attack", via: "midi", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, total: r.total, ac, hit: r.hit, crit: r.crit, fumble: r.fumble,
+        advMode, invisible: inv.why, conditions: cond.why, why, raw: r.raw, applied: r.applied, appliedBy: r.appliedBy, hpBefore: r.before, hpAfter: r.after, timeout: r.timeout, error: r.error, workflow: r.workflowId });
+      const dis2 = (advMode === "ventaja" ? " con ventaja" : advMode === "desventaja" ? " con desventaja" : "")
+        + (cond.why.length || inv.why.length ? ` (${[...inv.why, ...cond.why].join(", ")})` : "");
+      if (!r.hit) {
+        await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis2}: <b>falla</b>${r.total !== null ? ` (${r.total})` : ""}.</p>`);
+        return "falla";
+      }
+      if (r.applied && isPC(targetToken)) await onPcDamaged(targetToken.actor, r.before, r.after, r.raw, r.crit).catch((err) => addEvent({ type: "error", where: "onPcDamaged", msg: err.message }));
+      if (isInvisible(token)) await endInvisibility(token, "causa daño");
+      await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis2}: <b>${r.crit ? "¡crítico!" : "impacta"}</b>, ${r.raw} de daño (${targetToken.name}: ${hpOf(targetToken).value}/${hpOf(targetToken).max} PG).</p>`);
+      await combatApi.npcRiders({ scene, token, targetToken, activity, damageTaken: Math.max(0, (r.before ?? 0) - (r.after ?? 0)), midi: { used: true, saves: r.saves } });
+      return r.crit ? "critico" : "impacta";
+    }
+  }
+  const rolls = await activity.rollAttack(cfg, { configure: false }, foundry.utils.deepClone(msgFlags));
+  const roll = rolls?.[0];
+  if (!roll) { await addEvent({ type: "ai-attack", npc: token.name, target: targetToken.name, note: "sin tirada (cancelada)" }); return "ataque-cancelado"; }
+  const fumble = !!roll.isFumble;
+  const hit = !fumble && (!!roll.isCritical || roll.total >= ac);
+  const autoCrit = hit && !roll.isCritical && cond.autoCrit;
+  const crit = !!roll.isCritical || autoCrit;
+  if (isInvisible(token)) await endInvisibility(token, "ataca");
+  state.counters.aiAttacks += 1;
+  if (hit) state.counters.aiHits += 1;
+  const advMode = cfg.advantage && cfg.disadvantage ? "normal" : cfg.advantage ? "ventaja" : cfg.disadvantage ? "desventaja" : "normal";
+  await addEvent({ type: "ai-attack", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, total: roll.total, d20: roll.d20?.total ?? null, formula: roll.formula, ac, hit, crit, autoCrit, fumble, disadvantage, advMode, invisible: inv.why, conditions: cond.why, why });
+  const dis = (advMode === "ventaja" ? " con ventaja" : advMode === "desventaja" ? " con desventaja" : "")
+    + (cond.why.length || inv.why.length ? ` (${[...inv.why, ...cond.why].join(", ")})` : "");
+  if (!hit) {
+    await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis} (${roll.total} vs CA ${ac}): <b>falla</b>.</p>`);
+    return "falla";
+  }
+  const dmg = await activity.rollDamage({ isCritical: crit }, { configure: false }, foundry.utils.deepClone(msgFlags));
+  const damages = (dmg ?? []).map((r) => ({ value: r.total, type: r.options?.type, properties: new Set(r.options?.properties ?? []) }));
+  const raw = damages.reduce((s, d) => s + (d.value || 0), 0);
+  const before = hpOf(targetToken).value;
+  let applied = false;
+  if (game.settings.get(MOD, "applyNpcDamageToPcs") && damages.length) {
+    await tActor.applyDamage(damages);
+    applied = true;
+  }
+  const after = hpOf(targetToken).value;
+  if (applied && isPC(targetToken)) await onPcDamaged(tActor, before, after, raw, crit).catch((err) => addEvent({ type: "error", where: "onPcDamaged", msg: err.message }));
+  await addEvent({ type: "ai-damage", npc: token.name, target: targetToken.name, raw, types: damages.map((d) => d.type), formulas: (dmg ?? []).map((r) => `${r.formula} = ${r.total}`), applied, hpBefore: before, hpAfter: after, crit, autoCrit });
+  if (isInvisible(token)) await endInvisibility(token, "causa daño");
+  await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis} (${roll.total} vs CA ${ac}): <b>${autoCrit ? "¡crítico automático!" : crit ? "¡crítico!" : "impacta"}</b>, ${raw} de daño${applied ? ` (${targetToken.name}: ${after}/${hpOf(targetToken).max} PG)` : " (sin aplicar)"}.</p>`);
+  // v0.7.0: efectos secundarios (efectos de la actividad, salvaciones del mismo ataque y drenajes del texto).
+  if (combatApi) await combatApi.npcRiders({ scene, token, targetToken, activity, damageTaken: applied && before !== null && after !== null ? Math.max(0, before - after) : 0, midi: null });
+  return crit ? "critico" : "impacta";
+}
+
+/* ======================= IA de NPC: camino (A*, sin canvas) ======================= */
+
+function gridInfo(scene) {
+  const K = C();
+  const { size, distance } = gridOf(scene);
+  const type = scene.grid?.type ?? CONST.GRID_TYPES?.SQUARE ?? 1;
+  if (type !== (CONST.GRID_TYPES?.SQUARE ?? 1)) return { ok: false, why: "cuadrícula no cuadrada (fuera del MVP)" };
+  // Límites: unión del rectángulo de la escena (si existe) y de todo lo que hay en ella (muros y tokens), +2 casillas.
+  // v0.4.1: antes solo se usaba scene.dimensions; en escenas con relleno (padding) sin dimensiones calculadas, parte del
+  // mapa quedaba fuera y no se encontraba camino.
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const add = (x, y) => { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); };
+  const rect = scene.dimensions?.sceneRect;
+  if (rect && Number.isFinite(rect.width)) { add(rect.x, rect.y); add(rect.x + rect.width, rect.y + rect.height); }
+  for (const w of scene.walls) { add(w.c[0], w.c[1]); add(w.c[2], w.c[3]); }
+  for (const t of scene.tokens) { const p = posOf(t); add(p.x, p.y); add(p.x + t.width * size, p.y + t.height * size); }
+  if (!Number.isFinite(x0)) { x0 = 0; y0 = 0; x1 = scene.width ?? 5000; y1 = scene.height ?? 5000; }
+  return {
+    ok: true, size, distance, diag: scene.grid?.diagonals ?? K.DIAG.EQUIDISTANT, K,
+    minC: Math.floor(x0 / size) - 2, minR: Math.floor(y0 / size) - 2,
+    maxC: Math.ceil(x1 / size) + 1, maxR: Math.ceil(y1 / size) + 1
+  };
+}
+
+const cellOf = (t, g) => { const p = posOf(t); return { c: Math.round(p.x / g.size), r: Math.round(p.y / g.size) }; };
+const cellCenter = (cell, g) => ({ x: cell.c * g.size + g.size / 2, y: cell.r * g.size + g.size / 2 });
+const ckey = (c, r) => `${c},${r}`;
+
+// Muros que bloquean el movimiento, precalculados (puertas abiertas fuera).
+function moveWalls(scene, levelId) {
+  const K = C();
+  return scene.walls.filter((w) => (w.move ?? K.SENSE.NORMAL) !== K.SENSE.NONE
+    && !(w.door !== K.DOOR.NONE && w.ds === K.DOOR_STATE.OPEN) && !levelExcludes(w, levelId));
+}
+
+// Ocupación (reglas 2024): no se termina en una casilla con otra criatura; se atraviesa a aliados y a criaturas
+// incapacitadas (p. ej. un PJ a 0 PG), pero no a enemigos en pie. Los muertos (estado "dead") no ocupan.
+function occupancy(scene, self) {
+  const g = gridOf(scene);
+  const blockPass = new Set(), blockEnd = new Set();
+  const K = C();
+  for (const t of scene.tokens) {
+    // v0.4.1: los tokens ocultos por el GM (reserva de encuentros, marcadores, trampas) no existen para el movimiento.
+    if (t.id === self.id || t.hidden || !t.actor || t.actor?.statuses?.has?.("dead")) continue;
+    const down = !isAlive(t) || INCAP.some((s) => t.actor?.statuses?.has?.(s));
+    if (!isPC(t) && !isAlive(t)) continue; // NPC a 0 PG = cadáver
+    // Se atraviesa a cualquiera que no sea enemigo (aliados y neutrales); a los enemigos en pie, no.
+    const enemy = self.disposition === K.HOSTILE ? (isPC(t) || t.disposition === K.FRIENDLY) : t.disposition === K.HOSTILE;
+    const p = posOf(t);
+    const c0 = Math.round(p.x / g.size), r0 = Math.round(p.y / g.size);
+    for (let dc = 0; dc < Math.max(1, Math.round(t.width)); dc++) {
+      for (let dr = 0; dr < Math.max(1, Math.round(t.height)); dr++) {
+        const k = ckey(c0 + dc, r0 + dr);
+        blockEnd.add(k);
+        if (enemy && !down) blockPass.add(k);
+      }
+    }
+  }
+  return { blockPass, blockEnd };
+}
+
+// Distancia en pies entre dos casillas según la regla de diagonales de la escena.
+function cellDistFt(a, b, g) {
+  const D = g.K.DIAG;
+  const dx = Math.abs(a.c - b.c), dy = Math.abs(a.r - b.r);
+  const n = Math.min(dx, dy), s = Math.max(dx, dy) - n;
+  let steps;
+  switch (g.diag) {
+    case D.EXACT: steps = s + n * Math.SQRT2; break;
+    case D.APPROXIMATE: steps = s + n * 1.5; break;
+    case D.RECTILINEAR: case D.ILLEGAL: steps = dx + dy; break;
+    case D.ALTERNATING_1: steps = s + n + Math.floor(n / 2); break;
+    case D.ALTERNATING_2: steps = s + n + Math.ceil(n / 2); break;
+    default: steps = Math.max(dx, dy);
+  }
+  return steps * g.distance;
+}
+
+// Coste (en casillas) de un paso diagonal según paridad. Devuelve [coste, nuevaParidad] o null si no se permite.
+function diagStep(g, parity) {
+  const D = g.K.DIAG;
+  switch (g.diag) {
+    case D.EXACT: return [Math.SQRT2, parity];
+    case D.APPROXIMATE: return [1.5, parity];
+    case D.RECTILINEAR: return [2, parity];
+    case D.ILLEGAL: return null;
+    case D.ALTERNATING_1: return [parity ? 2 : 1, parity ^ 1];
+    case D.ALTERNATING_2: return [parity ? 1 : 2, parity ^ 1];
+    default: return [1, parity];
+  }
+}
+
+// Casillas libres desde las que el objetivo queda a alcance (sin muro de movimiento entre medias).
+// Casillas que ocupa un token (v0.4.2: los tokens de más de 1 casilla ocupan width × height).
+function footprint(t, g) {
+  const p = posOf(t);
+  const c0 = Math.round(p.x / g.size), r0 = Math.round(p.y / g.size);
+  const out = [];
+  for (let dc = 0; dc < Math.max(1, Math.round(t.width ?? 1)); dc++) for (let dr = 0; dr < Math.max(1, Math.round(t.height ?? 1)); dr++) out.push({ c: c0 + dc, r: r0 + dr });
+  return out;
+}
+
+// Distancia mínima (ft) entre una casilla y cualquiera de las casillas de una huella.
+const distToCells = (cell, cells, g) => Math.min(...cells.map((t) => cellDistFt(cell, t, g)));
+
+// Casillas libres desde las que el objetivo queda a alcance (sin muro de movimiento hasta alguna casilla suya a alcance).
+// `target` puede ser un token (se usa su huella completa) o una casilla { c, r }.
+function reachCells(scene, g, target, reachFt, occ, walls) {
+  const cells = Number.isFinite(target?.c) ? [target] : footprint(target, g);
+  const own = new Set(cells.map((c) => ckey(c.c, c.r)));
+  const span = Math.max(1, Math.ceil(reachFt / g.distance));
+  const out = new Set();
+  for (const tcell of cells) {
+    for (let dc = -span; dc <= span; dc++) {
+      for (let dr = -span; dr <= span; dr++) {
+        const cell = { c: tcell.c + dc, r: tcell.r + dr };
+        const k = ckey(cell.c, cell.r);
+        if (own.has(k) || out.has(k)) continue;
+        if (cell.c < g.minC || cell.c > g.maxC || cell.r < g.minR || cell.r > g.maxR) continue;
+        if (occ.blockEnd.has(k)) continue;
+        const inReach = cells.filter((t) => cellDistFt(cell, t, g) <= reachFt + 1e-6);
+        if (!inReach.length) continue;
+        if (inReach.every((t) => wallsBlock(scene, "move", cellCenter(cell, g), cellCenter(t, g), null, walls).blocked)) continue;
+        out.add(k);
+      }
+    }
+  }
+  return out;
+}
+
+// A* sobre la cuadrícula. Estado = (col, fila, paridad diagonal). Devuelve { cells, costFt } o null.
+/* ----------------------- Criaturas de varias casillas y apretarse (v0.5.1) ----------------------- */
+// Decisión del 13/10/2026: el camino comprueba todas las casillas que ocupa la criatura (muros, puertas cerradas y
+// enemigos en pie) y el alcance cuenta desde cualquiera de ellas. Apretarse (reglas 2024): puede pasar por un espacio
+// de una criatura un tamaño menor ((n−1)×(n−1) casillas); allí cada pie cuesta uno extra, sus ataques tienen
+// desventaja (y sus salvaciones de Des) y los ataques contra ella, ventaja.
+// La posición de una criatura es su casilla superior izquierda; "body" calcula si cabe entera ("full"), solo
+// apretándose ("squeeze") o nada.
+function makeBody(scene, g, token, occ, walls) {
+  const n = Math.max(1, Math.round(Math.max(token.width ?? 1, token.height ?? 1)));
+  if (n < 2) return null;
+  const S = n - 1;
+  const inB = (c, r) => c >= g.minC && c <= g.maxC && r >= g.minR && r <= g.maxR;
+  const segMemo = new Map();
+  const segClear = (a, b) => {
+    const k = `${a.c},${a.r}>${b.c},${b.r}`;
+    if (!segMemo.has(k)) segMemo.set(k, !wallsBlock(scene, "move", cellCenter(a, g), cellCenter(b, g), null, walls).blocked);
+    return segMemo.get(k);
+  };
+  // Bloque m×m en (c, r): casillas dentro de los límites, sin enemigos en pie y sin muros entre casillas vecinas.
+  const blockOk = (c, r, m) => {
+    for (let i = 0; i < m; i++) {
+      for (let j = 0; j < m; j++) {
+        const cell = { c: c + i, r: r + j };
+        if (!inB(cell.c, cell.r) || occ.blockPass.has(ckey(cell.c, cell.r))) return false;
+        if (i > 0 && !segClear({ c: c + i - 1, r: r + j }, cell)) return false;
+        if (j > 0 && !segClear({ c: c + i, r: r + j - 1 }, cell)) return false;
+      }
+    }
+    return true;
+  };
+  // Estados: o = -1 (cabe entera) u o = índice de OFFS (apretada en el sub-bloque (n−1)×(n−1) con ese desplazamiento).
+  // El sub-bloque ocupado se conserva al moverse apretada: no puede "saltar" a otra parte de su huella (cruzaría muros).
+  const OFFS = [];
+  for (let ox = 0; ox <= n - S; ox++) for (let oy = 0; oy <= n - S; oy++) OFFS.push([ox, oy]);
+  const fullMemo = new Map(), subMemo = new Map();
+  const isFull = (c, r) => { const k = ckey(c, r); if (!fullMemo.has(k)) fullMemo.set(k, blockOk(c, r, n)); return fullMemo.get(k); };
+  const subOk = (c, r, o) => { const k = `${c},${r},${o}`; if (!subMemo.has(k)) { const [ox, oy] = OFFS[o]; subMemo.set(k, blockOk(c + ox, r + oy, S)); } return subMemo.get(k); };
+  const valid = (c, r, o) => (o < 0 ? isFull(c, r) : !isFull(c, r) && subOk(c, r, o));
+  const occupied = (c, r, o) => {
+    const [ox, oy] = o < 0 ? [0, 0] : OFFS[o];
+    const m = o < 0 ? n : S;
+    const out = [];
+    for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) out.push({ c: c + ox + i, r: r + oy + j });
+    return out;
+  };
+  const shiftOk = (a, b, cells) => cells.every((x) => segClear(x, { c: x.c + b.c - a.c, r: x.r + b.r - a.r }));
+  return {
+    n, S, OFFS,
+    valid, occupied, isFull,
+    stateKey: (c, r, o) => `${c},${r}|${o}`,
+    // Estado inicial: entera si cabe; si no, el sub-bloque marcado (flag squeezing) o el primero que quepa.
+    startState(c, r, flag) {
+      if (isFull(c, r)) return -1;
+      if (flag && Number.isFinite(flag.ox)) { const o = OFFS.findIndex(([x, y]) => x === flag.ox && y === flag.oy); if (o >= 0) return o; }
+      const o = OFFS.findIndex((_, i) => subOk(c, r, i));
+      return o;
+    },
+    // Estados vecinos alcanzables desde (a, oa) con el paso (dc, dr).
+    next(a, oa, dc, dr) {
+      const b = { c: a.c + dc, r: a.r + dr };
+      const out = [];
+      if (oa < 0) {
+        if (isFull(b.c, b.r) && shiftOk(a, b, occupied(a.c, a.r, -1))) out.push(-1);
+        // De entera a apretada en cualquier sub-bloque (estaba dentro de su huella).
+        else OFFS.forEach((_, o) => { if (valid(b.c, b.r, o) && shiftOk(a, b, occupied(a.c, a.r, o))) out.push(o); });
+      } else {
+        const sub = occupied(a.c, a.r, oa);
+        if (!shiftOk(a, b, sub)) return out;
+        if (isFull(b.c, b.r)) out.push(-1);
+        else if (subOk(b.c, b.r, oa)) out.push(oa);
+      }
+      return out;
+    },
+    canEnd(c, r, o) {
+      if (!valid(c, r, o)) return false;
+      return occupied(c, r, o).every((x) => !occ.blockEnd.has(ckey(x.c, x.r)));
+    }
+  };
+}
+
+// Estados (posición + sub-bloque) desde los que una criatura grande puede usar el ataque contra el objetivo.
+// `target` puede ser un token (su huella) o una casilla { c, r }. El alcance se mide desde las casillas que ocupa.
+function bodyGoals(scene, g, body, target, atk, walls) {
+  const tcells = Number.isFinite(target?.c) ? [target] : footprint(target, g);
+  const own = new Set(tcells.map((x) => ckey(x.c, x.r)));
+  const melee = atk.mode === "melee";
+  const reach = melee ? atk.reachFt : atk.rangeFt;
+  const span = Math.ceil(reach / g.distance) + body.n;
+  const tc = Number.isFinite(target?.c) ? cellCenter(target, g) : tokenCenter(target, scene);
+  const minC = Math.min(...tcells.map((x) => x.c)), maxC = Math.max(...tcells.map((x) => x.c));
+  const minR = Math.min(...tcells.map((x) => x.r)), maxR = Math.max(...tcells.map((x) => x.r));
+  const out = new Set();
+  for (let c = minC - span; c <= maxC + span; c++) {
+    for (let r = minR - span; r <= maxR + span; r++) {
+      for (let o = -1; o < body.OFFS.length; o++) {
+        if (!body.canEnd(c, r, o)) continue;
+        const cells = body.occupied(c, r, o);
+        if (cells.some((x) => own.has(ckey(x.c, x.r)))) continue;
+        const ok = melee
+          ? cells.some((bc) => tcells.some((t) => cellDistFt(bc, t, g) <= reach + 1e-6
+            && !wallsBlock(scene, "move", cellCenter(bc, g), cellCenter(t, g), null, walls).blocked))
+          : cells.some((bc) => distToCells(bc, tcells, g) <= reach + 1e-6 && !wallsBlock(scene, "sight", cellCenter(bc, g), tc).blocked);
+        if (ok) out.add(body.stateKey(c, r, o));
+      }
+    }
+  }
+  return out;
+}
+
+// A* para criaturas grandes. Estado = (posición, sub-bloque, paridad diagonal). Coste ×2 en las posiciones apretadas.
+function findPathBody(scene, g, start, goals, occ, maxNodes = 60000) {
+  const body = occ.body;
+  if (!goals.size) return null;
+  const o0 = Number.isFinite(start.o) ? start.o : body.startState(start.c, start.r, null);
+  const goalList = [...goals].map((k) => { const [c, r] = k.split("|")[0].split(",").map(Number); return { c, r }; });
+  const h = (c, r) => Math.min(...goalList.map((q) => Math.max(Math.abs(q.c - c), Math.abs(q.r - r))));
+  const open = new Heap();
+  const best = new Map();
+  const from = new Map();
+  const skey = (c, r, o, p) => `${c},${r},${o},${p}`;
+  best.set(skey(start.c, start.r, o0, 0), 0);
+  open.push({ c: start.c, r: start.r, o: o0, p: 0, g: 0, f: h(start.c, start.r) });
+  let expanded = 0;
+  const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  const fearDist = (c, r, o) => Math.min(...body.occupied(c, r, o).map((x) => distToCells(x, occ.fear, g)));
+  while (open.size) {
+    const cur = open.pop();
+    const ck = skey(cur.c, cur.r, cur.o, cur.p);
+    if (cur.g > (best.get(ck) ?? Infinity) + 1e-9) continue;
+    if (goals.has(body.stateKey(cur.c, cur.r, cur.o))) {
+      const cells = [];
+      let k = ck;
+      while (k) {
+        const [c, r, o] = k.split(",").map(Number);
+        cells.unshift({ c, r, o, gFt: +((best.get(k) ?? 0) * g.distance).toFixed(2), squeeze: o >= 0 });
+        k = from.get(k);
+      }
+      return { cells, costFt: +(cur.g * g.distance).toFixed(2), expanded, squeeze: cells.some((x) => x.squeeze) };
+    }
+    if (++expanded > maxNodes) return null;
+    for (const [dc, dr] of DIRS) {
+      const nc = cur.c + dc, nr = cur.r + dr;
+      if (nc < g.minC || nc > g.maxC || nr < g.minR || nr > g.maxR) continue;
+      for (const no of body.next(cur, cur.o, dc, dr)) {
+        if (occ.fear && fearDist(nc, nr, no) < fearDist(cur.c, cur.r, cur.o) - 1e-6) continue;
+        let cost = 1, np = cur.p;
+        if (dc && dr) { const st = diagStep(g, cur.p); if (!st) continue; [cost, np] = st; }
+        if (no >= 0) cost *= 2;
+        const ng = cur.g + cost;
+        const nk = skey(nc, nr, no, np);
+        if (ng >= (best.get(nk) ?? Infinity) - 1e-9) continue;
+        best.set(nk, ng);
+        from.set(nk, ck);
+        open.push({ c: nc, r: nr, o: no, p: np, g: ng, f: ng + h(nc, nr) });
+      }
+    }
+  }
+  return null;
+}
+
+// Casillas de ataque según el tamaño del atacante.
+const goalsFor = (scene, g, target, atk, occ, walls) => (occ.body ? bodyGoals(scene, g, occ.body, target, atk, walls) : attackCells(scene, g, target, atk, occ, walls));
+const reachGoals = (scene, g, target, occ, walls) => (occ.body
+  ? bodyGoals(scene, g, occ.body, target, { mode: "melee", reachFt: g.distance }, walls)
+  : reachCells(scene, g, target, g.distance, occ, walls));
+const isSqueezing = (t) => !!t?.getFlag?.(MOD, "squeezing");
+// Casillas que ocupa de verdad un token (apretado: solo su sub-bloque).
+function bodyCells(t, g) {
+  const sq = t?.getFlag?.(MOD, "squeezing");
+  if (!sq || !Number.isFinite(sq.ox)) return footprint(t, g);
+  const c0 = cellOf(t, g), m = sq.s ?? 1, out = [];
+  for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) out.push({ c: c0.c + sq.ox + i, r: c0.r + sq.oy + j });
+  return out;
+}
+
+function findPath(scene, g, start, goals, occ, walls, maxNodes = 40000) {
+  if (occ.body) return findPathBody(scene, g, start, goals, occ, maxNodes);
+  if (!goals.size) return null;
+  if (goals.has(ckey(start.c, start.r))) return { cells: [start], costFt: 0 };
+  const goalList = [...goals].map((k) => { const [c, r] = k.split(",").map(Number); return { c, r }; });
+  const h = (c, r) => Math.min(...goalList.map((q) => Math.max(Math.abs(q.c - c), Math.abs(q.r - r))));
+  const open = new Heap();
+  const best = new Map();
+  const from = new Map();
+  const skey = (c, r, p) => `${c},${r},${p}`;
+  const s0 = skey(start.c, start.r, 0);
+  best.set(s0, 0);
+  open.push({ c: start.c, r: start.r, p: 0, g: 0, f: h(start.c, start.r) });
+  let expanded = 0;
+  const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  while (open.size) {
+    const cur = open.pop();
+    const ck = skey(cur.c, cur.r, cur.p);
+    if (cur.g > (best.get(ck) ?? Infinity) + 1e-9) continue;
+    if (goals.has(ckey(cur.c, cur.r))) {
+      const cells = [];
+      let k = ck;
+      while (k) { const [c, r] = k.split(",").map(Number); cells.unshift({ c, r }); k = from.get(k); }
+      return { cells, costFt: +(cur.g * g.distance).toFixed(2), expanded };
+    }
+    if (++expanded > maxNodes) return null;
+    const a = cellCenter(cur, g);
+    for (const [dc, dr] of DIRS) {
+      const nc = cur.c + dc, nr = cur.r + dr;
+      if (nc < g.minC || nc > g.maxC || nr < g.minR || nr > g.maxR) continue;
+      if (occ.blockPass.has(ckey(nc, nr))) continue;
+      // v0.5.0: asustado → ningún paso que lo acerque a la fuente de su miedo (occ.fear = casillas de la fuente).
+      if (occ.fear && distToCells({ c: nc, r: nr }, occ.fear, g) < distToCells(cur, occ.fear, g) - 1e-6) continue;
+      let cost = 1, np = cur.p;
+      if (dc && dr) { const st = diagStep(g, cur.p); if (!st) continue; [cost, np] = st; }
+      if (wallsBlock(scene, "move", a, cellCenter({ c: nc, r: nr }, g), null, walls).blocked) continue;
+      const ng = cur.g + cost;
+      const nk = skey(nc, nr, np);
+      if (ng >= (best.get(nk) ?? Infinity) - 1e-9) continue;
+      best.set(nk, ng);
+      from.set(nk, ck);
+      open.push({ c: nc, r: nr, p: np, g: ng, f: ng + h(nc, nr) });
+    }
+  }
+  return null;
+}
+
+// Recorta el camino a la velocidad y retrocede hasta una casilla donde se pueda terminar.
+function truncatePath(path, speedFt, occ, g) {
+  const cells = path.cells;
+  // v0.5.1: criaturas grandes: coste acumulado del A* (incluye el coste doble al apretarse).
+  if (occ.body) {
+    let last = 0;
+    for (let i = 1; i < cells.length; i++) if (cells[i].gFt <= speedFt + 1e-6) last = i;
+    while (last > 0 && !occ.body.canEnd(cells[last].c, cells[last].r, cells[last].o)) last--;
+    return { cells: cells.slice(0, last + 1), costFt: cells[last].gFt ?? 0, reached: last === cells.length - 1, squeeze: !!cells[last].squeeze, endState: cells[last].o, squeezePath: cells.slice(1, last + 1).some((x) => x.squeeze) };
+  }
+  let parity = 0, cost = 0, last = 0;
+  const costs = [0];
+  for (let i = 1; i < cells.length; i++) {
+    const dc = Math.abs(cells[i].c - cells[i - 1].c), dr = Math.abs(cells[i].r - cells[i - 1].r);
+    let step = 1;
+    if (dc && dr) { const st = diagStep(g, parity); [step, parity] = st ?? [Infinity, parity]; }
+    cost += step * g.distance;
+    costs.push(cost);
+    if (cost <= speedFt + 1e-6) last = i;
+  }
+  while (last > 0 && occ.blockEnd.has(ckey(cells[last].c, cells[last].r))) last--;
+  return { cells: cells.slice(0, last + 1), costFt: +costs[last].toFixed(2), reached: last === cells.length - 1 };
+}
+
+function speedOf(actor) {
+  const m = actor.system?.attributes?.movement ?? {};
+  if (actor.statuses?.has?.("grappled") || actor.statuses?.has?.("restrained")) return 0;
+  const walk = Number(m.walk);
+  return Number.isFinite(walk) ? walk : 30;
+}
+
+// Mueve el token por las casillas (un solo movimiento con waypoints). Espera al updateToken con el destino, no a la
+// animación (con la pestaña oculta requestAnimationFrame se detiene).
+async function moveAlong(scene, token, cells, g, action = "walk") {
+  const t0 = Date.now();
+  // v0.5.0: prueba del reintento (npc.moveFailNext()).
+  if (state.forceMoveFail > 0) { state.forceMoveFail -= 1; return { ok: false, via: "move-false (forzado)", ms: 0 }; }
+  const dest = { x: cells.at(-1).c * g.size, y: cells.at(-1).r * g.size };
+  // v0.4.3: acción explícita (si el token quedara con "displace" de una preparación, atravesaría muros).
+  // v0.5.1: al apretarse, el cuerpo de la criatura se solapa con los muros y Foundry rechazaría el paso: el camino
+  // (ya legal según el A*) se ejecuta con "displace".
+  const waypoints = cells.slice(1).map((cell) => ({ x: cell.c * g.size, y: cell.r * g.size, action }));
+  let hookId;
+  const arrived = new Promise((res) => {
+    hookId = Hooks.on("updateToken", (doc, changes) => {
+      if (doc.id !== token.id) return;
+      const x = changes.x ?? posOf(doc).x, y = changes.y ?? posOf(doc).y;
+      if (x === dest.x && y === dest.y) res("updateToken");
+    });
+  });
+  let backup;
+  const timeout = new Promise((res) => { backup = setTimeout(() => res("timeout"), 15000); });
+  let via;
+  try {
+    const p = token.move(waypoints, { method: "api", autoRotate: false, showRuler: false });
+    via = await Promise.race([arrived, timeout, p.then((ok) => (ok === false ? "move-false" : "move-promise"))]);
+  } finally {
+    Hooks.off("updateToken", hookId);
+    clearTimeout(backup);
+  }
+  const ok = via === "updateToken" || via === "move-promise";
+  if (ok) rememberPos(token.id, dest.x, dest.y);
+  return { ok, via, ms: Date.now() - t0 };
+}
+
+// v0.5.0 (decisión del 13/10/2026, `move-false` de R2 v0.4.9): si Foundry rechaza el movimiento, se registra todo lo
+// necesario para encontrar la causa y se reintenta una vez desde la posición real. Si vuelve a fallar, el turno sigue:
+// el NPC ataca desde donde está, si puede.
+async function moveWithRetry(scene, token, cells, g, ctx = {}) {
+  const first = await moveAlong(scene, token, cells, g, ctx.action ?? "walk");
+  if (first.ok) return first;
+  const live = () => scene.tokens.get(token.id) ?? token;
+  const real = srcXY(live());
+  const realCell = { c: Math.round(real[0] / g.size), r: Math.round(real[1] / g.size) };
+  const diag = {
+    npc: token.name, scene: scene.name, combat: ctx.combat?.id ?? null, round: ctx.combat?.round ?? null, via: first.via, ms: first.ms,
+    realXY: real, realCell, requested: cells.map((x) => [x.c, x.r]), movementAction: live()._source?.movementAction ?? null,
+    locked: !!live().locked, viewing: canvas?.scene?.id === scene.id ? "esta" : canvas?.scene?.name ?? "ninguna",
+    blockersOnPath: cells.slice(1).filter((x) => ctx.occ?.blockEnd?.has(ckey(x.c, x.r))).map((x) => [x.c, x.r])
+  };
+  await addEvent({ type: "ai-move-fail", attempt: 1, ...diag });
+  const idx = cells.findIndex((x) => x.c === realCell.c && x.r === realCell.r);
+  const rest = idx >= 0 ? cells.slice(idx) : null;
+  if (!rest || rest.length < 2) {
+    await addEvent({ type: "ai-move-retry", npc: token.name, ok: false, note: idx < 0 ? "la posición real no está en el camino: no se reintenta" : "ya estaba en el destino" });
+    return { ...first, ok: idx >= 0 && rest?.length === 1, retried: false };
+  }
+  state.lastPos.delete(token.id);
+  await sleep(150);
+  const second = await moveAlong(scene, token, rest, g, ctx.action ?? "walk");
+  await addEvent({ type: "ai-move-retry", npc: token.name, ok: second.ok, via: second.via, ms: second.ms, cells: rest.length - 1, realXYAfter: srcXY(live()) });
+  return { ...second, retried: true, firstVia: first.via };
+}
+
+/* ----------------------- v0.7.0: puertas y acercarse sin camino completo ----------------------- */
+
+// Puertas normales (no secretas) cerradas y no atrancadas que bloquean el movimiento.
+function closedDoors(scene, levelId) {
+  const K = C();
+  return scene.walls.filter((w) => w.door === K.DOOR.DOOR && w.ds === K.DOOR_STATE.CLOSED
+    && (w.move ?? K.SENSE.NORMAL) !== K.SENSE.NONE && !levelExcludes(w, levelId));
+}
+
+// Muros de movimiento sin las puertas que se pueden abrir.
+function moveWallsNoDoors(scene, levelId) {
+  const doors = new Set(closedDoors(scene, levelId).map((w) => w.id));
+  return moveWalls(scene, levelId).filter((w) => !doors.has(w.id));
+}
+
+// Puertas que cruza un camino: [{ i (índice de la casilla al otro lado), wall }].
+function doorsOnPath(scene, g, cells, doors) {
+  const out = [];
+  for (let i = 1; i < cells.length; i++) {
+    const a = cellCenter(cells[i - 1], g), b = cellCenter(cells[i], g);
+    for (const w of doors) {
+      if (out.some((x) => x.wall.id === w.id)) continue;
+      if (wallsBlock(scene, "move", a, b, null, [w]).blocked) out.push({ i, wall: w });
+    }
+  }
+  return out;
+}
+
+// Mueve hasta la casilla antes de la primera puerta, la abre (interacción gratuita) y sigue hasta la siguiente puerta
+// (que ya no abre este turno) o el final.
+async function moveThroughDoors(scene, token, cells, g, ctx, doors, tell) {
+  const K = C();
+  const first = doors.find((d) => d.i < cells.length);
+  if (!first) return { ...(await moveWithRetry(scene, token, cells, g, ctx)), complete: true, opened: [] };
+  const before = cells.slice(0, first.i);
+  let res = { ok: true, via: "sin-mover" };
+  if (before.length > 1) res = await moveWithRetry(scene, token, before, g, ctx);
+  if (!res.ok) return { ...res, complete: false, opened: [], at: before.at(-1) };
+  const wall = scene.walls.get(first.wall.id);
+  if (!wall || wall.ds === K.DOOR_STATE.LOCKED) return { ok: res.ok, via: "puerta atrancada", complete: false, opened: [], at: before.at(-1) };
+  await wall.update({ ds: K.DOOR_STATE.OPEN });
+  await addEvent({ type: "ai-door", npc: token.name, wall: wall.id, action: "abre" });
+  await tell(`<p><i>${token.name} abre una puerta.</i></p>`);
+  const second = doors.find((d) => d.i > first.i && d.i < cells.length);
+  const rest = cells.slice(first.i - 1, second ? second.i : cells.length);
+  let r2 = { ok: true, via: "sin-mover" };
+  if (rest.length > 1) { await sleep(100); r2 = await moveWithRetry(scene, token, rest, g, ctx); }
+  return { ok: r2.ok, via: r2.via, complete: !second && r2.ok, opened: [wall.id], at: rest.at(-1) };
+}
+
+// Dijkstra desde la casilla del hostil (hasta ~4 turnos de movimiento): la casilla en la que puede terminar más cerca
+// del objetivo. Solo criaturas de una casilla.
+function approachPath(scene, g, start, targetTok, occ, walls, speedFt, maxNodes = 25000) {
+  if (occ.body) return null;
+  const tcells = footprint(targetTok, g);
+  const limit = Math.max(g.distance * 2, speedFt * 4) / g.distance;
+  const best = new Map([[ckey(start.c, start.r), 0]]);
+  const from = new Map();
+  const open = new Heap();
+  open.push({ c: start.c, r: start.r, g: 0, f: 0 });
+  const startD = distToCells(start, tcells, g);
+  let bestCell = null, bestD = startD, bestG = 0, n = 0;
+  const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
+  const diagCost = diagStep(g, 0)?.[0] ?? null;
+  while (open.size && n++ < maxNodes) {
+    const cur = open.pop();
+    const k = ckey(cur.c, cur.r);
+    if (cur.g > (best.get(k) ?? Infinity) + 1e-9) continue;
+    if (!occ.blockEnd.has(k) && (cur.c !== start.c || cur.r !== start.r)) {
+      const d = distToCells(cur, tcells, g);
+      if (d < bestD - 1e-6 || (Math.abs(d - bestD) < 1e-6 && bestCell && cur.g < bestG)) { bestD = d; bestCell = cur; bestG = cur.g; }
+    }
+    const a = cellCenter(cur, g);
+    for (const [dc, dr] of DIRS) {
+      const nc = cur.c + dc, nr = cur.r + dr;
+      if (nc < g.minC || nc > g.maxC || nr < g.minR || nr > g.maxR) continue;
+      const nk = ckey(nc, nr);
+      if (occ.blockPass.has(nk)) continue;
+      let cost = 1;
+      if (dc && dr) { if (diagCost === null) continue; cost = diagCost; }
+      const ng = cur.g + cost;
+      if (ng > limit || ng >= (best.get(nk) ?? Infinity) - 1e-9) continue;
+      if (wallsBlock(scene, "move", a, cellCenter({ c: nc, r: nr }, g), null, walls).blocked) continue;
+      best.set(nk, ng);
+      from.set(nk, k);
+      open.push({ c: nc, r: nr, g: ng, f: ng });
+    }
+  }
+  if (!bestCell) return null;
+  const cells = [];
+  let k = ckey(bestCell.c, bestCell.r);
+  while (k) { const [c, r] = k.split(",").map(Number); cells.unshift({ c, r }); k = from.get(k); }
+  return { cells, costFt: +(bestG * g.distance).toFixed(2), gainFt: +(startD - bestD).toFixed(1) };
+}
+
+// El hostil sabe dónde está algún PJ pero no tiene camino hasta una casilla de ataque: se acerca al más cercano.
+async function approachKnown(scene, combat, key, cbt, token, grid, speedFt, blockers, walls, start, known, resolved, tell) {
+  const sorted = known.map((c) => ({ c, d: tokenDistFt(scene, token, c.token) })).sort((a, b) => a.d - b.d);
+  for (const { c } of sorted) {
+    const ap = approachPath(scene, grid, start, c.token, blockers, walls, speedFt);
+    if (!ap || ap.cells.length < 2 || ap.gainFt <= 0) continue;
+    const tr = truncatePath(ap, speedFt, blockers, grid);
+    if (tr.cells.length < 2) continue;
+    const doors = doorsOnPath(scene, grid, tr.cells, closedDoors(scene, token.level ?? null));
+    const moved = doors.length
+      ? await moveThroughDoors(scene, token, tr.cells, grid, { combat, occ: blockers }, doors, tell)
+      : await moveWithRetry(scene, token, tr.cells, grid, { combat, occ: blockers });
+    await addEvent({ type: "ai-approach", npc: token.name, target: c.pc, from: cellXY(tr.cells[0]), to: cellXY(tr.cells.at(-1)), ft: tr.costFt, gainFt: ap.gainFt, ok: moved.ok, via: moved.via, doors: moved.opened ?? [] });
+    if (!moved.ok || !stillMyTurn(combat, key)) return moved.ok ? "abortado" : null;
+    const pcs = known.map((x) => x.token);
+    const results = await runAttacks(scene, combat, key, cbt, token, grid, resolved.plan, c.token, pcs, moveWalls(scene, token.level ?? null));
+    if (results.includes("abortado")) return "abortado";
+    if (results.some((r) => r !== "sin-objetivo")) return `se acerca y ${results.join(", ")}`;
+    await tell(`<p><i>${token.name} se acerca a ${c.pc}.</i></p>`);
+    return "se-acerca (sin camino completo)";
+  }
+  return null;
+}
+
+class Heap {
+  constructor() { this.a = []; }
+  get size() { return this.a.length; }
+  push(n) { const a = this.a; a.push(n); let i = a.length - 1; while (i > 0) { const p = (i - 1) >> 1; if (a[p].f <= a[i].f) break; [a[p], a[i]] = [a[i], a[p]]; i = p; } }
+  pop() {
+    const a = this.a; const top = a[0]; const end = a.pop();
+    if (a.length) { a[0] = end; let i = 0; for (;;) { const l = 2 * i + 1, r = l + 1; let m = i; if (l < a.length && a[l].f < a[m].f) m = l; if (r < a.length && a[r].f < a[m].f) m = r; if (m === i) break; [a[m], a[i]] = [a[i], a[m]]; i = m; } }
+    return top;
+  }
+}
+
+/* ======================= IA de NPC: LLM opcional (plan por región, v0.4.0) ======================= */
+// El motor básico calcula las opciones legales (objetivos alcanzables, atacar / acercarse / esperar). El LLM solo elige
+// una de ellas; el motor la valida y la ejecuta. Sin backend, con respuesta inválida, error o tiempo agotado → el motor
+// básico decide (PJ visible más cercano).
+// Backends: ajuste de CLIENTE (solo en el navegador de GM-Servidor; un ajuste del mundo llegaría a todos los jugadores).
+// Formato: { name, type: "openai_compat" | "gemini", url, model, apiKey, enabled }.
+
+const LLM_TYPES = { openai_compat: "OpenAI compatible", gemini: "Gemini" };
+const LLM_DEFAULT_URL = { openai_compat: "https://api.openai.com/v1", gemini: "https://generativelanguage.googleapis.com/v1beta" };
+
+function llmBackends() {
+  try {
+    const v = game.settings.get(MOD, "llmBackends");
+    return Array.isArray(v) ? v : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+const llmUsable = (b) => b && b.enabled !== false && b.model && (b.type === "gemini" || b.type === "openai_compat");
+const llmActive = () => game.settings.get(MOD, "aiMode") === "llm" && llmBackends().some(llmUsable);
+
+// Mensajes de error sin datos sensibles (la clave nunca va en la URL, pero por si acaso).
+const scrub = (txt, b) => String(txt ?? "").split(b?.apiKey || "\u0000").join("***").slice(0, 300);
+
+/** Una llamada de chat. Devuelve el texto de la respuesta. */
+async function llmChat(b, system, user, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    let url, body;
+    const headers = { "Content-Type": "application/json" };
+    const base = (b.url || LLM_DEFAULT_URL[b.type]).replace(/\/+$/, "");
+    if (b.type === "gemini") {
+      url = `${base}/models/${encodeURIComponent(b.model)}:generateContent`;
+      if (b.apiKey) headers["x-goog-api-key"] = b.apiKey;
+      body = {
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: "user", parts: [{ text: user }] }],
+        generationConfig: { responseMimeType: "application/json" }
+      };
+    } else {
+      url = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
+      if (b.apiKey) headers.Authorization = `Bearer ${b.apiKey}`;
+      // Cuerpo mínimo: algunos modelos rechazan temperature o max_tokens.
+      body = { model: b.model, messages: [{ role: "system", content: system }, { role: "user", content: user }] };
+    }
+    const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal });
+    const raw = await res.text();
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${scrub(raw, b)}`);
+    const data = JSON.parse(raw);
+    const text = b.type === "gemini"
+      ? (data.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("")
+      : data.choices?.[0]?.message?.content ?? "";
+    if (!text) throw new Error("respuesta vacía");
+    return text;
+  } catch (err) {
+    if (err.name === "AbortError") throw new Error(`tiempo agotado (${Math.round(timeoutMs / 1000)} s)`);
+    throw new Error(scrub(err.message, b));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Extrae el primer objeto JSON del texto (los modelos a veces añaden ``` o texto alrededor).
+function parseJsonLoose(text) {
+  const s = String(text).replace(/```(?:json)?/gi, "");
+  const i = s.indexOf("{"), j = s.lastIndexOf("}");
+  if (i < 0 || j <= i) throw new Error("la respuesta no contiene JSON");
+  return JSON.parse(s.slice(i, j + 1));
+}
+
+// v0.4.0: UNA petición por región al iniciar el mapa. El LLM recibe las criaturas elegidas con sus ataques, conjuros,
+// rasgos, dotes y espacios de conjuro, y devuelve para cada criatura la rotación de acciones por turno. El motor ejecuta
+// cada paso si puede (ataques y multiataque); si no (conjuro, rasgo, acción desconocida), usa su plan básico.
+// La rotación se repite en ciclo. Sin respuesta válida → la criatura juega con el motor básico.
+
+const LLM_SYSTEM = [
+  "Eres el director táctico de las criaturas hostiles de un encuentro de D&D 5e (reglas 2024).",
+  "Para CADA criatura de \"criaturas\" decide su rotación de acciones para los próximos turnos, coherente con su naturaleza e inteligencia",
+  "(las bestias y criaturas sin mente atacan a lo más cercano; las inteligentes eligen objetivos débiles o peligrosos y usan sus mejores recursos al principio).",
+  "Cada paso usa el \"id\" de una acción de la lista \"acciones\" de su tipo, o \"MULTI\" si tiene multiataque. No inventes ids.",
+  "\"objetivo\" debe ser uno de: cercano, herido, ca_baja, lanzador.",
+  "Responde SOLO con JSON: {\"criaturas\":[{\"id\":\"<id de criatura>\",\"rotacion\":[{\"turno\":1,\"accion\":\"<id>\",\"objetivo\":\"cercano\",\"nota\":\"<máx. 10 palabras>\"}]}]}"
+].join(" ");
+
+const plainText = (html, max = 220) => String(html ?? "")
+  .replace(/\[\[\/item\s+([^\]]+)\]\](?:\{([^}]*)\})?/gi, (_, ref, label) => label || ref.replace(/^\./, ""))
+  .replace(/\[\[[^\]]*\]\](?:\{([^}]*)\})?/g, "$1").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+
+const ACTIVATION_ES = { action: "acción", bonus: "adicional", reaction: "reacción", legendary: "legendaria", special: "especial", minute: "minuto", hour: "hora" };
+
+/** Ficha resumida de un actor para el LLM (una por tipo de criatura). */
+function statblockForLlm(actor) {
+  const s = actor.system ?? {};
+  const attacks = attackOptions(actor);
+  const multi = parseMultiattack(actor);
+  const acciones = [];
+  if (multi) acciones.push({ id: "MULTI", nombre: "Multiataque", descripcion: multi.text, ejecutable: true });
+  for (const a of attacks) {
+    acciones.push({
+      id: a.itemId, nombre: a.label, tipo: a.mode === "melee" ? "ataque cuerpo a cuerpo" : "ataque a distancia",
+      alcanceFt: a.mode === "melee" ? a.reachFt : `${a.rangeFt}/${a.longFt}`, ataque: a.activity.labels?.toHit ?? null,
+      dañoMedio: Math.round(a.avg * 10) / 10, ejecutable: true
+    });
+  }
+  const seen = new Set(attacks.map((a) => a.itemId));
+  const conjuros = [], rasgos = [];
+  for (const it of actor.items) {
+    if (seen.has(it.id) || it.id === multi?.featId) continue;
+    const acts = [...(it.system?.activities ?? [])];
+    const activation = ACTIVATION_ES[acts[0]?.activation?.type] ?? acts[0]?.activation?.type ?? null;
+    const uses = it.system?.uses?.max ? `${it.system.uses.value}/${it.system.uses.max}` : null;
+    if (it.type === "spell") {
+      conjuros.push({ id: it.id, nombre: it.name, nivel: it.system.level, activacion: activation, usos: uses, ejecutable: false });
+    } else if (it.type === "feat") {
+      const desc = plainText(it.system?.description?.value, 160);
+      const entry = { id: it.id, nombre: it.name, activacion: activation, usos: uses, descripcion: desc, ejecutable: false };
+      if (acts.length && activation && ["acción", "adicional", "reacción", "legendaria"].includes(activation)) acciones.push(entry);
+      else rasgos.push({ nombre: it.name, descripcion: desc });
+    }
+  }
+  const espacios = Object.fromEntries(Object.entries(s.spells ?? {})
+    .filter(([, v]) => Number(v?.max) > 0).map(([k, v]) => [k, `${v.value}/${v.max}`]));
+  return {
+    nombre: actor.name, cr: s.details?.cr ?? null, tipo: s.details?.type?.value ?? null,
+    pg: s.attributes?.hp?.max ?? null, ca: s.attributes?.ac?.value ?? null, velocidadFt: speedOf(actor),
+    inteligencia: s.abilities?.int?.value ?? null, sabiduria: s.abilities?.wis?.value ?? null,
+    acciones, conjuros, espaciosDeConjuro: espacios, rasgosYDotes: rasgos
+  };
+}
+
+/** Petición por región. Guarda en cada token su rotación (flag `rotation`). */
+async function planRegion(scene, regionName, tokens) {
+  const backends = llmBackends().filter(llmUsable);
+  if (!backends.length) return null;
+  const turns = Math.max(1, Math.min(10, Number(game.settings.get(MOD, "llmRotationTurns")) || 3));
+  const timeoutMs = Math.max(5, Number(game.settings.get(MOD, "llmTimeoutSec")) || 45) * 1000;
+  const types = new Map();
+  const criaturas = [];
+  for (const t of tokens) {
+    const k = kindOf(t);
+    if (!types.has(k)) types.set(k, { tipo: `T${types.size + 1}`, ficha: statblockForLlm(t.actor) });
+    criaturas.push({ id: t.id, nombre: t.name, tipo: types.get(k).tipo });
+  }
+  const party = partyOf(scene);
+  const payload = {
+    region: regionName, turnos: turns,
+    grupoDeHeroes: { tamaño: party.size, nivelMedio: party.level, pj: scene.tokens.filter(isPC).map((p) => ({ nombre: p.name, ca: p.actor?.system?.attributes?.ac?.value ?? null, pgMax: hpOf(p).max, lanzador: isCaster(p) })) },
+    tiposDeCriatura: Object.fromEntries([...types.values()].map((v) => [v.tipo, v.ficha])),
+    criaturas,
+    instrucciones: `Devuelve ${turns} pasos por criatura (turno 1..${turns}); después se repiten en ciclo. Las acciones con "ejecutable": false (conjuros y rasgos) se pueden elegir, pero el motor las sustituirá por su mejor ataque.`
+  };
+  const user = JSON.stringify(payload);
+  for (const b of backends) {
+    const t0 = Date.now();
+    try {
+      const text = await llmChat(b, LLM_SYSTEM, user, timeoutMs);
+      const parsed = parseJsonLoose(text);
+      const list = Array.isArray(parsed.criaturas) ? parsed.criaturas : Array.isArray(parsed) ? parsed : [];
+      const updates = [];
+      const summary = [];
+      for (const t of tokens) {
+        const got = list.find((c) => String(c.id) === t.id) ?? list.find((c) => String(c.nombre ?? "") === t.name);
+        if (!got || !Array.isArray(got.rotacion) || !got.rotacion.length) { summary.push({ criatura: t.name, ok: false }); continue; }
+        const known = new Set(["MULTI", ...t.actor.items.map((i) => i.id)]);
+        const steps = got.rotacion.slice(0, 10).map((s, i) => ({
+          turno: Number(s.turno) || i + 1,
+          accion: known.has(String(s.accion)) ? String(s.accion) : null,
+          accionPedida: String(s.accion ?? ""),
+          objetivo: TARGET_PREFS.includes(s.objetivo) ? s.objetivo : "cercano",
+          nota: String(s.nota ?? "").slice(0, 80)
+        })).sort((x, y) => x.turno - y.turno);
+        updates.push({ _id: t.id, [`flags.${MOD}.rotation`]: { steps, backend: b.name, model: b.model, at: new Date().toISOString() } });
+        summary.push({ criatura: t.name, ok: true, pasos: steps.map((s) => `${s.turno}:${s.accion === "MULTI" ? "MULTI" : t.actor.items.get(s.accion)?.name ?? `?${s.accionPedida}`}→${s.objetivo}`).join(" | ") });
+      }
+      if (!updates.length) throw new Error("ninguna criatura con rotación válida");
+      state.setupInProgress = true;
+      try { await scene.updateEmbeddedDocuments("Token", updates, { [MOD]: { setup: true } }); } finally { state.setupInProgress = false; }
+      await addEvent({ type: "ai-llm-plan", scene: scene.name, region: regionName, backend: b.name, model: b.model, ms: Date.now() - t0, ok: true, criaturas: summary, promptChars: user.length });
+      console.log(`${MOD} | plan del LLM para ${regionName} (${b.name}, ${Date.now() - t0} ms)`);
+      console.table(summary);
+      return summary;
+    } catch (err) {
+      await addEvent({ type: "ai-llm-plan", scene: scene.name, region: regionName, backend: b.name, model: b.model, ms: Date.now() - t0, ok: false, error: scrub(err.message, b) });
+    }
+  }
+  await addEvent({ type: "ai-llm-fallback", scene: scene.name, region: regionName, note: "ningún backend devolvió un plan válido: motor básico" });
+  return null;
+}
+
+/** Paso de la rotación para el turno n (ciclo). null = sin rotación (motor básico). */
+function rotationStep(token, n) {
+  const rot = token.getFlag(MOD, "rotation");
+  const steps = rot?.steps;
+  if (!Array.isArray(steps) || !steps.length) return null;
+  return steps[(n - 1) % steps.length];
+}
+
+/** Prueba de un backend desde la configuración o la consola. */
+async function testLlmBackend(b) {
+  const t0 = Date.now();
+  const text = await llmChat(b, "Responde solo JSON.", JSON.stringify({ opciones: [{ id: "O1", accion: "atacar" }], instruccion: "Elige O1: {\"opcion\":\"O1\",\"motivo\":\"prueba\"}" }), 20000);
+  const parsed = parseJsonLoose(text);
+  return { ok: parsed.opcion === "O1", ms: Date.now() - t0, respuesta: JSON.stringify(parsed).slice(0, 200) };
+}
+
+/* ----------------------- Ventana de configuración de backends ----------------------- */
+
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
+
+class LlmConfigApp extends foundry.applications.api.ApplicationV2 {
+  static DEFAULT_OPTIONS = {
+    id: `${MOD}-llm-config`,
+    tag: "div",
+    window: { title: "Mazmorra: backends LLM", resizable: true, icon: "fas fa-robot" },
+    position: { width: 900, height: "auto" },
+    actions: {
+      add: LlmConfigApp.#onAdd,
+      remove: LlmConfigApp.#onRemove,
+      up: LlmConfigApp.#onUp,
+      test: LlmConfigApp.#onTest,
+      save: LlmConfigApp.#onSave
+    }
+  };
+
+  rows = null;
+
+  async _prepareContext() {
+    this.rows ??= foundry.utils.deepClone(llmBackends());
+    return {};
+  }
+
+  async _renderHTML() {
+    const isExec = isExecutor();
+    const head = `<p style="margin:.25rem 0 .5rem">Estos backends se guardan <b>solo en este navegador</b> (${esc(game.user.name)}).
+      ${isExec ? "Este es el navegador ejecutor." : "<b style=\"color:#c33\">Este NO es el navegador ejecutor</b>: configúralos en el de GM-Servidor."}
+      Se prueban en orden; si ninguno responde bien, decide el motor básico.</p>`;
+    const rows = this.rows.map((b, i) => `
+      <tr data-i="${i}">
+        <td><input type="checkbox" data-f="enabled" ${b.enabled !== false ? "checked" : ""}></td>
+        <td><input type="text" data-f="name" value="${esc(b.name)}" placeholder="Nombre"></td>
+        <td><select data-f="type">${Object.entries(LLM_TYPES).map(([k, l]) => `<option value="${k}" ${b.type === k ? "selected" : ""}>${l}</option>`).join("")}</select></td>
+        <td><input type="text" data-f="url" value="${esc(b.url)}" placeholder="${esc(LLM_DEFAULT_URL[b.type] ?? "")}"></td>
+        <td><input type="text" data-f="model" value="${esc(b.model)}" placeholder="Modelo"></td>
+        <td><input type="password" data-f="apiKey" value="${esc(b.apiKey)}" placeholder="API key" autocomplete="off"></td>
+        <td style="white-space:nowrap">
+          <button type="button" data-action="test" data-i="${i}" title="Probar"><i class="fas fa-plug"></i></button>
+          <button type="button" data-action="up" data-i="${i}" title="Subir"><i class="fas fa-arrow-up"></i></button>
+          <button type="button" data-action="remove" data-i="${i}" title="Quitar"><i class="fas fa-trash"></i></button>
+        </td>
+      </tr>`).join("");
+    const el = document.createElement("div");
+    el.style.padding = "0.5rem";
+    el.innerHTML = `${head}
+      <table style="width:100%"><thead><tr><th>Activo</th><th>Nombre</th><th>Tipo</th><th>URL</th><th>Modelo</th><th>API key</th><th></th></tr></thead>
+      <tbody>${rows || "<tr><td colspan=\"7\"><i>Sin backends: la IA usa el motor básico.</i></td></tr>"}</tbody></table>
+      <div style="display:flex;gap:.5rem;margin-top:.5rem">
+        <button type="button" data-action="add"><i class="fas fa-plus"></i> Añadir</button>
+        <button type="button" data-action="save"><i class="fas fa-save"></i> Guardar</button>
+      </div>`;
+    return el;
+  }
+
+  _replaceHTML(result, content) {
+    content.replaceChildren(result);
+  }
+
+  #read() {
+    for (const tr of this.element?.querySelectorAll("tr[data-i]") ?? []) {
+      const b = this.rows[Number(tr.dataset.i)];
+      if (!b) continue;
+      for (const inp of tr.querySelectorAll("[data-f]")) b[inp.dataset.f] = inp.type === "checkbox" ? inp.checked : inp.value.trim();
+    }
+  }
+
+  static #onAdd() {
+    this.#read();
+    this.rows.push({ name: `LLM ${this.rows.length + 1}`, type: "openai_compat", url: "", model: "", apiKey: "", enabled: true });
+    this.render();
+  }
+
+  static #onRemove(event, target) {
+    this.#read();
+    this.rows.splice(Number(target.dataset.i), 1);
+    this.render();
+  }
+
+  static #onUp(event, target) {
+    this.#read();
+    const i = Number(target.dataset.i);
+    if (i > 0) [this.rows[i - 1], this.rows[i]] = [this.rows[i], this.rows[i - 1]];
+    this.render();
+  }
+
+  static async #onTest(event, target) {
+    this.#read();
+    const b = this.rows[Number(target.dataset.i)];
+    if (!llmUsable({ ...b, enabled: true })) return ui.notifications.warn("Falta el tipo o el modelo.");
+    ui.notifications.info(`Probando ${b.name}…`);
+    try {
+      const r = await testLlmBackend(b);
+      ui.notifications[r.ok ? "info" : "warn"](`${b.name}: ${r.ok ? "OK" : "responde, pero no eligió O1"} (${r.ms} ms) ${r.respuesta}`);
+    } catch (err) {
+      ui.notifications.error(`${b.name}: ${err.message}`);
+    }
+  }
+
+  static async #onSave() {
+    this.#read();
+    const clean = this.rows.filter((b) => b.name || b.model).map((b) => ({
+      name: b.name || b.model, type: LLM_TYPES[b.type] ? b.type : "openai_compat", url: b.url ?? "", model: b.model ?? "", apiKey: b.apiKey ?? "", enabled: b.enabled !== false
+    }));
+    await game.settings.set(MOD, "llmBackends", clean);
+    ui.notifications.info(`${clean.length} backend(s) guardados en este navegador.`);
+    if (state.executor) addEvent({ type: "llm-config", backends: clean.map((b) => ({ name: b.name, type: b.type, model: b.model, url: b.url || "(por defecto)", enabled: b.enabled, key: b.apiKey ? "sí" : "no" })) });
+  }
+}
+
+/* ======================= Daño de los jugadores a los NPC ======================= */
+
+// Ataque de un PJ: guarda si impactó a cada objetivo marcado. Daño de un PJ: lo aplica solo si ese ataque impactó.
+async function onPcRollMessage(msg) {
+  const d = msg.flags?.dnd5e ?? {};
+  const type = d.roll?.type;
+  if (type !== "attack" && type !== "damage") return;
+  const actor = msg.speakerActor ?? ChatMessage.getSpeakerActor?.(msg.speaker) ?? game.actors.get(msg.speaker?.actor);
+  if (!actor || actor.type !== "character" || !actor.hasPlayerOwner) return;
+  const mode = game.settings.get(MOD, "playerDamageMode");
+  if (mode === "off") return;
+  const actUuid = d.activity?.uuid ?? d.item?.uuid ?? "?";
+  const targets = d.targets ?? [];
+  // v0.7.0: con Midi-QOL, Midi resuelve el impacto, el daño y las salvaciones del jugador: aplicarlo aquí lo duplicaría.
+  // Solo se gasta Hostigar (maestría) al atacar; las maestrías las envía el cliente al terminar el uso de Midi.
+  if (combatApi?.useMidi()) {
+    if (type === "attack") {
+      const sp = msg.speaker ?? {};
+      const aTok = game.scenes.get(sp.scene)?.tokens.get(sp.token) ?? null;
+      if (aTok?.getFlag(MOD, "vex")) await aTok.unsetFlag(MOD, "vex").catch(() => {});
+    }
+    await addEvent({ type: `pc-${type}`, pc: actor.name, via: "midi", note: "lo resuelve Midi-QOL", targets: targets.map((t) => t.name) });
+    return;
+  }
+  if (!targets.length) {
+    await addEvent({ type: `pc-${type}`, pc: actor.name, note: "sin objetivo marcado" });
+    await ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: `<p><i>${actor.name}: marca un objetivo (tecla T) antes de tirar para que se aplique el daño.</i></p>`, whisper: game.users.filter((u) => actor.testUserPermission(u, "OWNER")).map((u) => u.id) });
+    return;
+  }
+  if (type === "attack") {
+    const roll = msg.rolls?.[0];
+    if (!roll) return;
+    const sp = msg.speaker ?? {};
+    const scn = game.scenes.get(sp.scene);
+    const aTok = scn?.tokens.get(sp.token) ?? null;
+    const resolved = []; // v0.7.0: [{ token, hit }] para las maestrías
+    for (const t of targets) {
+      const ac = t.ac ?? null;
+      const hit = !roll.isFumble && (roll.isCritical || (ac !== null && roll.total >= ac));
+      // v0.5.0: estados del atacante y del objetivo (lo que el diálogo propuso) y crítico automático a 5 ft.
+      const tDoc = await fromUuid(t.uuid).catch(() => null);
+      const tAct = tDoc instanceof Actor ? tDoc : tDoc?.actor ?? null;
+      const tTok = tAct?.token ?? scn?.tokens.find((x) => x.actor?.id === tAct?.id) ?? null;
+      const cm = aTok && tTok ? combinedMods(scn, aTok, tTok) : null;
+      const autoCrit = hit && !roll.isCritical && !!cm?.autoCrit;
+      state.pcAttacks.set(`${actUuid}|${t.uuid}`, { hit, crit: !!roll.isCritical || autoCrit, autoCrit, at: Date.now(), used: false, total: roll.total, ac });
+      // v0.7.0: último ataque del PJ a ese objetivo (para el daño extra tirado aparte: Hex, Marca del cazador…).
+      state.pcLastAttack.set(`${actor.id}|${t.uuid}`, { id: msg.id, hit, crit: !!roll.isCritical || autoCrit, at: Date.now(), actUuid });
+      if (tTok) resolved.push({ token: tTok, hit });
+      const am = roll.options?.advantageMode;
+      const advMode = roll.hasAdvantage || am === 1 ? "ventaja" : roll.hasDisadvantage || am === -1 ? "desventaja" : "normal";
+      await addEvent({ type: "pc-attack", pc: actor.name, target: t.name, total: roll.total, ac, hit, crit: !!roll.isCritical, autoCrit, advMode, expected: cm?.advMode ?? null, conditions: cm?.why ?? [], formula: roll.formula });
+    }
+    // v0.7.0: maestrías de arma (Derribar, Debilitar, Hostigar, Ralentizar, Empujar, Rozar…) y fin de Hostigar.
+    if (combatApi && aTok) {
+      const activity = await fromUuid(d.activity?.uuid ?? "").catch(() => null);
+      await combatApi.pcAttackResolved({ scene: scn, attackerToken: aTok, actor, activity, roll, results: resolved })
+        .catch((err) => addEvent({ type: "error", where: "pcAttackResolved", msg: err.message }));
+    }
+    return;
+  }
+  // Daño
+  // v0.4.3: una parte con total negativo (p. ej. modificador −100) curaba al aplicar el daño. Se recorta a 0.
+  const parts = (msg.rolls ?? []).filter((r) => r.options?.type !== "healing");
+  const formulas = parts.map((r) => `${r.formula} = ${r.total}`);
+  const damages = parts.map((r) => ({ value: Math.max(0, Number(r.total) || 0), type: r.options?.type, properties: new Set(r.options?.properties ?? []) }));
+  const raw = damages.reduce((s, x) => s + x.value, 0);
+  // v0.5.0 (decisión del 13/10/2026): daño de una actividad de salvación (conjuro del jugador). El ejecutor tira la
+  // salvación de cada NPC marcado y aplica el daño completo, la mitad o nada según el conjuro. Solo el daño: los estados
+  // que imponga el conjuro, más adelante.
+  const saveAct = d.activity?.type === "save"
+    ? (await fromUuid(d.activity.uuid).catch(() => null))
+      ?? (await fromUuid(d.item?.uuid).catch(() => null))?.system?.activities?.get?.(d.activity.id) ?? null
+    : null;
+  if (d.activity?.type === "save" && !saveAct) await addEvent({ type: "error", where: "pc-save", msg: `no encuentro la actividad ${d.activity.uuid}` });
+  // v0.7.0 (plan B): curación a otro PJ marcado (poción administrada, Curar heridas…). La propia la aplica el jugador
+  // desde la tarjeta (es su ficha); la de un aliado no puede, así que la aplica el ejecutor.
+  const heals = (msg.rolls ?? []).filter((r) => r.options?.type === "healing" || r.options?.type === "temphp");
+  if (heals.length && game.settings.get(MOD, "pcHealAllies")) await applyAllyHealing(msg, actor, targets, heals);
+  if (!parts.length) return;
+  // v0.7.0: tipo de la actividad del daño (para el daño extra o directo sin tirada de ataque).
+  const dmgActivity = d.activity?.uuid ? await fromUuid(d.activity.uuid).catch(() => null) : null;
+  for (const t of targets) {
+    const doc = await fromUuid(t.uuid).catch(() => null);
+    const tActor = doc instanceof Actor ? doc : doc?.actor ?? null;
+    const tToken = tActor?.token ?? tActor?.getActiveTokens?.(false, true)?.[0] ?? null;
+    if (!tActor || tActor.type === "character") { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, why: "objetivo no es un NPC" }); continue; }
+    const inEncounter = tToken && game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken.id));
+    if (!inEncounter) { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, why: "fuera de un encuentro de la mazmorra" }); continue; }
+    if (saveAct && mode !== "off") {
+      await applySaveDamage(msg, actor, saveAct, tActor, tToken, t, damages, raw, formulas);
+      continue;
+    }
+    const key = `${actUuid}|${t.uuid}`;
+    const atk = state.pcAttacks.get(key);
+    // v0.7.0: daño sin tirada de ataque propia (Hex, Marca del cazador, Castigo divino tirados aparte, o el daño de
+    // Booming Blade al moverse): si hay un ataque reciente del PJ a ese objetivo, va con él (solo si impactó; si fue
+    // crítico, se duplican sus dados). Si no, una actividad de solo daño se aplica como daño directo.
+    let extraDice = null, bonusWhy = null;
+    if (mode === "hit" && !atk) {
+      const last = state.pcLastAttack.get(`${actor.id}|${t.uuid}`) ?? null;
+      const usedKey = `${actUuid}|${last?.id}`;
+      const dec = bonusDamageDecision(last, { activityType: dmgActivity?.type ?? d.activity?.type ?? null, used: state.bonusUsed.has(usedKey) });
+      if (dec.action === "ignore") { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, why: dec.why }); continue; }
+      bonusWhy = dec.why;
+      if (dec.action === "apply") {
+        state.bonusUsed.add(usedKey);
+        const rolledCrit = parts.some((r) => r.isCritical || r.options?.isCritical);
+        if (dec.crit && !rolledCrit) extraDice = critExtraFormula(parts.flatMap((r) => (r.dice ?? []).map((x) => ({ number: x.number, faces: x.faces }))));
+      }
+    } else if (mode === "hit") {
+      if (atk.used) { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, why: "daño ya aplicado para ese ataque" }); continue; }
+      if (!atk.hit) { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, why: `el ataque falló (${atk.total} vs CA ${atk.ac})` }); continue; }
+      if (Date.now() - atk.at > 5 * 60 * 1000) { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, why: "ataque de hace más de 5 min" }); continue; }
+      atk.used = true;
+    }
+    const before = tActor.system?.attributes?.hp?.value ?? null;
+    if ((before !== null && before <= 0) || tActor.statuses?.has("dead")) { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, why: "el objetivo ya está derrotado", formulas }); continue; }
+    if (raw <= 0) { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, why: `daño total ${raw} (≤ 0)`, formulas }); continue; }
+    let toApply = damages, extra = 0;
+    if (extraDice) {
+      // Crítico del ataque al que acompaña: los mismos dados otra vez, del tipo de la primera parte.
+      const xr = await new Roll(extraDice).evaluate();
+      extra = Math.max(0, xr.total);
+      toApply = [...damages, { value: extra, type: damages[0]?.type, properties: damages[0]?.properties ?? new Set() }];
+    }
+    await tActor.applyDamage(toApply);
+    const after = tActor.system?.attributes?.hp?.value ?? null;
+    state.counters.pcDamage += 1;
+    const critRolled = parts.some((r) => r.isCritical || r.options?.isCritical);
+    await addEvent({ type: "pc-damage-applied", pc: actor.name, target: t.name, raw, formulas, hpBefore: before, hpAfter: after, mode, crit: critRolled, autoCritExpected: !!atk?.autoCrit,
+      ...(bonusWhy ? { linked: bonusWhy } : {}), ...(extraDice ? { critExtra: `${extraDice} = ${extra}` } : {}),
+      ...(atk?.autoCrit && !critRolled ? { warning: "se esperaba crítico automático y el daño no es crítico" } : {}) });
+    if (bonusWhy) await say(tToken?.parent, `<p><i>${actor.name}: ${bonusWhy} → ${raw + extra} de daño a ${t.name}${extraDice ? ` (crítico: +${extraDice} = ${extra})` : ""}.</i></p>`);
+    if (after !== null && after <= 0) await markDefeated(tToken);
+    for (const c of game.combats) if (c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken?.id)) await checkCombatEnd(c, "daño-jugador");
+  }
+}
+
+// Salvación del NPC contra el conjuro del jugador. Varias características posibles → la mejor para el NPC.
+// Paralizado, Aturdido, Inconsciente o Petrificado: falla sola las de Fue y Des (reglas 2024).
+async function npcSave(tActor, tToken, act) {
+  const abilities = [...(act.save?.ability ?? [])].filter(Boolean);
+  const bonus = (a) => Number(tActor.system?.abilities?.[a]?.save?.value ?? tActor.system?.abilities?.[a]?.save ?? tActor.system?.abilities?.[a]?.mod) || 0;
+  const ability = abilities.sort((a, b) => bonus(b) - bonus(a))[0] ?? "dex";
+  const dc = Number(act.save?.dc?.value) || null;
+  const who = tToken ?? { actor: tActor };
+  const auto = ["str", "dex"].includes(ability) ? SAVE_AUTOFAIL_STR_DEX.find((s) => hasStatus(who, s)) : null;
+  if (auto) return { ability, dc, total: null, success: false, auto: `falla automática (${STATUS_ES[auto]})` };
+  // v0.5.1: apretándose → desventaja en las salvaciones de Destreza.
+  const squeezeDis = ability === "dex" && isSqueezing(tToken);
+  const res = await tActor.rollSavingThrow({ ability, target: dc ?? undefined, ...(squeezeDis ? { disadvantage: true } : {}) }, { configure: false }, { create: true });
+  const roll = Array.isArray(res) ? res[0] : res;
+  const total = roll?.total ?? null;
+  return { ability, dc, total, formula: roll?.formula ?? null, success: dc !== null && total !== null && total >= dc,
+    advMode: roll?.hasAdvantage ? "ventaja" : roll?.hasDisadvantage ? "desventaja" : "normal" };
+}
+
+async function applySaveDamage(msg, pcActor, act, tActor, tToken, t, damages, raw, formulas) {
+  const key = `${msg.id}|${t.uuid}`;
+  if (state.saveSeen.has(key)) { await addEvent({ type: "pc-damage-ignored", pc: pcActor.name, target: t.name, why: "daño de ese conjuro ya aplicado" }); return; }
+  state.saveSeen.add(key);
+  const before = tActor.system?.attributes?.hp?.value ?? null;
+  if ((before !== null && before <= 0) || tActor.statuses?.has("dead")) { await addEvent({ type: "pc-damage-ignored", pc: pcActor.name, target: t.name, why: "el objetivo ya está derrotado", formulas }); return; }
+  if (raw <= 0) { await addEvent({ type: "pc-damage-ignored", pc: pcActor.name, target: t.name, why: `daño total ${raw} (≤ 0)`, formulas }); return; }
+  const sv = await npcSave(tActor, tToken, act);
+  const onSave = act.damage?.onSave ?? "half";
+  const mult = !sv.success ? 1 : onSave === "full" ? 1 : onSave === "none" ? 0 : 0.5;
+  const abil = CONFIG.DND5E?.abilities?.[sv.ability]?.abbreviation ?? sv.ability;
+  const saveTxt = sv.auto ? sv.auto : `${sv.total} vs CD ${sv.dc ?? "?"}: ${sv.success ? "salva" : "falla"}`;
+  const spell = act.item?.name ?? "conjuro";
+  if (mult === 0) {
+    await addEvent({ type: "pc-save-damage", pc: pcActor.name, target: t.name, spell, ability: sv.ability, dc: sv.dc, total: sv.total, success: sv.success, auto: sv.auto ?? null, advMode: sv.advMode ?? null, onSave, multiplier: 0, raw, applied: 0, formulas, hpBefore: before, hpAfter: before });
+    await say(tToken?.parent, `<p><b>${t.name}</b> (salvación de ${abil}, ${saveTxt}) no recibe daño de ${spell}.</p>`);
+    return;
+  }
+  await tActor.applyDamage(damages, { multiplier: mult });
+  const after = tActor.system?.attributes?.hp?.value ?? null;
+  state.counters.pcDamage += 1;
+  await addEvent({ type: "pc-save-damage", pc: pcActor.name, target: t.name, spell, ability: sv.ability, dc: sv.dc, total: sv.total, success: sv.success, auto: sv.auto ?? null, advMode: sv.advMode ?? null, onSave, multiplier: mult, raw, applied: before !== null && after !== null ? before - after : null, formulas, hpBefore: before, hpAfter: after });
+  await say(tToken?.parent, `<p><b>${t.name}</b> (salvación de ${abil}, ${saveTxt}) recibe ${mult === 1 ? "todo el daño" : "la mitad del daño"} de ${spell}: ${before} → ${after} PG.</p>`);
+  // v0.7.0 (plan B): efectos de la actividad (con la salvación fallada, o los marcados "también si salva").
+  if (combatApi && game.settings.get(MOD, "pcSaveEffects") && after > 0) {
+    const effs = await combatApi.activityEffects(act, tActor, { success: sv.success, why: `${pcActor.name}: ${spell}` }).catch(() => []);
+    if (effs.length) await say(tToken?.parent, `<p><i>${t.name}: ${effs.join(", ")}.</i></p>`);
+  }
+  if (after !== null && after <= 0 && tToken) await markDefeated(tToken);
+  for (const c of game.combats) if (c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken?.id)) await checkCombatEnd(c, "daño-jugador");
+}
+
+// v0.7.0 (plan B): curación de un PJ a otro PJ marcado. Solo a quien el que cura no controla (lo suyo lo aplica él).
+async function applyAllyHealing(msg, actor, targets, heals) {
+  const heal = heals.filter((r) => r.options?.type === "healing").reduce((s, r) => s + Math.max(0, Number(r.total) || 0), 0);
+  const temp = heals.filter((r) => r.options?.type === "temphp").reduce((s, r) => s + Math.max(0, Number(r.total) || 0), 0);
+  const key = `heal|${msg.id}`;
+  if (state.saveSeen.has(key)) return;
+  state.saveSeen.add(key);
+  const author = msg.author ?? game.users.get(msg.user?.id ?? msg.user);
+  for (const t of targets) {
+    const doc = await fromUuid(t.uuid).catch(() => null);
+    const tActor = doc instanceof Actor ? doc : doc?.actor ?? null;
+    if (!tActor || tActor.type !== "character") continue;
+    if (author && tActor.testUserPermission?.(author, "OWNER")) { await addEvent({ type: "pc-heal-skipped", pc: actor.name, target: t.name, why: "es suyo: lo aplica desde la tarjeta" }); continue; }
+    if (isDeadActor(tActor)) { await addEvent({ type: "pc-heal-skipped", pc: actor.name, target: t.name, why: "muerto" }); continue; }
+    const before = Number(tActor.system?.attributes?.hp?.value) || 0;
+    const parts = [];
+    if (heal > 0) parts.push({ value: heal, type: "healing", properties: new Set() });
+    if (temp > 0) parts.push({ value: temp, type: "temphp", properties: new Set() });
+    if (!parts.length) continue;
+    await tActor.applyDamage(parts);
+    const after = Number(tActor.system?.attributes?.hp?.value) || 0;
+    await addEvent({ type: "pc-heal-applied", pc: actor.name, target: t.name, heal, temp, hpBefore: before, hpAfter: after });
+    const tTok = tokensOfActor(tActor)[0] ?? null;
+    await say(tTok?.parent ?? null, `<p><i>${actor.name} cura a <b>${t.name}</b>: ${heal ? `+${heal} PG` : ""}${heal && temp ? ", " : ""}${temp ? `${temp} PG temporales` : ""} (${before} → ${after} PG).</i></p>`);
+  }
+}
+
+/**
+ * v0.7.0 (plan B): uso de una actividad de salvación SIN daño de un PJ (Expulsar muertos vivientes, Inmovilizar persona,
+ * Orden imperiosa…) con hostiles marcados: el ejecutor tira la salvación de cada uno y aplica los efectos de la
+ * actividad a los que fallan. Con daño, lo hace applySaveDamage al tirar el daño.
+ */
+async function onPcSaveUsage(msg) {
+  if (combatApi?.useMidi() || !combatApi || !game.settings.get(MOD, "pcSaveEffects")) return;
+  const d = msg.flags?.dnd5e ?? {};
+  if (d.messageType !== "usage" && msg.type !== "usage") return;
+  if (d.activity?.type !== "save") return;
+  const actor = msg.speakerActor ?? game.actors.get(msg.speaker?.actor);
+  if (!actor || actor.type !== "character" || !actor.hasPlayerOwner) return;
+  if (state.usageSeen.has(msg.id)) return;
+  state.usageSeen.add(msg.id);
+  const act = await fromUuid(d.activity.uuid).catch(() => null);
+  if (!act) return;
+  if ((act.damage?.parts?.length ?? 0) > 0) return; // con daño: al tirar el daño
+  const targets = d.targets ?? [];
+  if (!targets.length) {
+    await ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: `<p><i>${actor.name}: marca los objetivos (tecla T) antes de usar ${act.item?.name ?? "la acción"} para que el módulo tire sus salvaciones.</i></p>`, whisper: game.users.filter((u) => actor.testUserPermission(u, "OWNER")).map((u) => u.id) });
+    return;
+  }
+  const spell = act.item?.name ?? "conjuro";
+  if (!(act.effects?.length ?? act.effects?.size ?? 0)) await addEvent({ type: "pc-save-no-effects", pc: actor.name, spell, note: "la actividad no tiene efectos en sus datos: solo se tiran las salvaciones" });
+  for (const t of targets) {
+    const doc = await fromUuid(t.uuid).catch(() => null);
+    const tActor = doc instanceof Actor ? doc : doc?.actor ?? null;
+    const tToken = tActor?.token ?? tActor?.getActiveTokens?.(false, true)?.[0] ?? null;
+    if (!tActor || tActor.type === "character" || !tToken || !isAlive(tToken)) continue;
+    const inEncounter = game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken.id));
+    if (!inEncounter) continue;
+    const sv = await npcSave(tActor, tToken, act);
+    const effs = await combatApi.activityEffects(act, tActor, { success: sv.success, why: `${actor.name}: ${spell}` }).catch(() => []);
+    const abil = CONFIG.DND5E?.abilities?.[sv.ability]?.abbreviation ?? sv.ability;
+    const saveTxt = sv.auto ? sv.auto : `${sv.total} vs CD ${sv.dc ?? "?"}: ${sv.success ? "salva" : "falla"}`;
+    await addEvent({ type: "pc-save-effects", pc: actor.name, target: t.name, spell, ability: sv.ability, dc: sv.dc, total: sv.total, success: sv.success, effects: effs });
+    await say(tToken.parent, `<p><b>${t.name}</b> (salvación de ${abil}, ${saveTxt}) contra ${spell}${effs.length ? `: ${effs.join(", ")}` : sv.success ? "" : " (sin efectos en los datos de la actividad)"}.</p>`);
+  }
+}
+
+async function markDefeated(tokenDoc) {
+  try {
+    const cbt = game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tokenDoc.id))
+      ?.combatants.find((x) => x.tokenId === tokenDoc.id);
+    const already = (cbt?.defeated ?? true) && !!tokenDoc.actor?.statuses?.has("dead");
+    if (already) return;
+    if (cbt && !cbt.defeated) await cbt.update({ defeated: true });
+    if (tokenDoc.actor && !tokenDoc.actor.statuses?.has("dead")) await tokenDoc.actor.toggleStatusEffect("dead", { active: true, overlay: true });
+    await addEvent({ type: "npc-defeated", npc: tokenDoc.name });
+    await say(tokenDoc.parent, `<p><b>${tokenDoc.name}</b> cae derrotado.</p>`);
+  } catch (err) {
+    await addEvent({ type: "error", where: "markDefeated", msg: err.message });
+  }
+}
+
+/* ======================= Mensajes de conjuro (v0.6.0.3) ======================= */
+
+/** Tipo de mensaje de dnd5e y objeto asociado (para saber si es un conjuro). */
+function messageKind(msg) {
+  const d = msg.flags?.dnd5e ?? {};
+  let item = null;
+  try { item = msg.getAssociatedItem?.() ?? null; } catch (err) { /* sin objeto */ }
+  try {
+    if (!item && d.item?.uuid) item = fromUuidSync(d.item.uuid, { strict: false });
+    if (!item && d.activity?.uuid) item = fromUuidSync(d.activity.uuid, { strict: false })?.item ?? null;
+  } catch (err) { /* uuid de otro mundo o compendio */ }
+  return {
+    itemType: d.item?.type ?? item?.type ?? null, item: item?.name ?? null, messageType: d.messageType ?? null,
+    docType: msg.type ?? null, rollType: d.roll?.type ?? null, activityType: d.activity?.type ?? null
+  };
+}
+
+/** ¿El mensaje sale de un conjuro? Uso, ataque, daño o salvación de una actividad de un objeto de tipo conjuro. */
+function castsSpell(msg) {
+  const d = msg.flags?.dnd5e ?? {};
+  const k = messageKind(msg);
+  const fromActivity = d.messageType === "usage" || msg.type === "usage" || !!d.activity || !!d.roll;
+  return fromActivity && k.itemType === "spell";
+}
+
+/* ======================= Salvaciones contra la muerte (v0.6.0.3) ======================= */
+// Reglas 2024:
+// - PJ a 0 PG al empezar su turno (ni muerto ni estable): el módulo tira su salvación contra la muerte y pasa el turno
+//   (con un 20 natural recupera 1 PG y juega su turno).
+// - 3 éxitos: estable, sigue a 0 PG (1 PG tras 1d4 horas; el ajuste deathStableHeal le da 1 PG al momento).
+// - 3 fallos: muerto. Daño a un PJ a 0 PG: 1 fallo (2 si es crítico) y deja de estar estable. Daño que lo deja a 0 PG
+//   con un resto igual o mayor que sus PG máximos: muerte instantánea.
+const deathOf = (a) => ({ ...(a?.system?.attributes?.death ?? {}) });
+const isDeadActor = (a) => !!a?.statuses?.has?.("dead");
+const isStableActor = (a) => !!a?.getFlag?.(MOD, "stable");
+
+/** v0.6.0.5: PJ a 0 PG (vivo) → estado Inconsciente; con PG > 0 se quita el que puso el módulo. */
+async function syncUnconscious(actor) {
+  if (!game.settings.get(MOD, "autoDeathSaves") || actor?.type !== "character" || !actor.hasPlayerOwner) return;
+  const hp = actor.system?.attributes?.hp?.value;
+  if (hp === null || hp === undefined) return;
+  const has = !!actor.statuses?.has?.("unconscious");
+  if (hp <= 0 && !has && !isDeadActor(actor)) {
+    await actor.toggleStatusEffect("unconscious", { active: true });
+    await actor.setFlag(MOD, "autoUnconscious", true);
+    await addEvent({ type: "pc-unconscious", pc: actor.name, on: true });
+  } else if (hp > 0 && has && actor.getFlag(MOD, "autoUnconscious")) {
+    await actor.toggleStatusEffect("unconscious", { active: false });
+    await actor.unsetFlag(MOD, "autoUnconscious");
+    // v0.6.0.6 (decisión 17/10): se levanta solo (se quita Derribado) y gasta la mitad de su velocidad.
+    let stood = false;
+    if (actor.statuses?.has?.("prone")) { await actor.toggleStatusEffect("prone", { active: false }); stood = true; }
+    const walk = Number(actor.system?.attributes?.movement?.walk) || 30;
+    const scene = tokensOfActor(actor)[0]?.parent ?? null;
+    await say(scene, `<p><b>${actor.name}</b> recupera la consciencia${stood ? " y se levanta" : ""}: ${stood ? `levantarse le cuesta la mitad de su velocidad (${Math.floor(walk / 2)} ft) en este turno` : "ya puede actuar"}.</p>`);
+    await addEvent({ type: "pc-unconscious", pc: actor.name, on: false, stoodUp: stood, halfSpeedFt: stood ? Math.floor(walk / 2) : null });
+  }
+}
+
+async function markPcDead(actor, why, extra = {}) {
+  if (!isDeadActor(actor)) await actor.toggleStatusEffect("dead", { active: true, overlay: true });
+  await addEvent({ type: "pc-dead", pc: actor.name, why, ...extra });
+}
+
+async function pcDownedTurn(combat, cbt) {
+  if (!game.settings.get(MOD, "autoDeathSaves")) return;
+  const scene = sceneOfCombat(combat);
+  const token = scene?.tokens.get(cbt.tokenId);
+  const actor = token?.actor;
+  if (!token || !isPC(token)) return;
+  if ((Number(actor.system?.attributes?.hp?.value) || 0) > 0) return;
+  const key = turnKey(combat);
+  state.deathDone ??= new Set();
+  if (state.deathDone.has(key) || combat.getFlag(MOD, "deathTurn") === key) return;
+  state.deathDone.add(key);
+  await combat.setFlag(MOD, "deathTurn", key);
+  let outcome, text, keepTurn = false;
+  if (isDeadActor(actor)) { outcome = "muerto"; text = "está muerto"; }
+  else if (isStableActor(actor)) { outcome = "estable"; text = "está estable (inconsciente)"; }
+  else {
+    const before = deathOf(actor);
+    let roll = null;
+    try {
+      const r = await actor.rollDeathSave({}, { configure: false }, {});
+      roll = Array.isArray(r) ? r[0] : r;
+    } catch (err) {
+      await addEvent({ type: "error", where: "rollDeathSave", pc: actor.name, msg: err.message });
+    }
+    const after = deathOf(actor);
+    const hpNow = Number(actor.system?.attributes?.hp?.value) || 0;
+    const ok = !!roll && roll.total >= 10;
+    if (hpNow > 0) { outcome = "1 PG"; text = "¡20 natural! Recupera 1 PG y juega su turno"; keepTurn = true; }
+    else if ((Number(after.failure) || 0) >= 3) { await markPcDead(actor, "3 fallos de salvación"); outcome = "muere"; text = "tercer fallo: <b>muere</b>"; }
+    else if ((Number(after.success) || 0) >= 3 || (ok && (Number(before.success) || 0) >= 2 && !(Number(after.success) > 0))) {
+      await actor.setFlag(MOD, "stable", true);
+      if (game.settings.get(MOD, "deathStableHeal")) {
+        await actor.update({ "system.attributes.hp.value": 1, "system.attributes.death.success": 0, "system.attributes.death.failure": 0 });
+        outcome = "estable + 1 PG"; text = "tercer éxito: estable y recupera 1 PG (ajuste)"; keepTurn = true;
+      } else { outcome = "estable"; text = "tercer éxito: queda <b>estable</b> a 0 PG"; }
+    } else if (!roll) { outcome = "sin tirada"; text = "no se pudo tirar la salvación (error registrado)"; }
+    else {
+      outcome = ok ? "éxito" : "fallo";
+      text = `${roll.total}: ${ok ? "éxito" : roll.isFumble ? "1 natural, dos fallos" : "fallo"} (éxitos ${Number(after.success) || 0}, fallos ${Number(after.failure) || 0})`;
+    }
+    await addEvent({ type: "pc-death-save", pc: actor.name, total: roll?.total ?? null, nat20: !!roll?.isCritical, nat1: !!roll?.isFumble, before, after: deathOf(actor), hp: hpNow, outcome });
+  }
+  await say(scene, `<p><b>${actor.name}</b> está a 0 PG. Salvación contra la muerte: ${text}.${keepTurn ? "" : " Se pasa su turno."}</p>`);
+  if (!keepTurn) await passTurnIf(combat, key, `pj-0pg:${outcome}`);
+}
+
+/** Daño a un PJ (de la IA): fallos de salvación a 0 PG y muerte por daño masivo. */
+async function onPcDamaged(actor, before, after, raw, crit) {
+  if (!game.settings.get(MOD, "autoDeathSaves") || isDeadActor(actor) || !(raw > 0)) return;
+  const max = Number(actor.system?.attributes?.hp?.max) || 0;
+  if (before > 0 && after <= 0 && max && raw - before >= max) return markPcDead(actor, "daño masivo", { raw, hpBefore: before, max });
+  if (before !== null && before <= 0) {
+    const f0 = Number(deathOf(actor).failure) || 0;
+    const f = Math.min(3, f0 + (crit ? 2 : 1));
+    await actor.update({ "system.attributes.death.failure": f });
+    if (isStableActor(actor)) await actor.unsetFlag(MOD, "stable");
+    await addEvent({ type: "pc-death-failure", pc: actor.name, why: crit ? "crítico a 0 PG" : "daño a 0 PG", failures: f });
+    if (f >= 3) await markPcDead(actor, "3 fallos (daño a 0 PG)");
+  }
+}
+
+/* ======================= Hooks ======================= */
+
+function tokensOfActor(actor) {
+  if (actor.isToken && actor.token) return actor.token.parent?.getFlag(MOD, "watch") ? [actor.token] : [];
+  // v0.6.0: mientras el PJ está en una instancia, sus tokens de otras escenas no cuentan.
+  const inst = ext.instanceSceneOf?.(actor.id);
+  if (inst) return inst.tokens.filter((t) => t.actorLink && t.actorId === actor.id);
+  return watchedScenes().flatMap((s) => s.tokens.filter((t) => t.actorLink && t.actorId === actor.id));
+}
+
+const TOKEN_KEYS = ["x", "y", "elevation", "hidden", "level", "sight", "detectionModes", "disposition", "light", "width", "height", "flags"];
+const WALL_KEYS = ["ds", "door", "sight", "light", "move", "c", "dir", "threshold", "levels"];
+
+const isSetup = (options) => !!options?.[MOD]?.setup;
+const hasAny = (changes, keys) => keys.some((k) => k in (changes ?? {}));
+
+function registerHooks() {
+  Hooks.on("preUpdateToken", (doc, changes, options) => {
+    // v1.0.0: además del bloqueo fuera de turno, el límite de movimiento del turno (combat/index.mjs).
+    const why = movementBlock(doc, changes) ?? (combatApi?.movementCheck?.(doc, changes, options)?.why || null);
+    if (!why) return;
+    ui.notifications.warn(why);
+    game.socket.emit(`module.${MOD}`, { type: "move-blocked", token: doc.name, user: game.user.name, why });
+    return false;
+  });
+  Hooks.on("deleteToken", (doc) => state.lastPos.delete(doc.id));
+  Hooks.on("updateCombat", (combat, changes) => {
+    if (!state.executor) return;
+    checkAiWatchdogs("updateCombat");
+    if (!("turn" in changes || "round" in changes)) return;
+    driveTurn(combat, "updateCombat");
+  });
+  Hooks.on("combatStart", (combat) => { if (state.executor) driveTurn(combat, "combatStart"); });
+  Hooks.on("updateCombatant", (cbt, changes) => {
+    if (!state.executor) return;
+    checkAiWatchdogs("updateCombatant");
+    if (!("initiative" in changes)) return;
+    addEvent({ type: "initiative-set", combat: cbt.parent?.id, name: cbt.name, initiative: cbt.initiative, player: cbt.hasPlayerOwner });
+    // v1.0.0: deshacer empates entre criaturas del mismo actor (una vez por ráfaga de tiradas)
+    if (cbt.parent?.getFlag(MOD, "encounter") && !cbt.hasPlayerOwner) {
+      state.untie ??= new Map();
+      clearTimeout(state.untie.get(cbt.parent.id));
+      state.untie.set(cbt.parent.id, setTimeout(() => untieSameActor(cbt.parent, "empate"), 150));
+    }
+    checkStart(cbt.parent, "initiative");
+  });
+  game.socket.on(`module.${MOD}`, (msg) => {
+    if (msg?.type === "move-blocked" && state.executor) {
+      addEvent({ type: "move-blocked", token: msg.token, user: msg.user, why: msg.why });
+    } else if (msg?.type === "pull" && (msg.userIds ?? []).includes(game.user.id)) {
+      const sc = game.scenes.get(msg.sceneId);
+      if (sc && canvas?.scene?.id !== sc.id) sc.view();
+    } else if (msg?.type === "encounter" && !game.user.isGM) {
+      const mine = game.scenes.get(msg.sceneId)?.tokens.some((t) => t.actor?.testUserPermission?.(game.user, "OWNER"));
+      if (!mine) return;
+      ui.notifications.warn(msg.text, { permanent: true });
+      try { ui.sidebar?.changeTab?.("combat", "sidebar"); } catch (e) { /* sin barra lateral */ }
+    }
+  });
+  Hooks.on("updateToken", (doc, changes, options, userId) => {
+    if (("x" in changes || "y" in changes) && combatApi?.movementRecord) combatApi.movementRecord(doc, changes, options, userId);
+    // v0.5.1: un PJ Escondido que se mueve pierde el Escondido si acaba a la vista de un hostil.
+    if (("x" in changes || "y" in changes) && !isSetup(options) && isPC(doc) && isEscondido(doc)) state.stealthMoved.add(doc.id);
+    if ("x" in changes || "y" in changes) {
+      const prev = posOf(doc);
+      rememberPos(doc.id, changes.x ?? prev.x, changes.y ?? prev.y);
+    }
+    if (state.executor && doc.parent?.getFlag(MOD, "watch")) {
+      const used = !isSetup(options) && hasAny(changes, TOKEN_KEYS) && !state.setupInProgress;
+      addEvent({ type: "token-update", doc: doc.name, user: game.users.get(userId)?.name, keys: Object.keys(changes),
+        changesXY: "x" in changes || "y" in changes ? [changes.x ?? null, changes.y ?? null] : null, docXY: [doc.x, doc.y], used });
+    }
+    if (state.executor && "hidden" in changes && !isPC(doc)) {
+      // v0.5.0 (decisión del 13/10/2026): un Hidden no participa. Si el GM oculta a un hostil que está en un combate, se
+      // borra su combatiente. Si lo vuelve a mostrar, entra de nuevo (con iniciativa nueva) solo cuando un PJ lo vea.
+      for (const c of game.combats) {
+        if (!c.getFlag(MOD, "encounter")) continue;
+        const cbt = c.combatants.find((x) => x.tokenId === doc.id);
+        if (changes.hidden && cbt) removeHiddenCombatant(c, cbt, doc);
+        else if (!changes.hidden && (c.getFlag(MOD, "gmRemoved") ?? []).includes(doc.id)) {
+          addEvent({ type: "gm-hide", npc: doc.name, hidden: false, combat: c.id, action: "mostrado: entrará si un PJ lo ve" });
+        }
+      }
+    }
+    if (!state.executor || isSetup(options) || !hasAny(changes, TOKEN_KEYS)) return;
+    schedule(doc.parent, { kind: "updateToken", doc: doc.name, user: game.users.get(userId)?.name, keys: Object.keys(changes) });
+  });
+  Hooks.on("createToken", (doc, options, userId) => {
+    if (state.executor && isPC(doc) && doc.parent?.getFlag(MOD, "encounters")?.pending) maybeStartEncounters(doc.parent, "primer-pj");
+    if (!state.executor || isSetup(options)) return;
+    schedule(doc.parent, { kind: "createToken", doc: doc.name, user: game.users.get(userId)?.name });
+  });
+  Hooks.on("updateWall", (doc, changes, options, userId) => {
+    if (!state.executor || isSetup(options) || !hasAny(changes, WALL_KEYS)) return;
+    const what = "ds" in changes ? (changes.ds === C().DOOR_STATE.OPEN ? "puerta abierta" : "puerta cerrada") : "muro";
+    schedule(doc.parent, { kind: `updateWall (${what})`, doc: doc.id, user: game.users.get(userId)?.name });
+  });
+  for (const ev of ["createWall", "deleteWall"]) {
+    Hooks.on(ev, (doc, options, userId) => {
+      if (!state.executor || isSetup(options)) return;
+      schedule(doc.parent, { kind: ev, doc: doc.id, user: game.users.get(userId)?.name });
+    });
+  }
+  Hooks.on("updateAmbientLight", (doc, changes, options, userId) => {
+    if (!state.executor || isSetup(options)) return;
+    schedule(doc.parent, { kind: "updateAmbientLight", doc: doc.id, user: game.users.get(userId)?.name });
+  });
+  for (const ev of ["createAmbientLight", "deleteAmbientLight"]) {
+    Hooks.on(ev, (doc, options, userId) => {
+      if (!state.executor || isSetup(options)) return;
+      schedule(doc.parent, { kind: ev, doc: doc.id, user: game.users.get(userId)?.name });
+    });
+  }
+  Hooks.on("updateScene", (scene, changes, options, userId) => {
+    if (state.executor && changes.active === true) maybeStartEncounters(scene, "activar-escena");
+    if (!state.executor || isSetup(options)) return;
+    if (!("environment" in changes) && !("flags" in changes)) return;
+    schedule(scene, { kind: "updateScene", user: game.users.get(userId)?.name });
+  });
+  Hooks.on("updateActor", (actor, changes, options, userId) => {
+    if (!state.executor || isSetup(options)) return;
+    if (foundry.utils.hasProperty(changes, "system.attributes.hp")) {
+      checkEndForActor(actor, "pg");
+      // v0.6.0.3: curado por encima de 0 PG → deja de estar estable.
+      if ((Number(actor.system?.attributes?.hp?.value) || 0) > 0 && actor.getFlag?.(MOD, "stable")) actor.unsetFlag(MOD, "stable").catch(() => {});
+      // v0.6.0.5: 0 PG = Inconsciente (reglas 2024); al recuperar PG se quita.
+      syncUnconscious(actor).catch((err) => addEvent({ type: "error", where: "syncUnconscious", msg: err.message }));
+    }
+    for (const s of watchedScenes()) {
+      if (s.tokens.some((t) => t.actor?.id === actor.id)) schedule(s, { kind: "updateActor", doc: actor.name, user: game.users.get(userId)?.name });
+    }
+  });
+  for (const ev of ["createActiveEffect", "updateActiveEffect", "deleteActiveEffect"]) {
+    Hooks.on(ev, (effect, a, b, c) => {
+      const options = ev === "updateActiveEffect" ? b : a;
+      const userId = ev === "updateActiveEffect" ? c : b;
+      if (!state.executor || isSetup(options)) return;
+      const actor = effect.parent instanceof Actor ? effect.parent : effect.parent?.actor;
+      if (!actor) return;
+      const statuses = [...(effect.statuses ?? [])];
+      for (const t of tokensOfActor(actor)) {
+        schedule(t.parent, { kind: `${ev}${statuses.length ? ` (${statuses.join(",")})` : ""}`, doc: t.name, user: game.users.get(userId)?.name });
+      }
+    });
+  }
+  Hooks.on("createChatMessage", (msg) => {
+    if (!state.executor) return;
+    // Daño de los jugadores (PoC 3)
+    onPcRollMessage(msg).catch((err) => addEvent({ type: "error", where: "onPcRollMessage", msg: err.message }));
+    // v0.7.0: salvaciones sin daño de los jugadores (plan B).
+    onPcSaveUsage(msg).catch((err) => addEvent({ type: "error", where: "onPcSaveUsage", msg: err.message }));
+    // v0.5.1: Sigilo (tirada de la habilidad) y fin del Escondido al atacar o lanzar un conjuro.
+    onStealthRoll(msg).catch((err) => addEvent({ type: "error", where: "onStealthRoll", msg: err.message }));
+    {
+      const sp0 = msg.speaker ?? {};
+      const sc0 = game.scenes.get(sp0.scene);
+      const t0 = sc0?.tokens.get(sp0.token);
+      const d0 = msg.flags?.dnd5e ?? {};
+      if (t0 && sc0.getFlag(MOD, "watch") && isEscondido(t0)) {
+        // v0.6.0.3: cualquier mensaje de un conjuro (uso, tirada de ataque o de daño, también los de salvación como
+        // Llama sagrada) termina el Escondido; antes solo se detectaba el mensaje de uso con flags.dnd5e.item.
+        const why0 = d0.roll?.type === "attack" ? "ataca" : castsSpell(msg) ? "lanza un conjuro" : null;
+        if (why0) endStealth(t0, why0);
+        else if (Object.keys(d0).length) addEvent({ type: "stealth-chat-ignored", pc: t0.name, note: "mensaje de un PJ Escondido que no es ataque ni conjuro", ...messageKind(msg) });
+      }
+    }
+    // Invisible que ataca → revelado (PoC 2). Confirmado en dnd5e 5.3.3: flags.dnd5e.roll.type === "attack".
+    const sp = msg.speaker ?? {};
+    const scene = game.scenes.get(sp.scene);
+    const t = scene?.tokens.get(sp.token);
+    if (!t || !scene.getFlag(MOD, "watch") || !isInvisible(t)) return;
+    const d = msg.flags?.dnd5e ?? {};
+    // v0.4.4: Invisible termina al hacer una tirada de ataque, causar daño o lanzar un conjuro.
+    const itemType = messageKind(msg).itemType;
+    const why = d.roll?.type === "attack" ? "ataca" : d.roll?.type === "damage" ? "causa daño"
+      : castsSpell(msg) ? "lanza un conjuro" : null;
+    if (!why) {
+      addEvent({ type: "chat-ignored", scene: scene.name, token: t.name, note: "mensaje de un invisible que no es ataque, daño ni conjuro", rollType: d.roll?.type ?? null, messageType: d.messageType ?? null, itemType });
+      return;
+    }
+    addEvent({ type: "attack-reveal", scene: scene.name, token: t.name, why, by: msg.author?.name ?? null });
+    endInvisibility(t, why);
+  });
+  Hooks.on("userConnected", () => refreshExecutor());
+  // Ajustes visibles pero aún no disponibles (ataques de oportunidad): se muestran desactivados. v0.7.0: Midi-QOL ya está (midiMode).
+  Hooks.on("renderSettingsConfig", (app, html) => {
+    const root = html instanceof HTMLElement ? html : html?.[0];
+    for (const k of FUTURE_SETTINGS) {
+      const el = root?.querySelector?.(`[name="${MOD}.${k}"]`);
+      if (!el) continue;
+      el.disabled = true;
+      el.checked = false;
+      el.closest(".form-group")?.setAttribute("title", "Aún no disponible en esta versión");
+    }
+  });
+}
+
+const FUTURE_SETTINGS = ["oaNpcToPc", "oaPcToNpc"];
+
+// Inicio de encuentros por eventos: activar la escena, primer PJ en una escena pendiente o arranque del ejecutor.
+function maybeStartEncounters(scene, reason) {
+  if (!state.executor || !scene || !game.settings.get(MOD, "autoStartEncounters")) return;
+  if (!encounterRegions(scene).length) return;
+  const f = scene.getFlag(MOD, "encounters");
+  if (f?.startedAt) return;
+  state.encStarting ??= new Set();
+  if (state.encStarting.has(scene.id)) return;
+  state.encStarting.add(scene.id);
+  // v0.4.7: cada partida crea su propia reserva (mapa poblado por el módulo), salvo si ya se creó y espera al primer PJ.
+  const repop = game.settings.get(MOD, "repopulateOnStart") && styleKey(scene.getFlag(MOD, "style")) && !f?.pending;
+  (repop ? populateScene(scene, { reason }) : Promise.resolve())
+    .then(() => startEncounters(scene, { reason }))
+    .catch((err) => { state.counters.errors += 1; addEvent({ type: "error", where: "startEncounters", scene: scene.name, msg: err.message }); })
+    .finally(() => state.encStarting.delete(scene.id));
+}
+
+/* ======================= Barra en pantalla ======================= */
+
+function renderHud() {
+  if (!game.user?.isGM) return;
+  if (!state.hud) {
+    state.hud = document.createElement("div");
+    Object.assign(state.hud.style, {
+      position: "fixed", bottom: "4px", left: "50%", transform: "translateX(-50%)", zIndex: 10000,
+      padding: "3px 10px", borderRadius: "6px", color: "#fff", font: "12px monospace", pointerEvents: "none"
+    });
+    document.body.appendChild(state.hud);
+  }
+  const exec = designatedExecutor();
+  const c = state.counters;
+  if (state.executor) {
+    const ai = state.lastAi ? ` · IA: ${state.lastAi.npc} → ${state.lastAi.result} (${state.lastAi.ms} ms)` : "";
+    state.hud.textContent = `Mazmorras ${VERSION} · EJECUTOR · evals ${c.evals} · combates ${c.combats} (+${c.adds}) · turnos IA ${c.aiTurns} · ataques ${c.aiHits}/${c.aiAttacks}${c.aiWatchdog ? ` · vigilante ${c.aiWatchdog}` : ""}${c.errors ? ` · ERRORES ${c.errors}` : ""}${c.mismatches ? ` · discrepancias ${c.mismatches}` : ""}${ai}`;
+    state.hud.style.background = c.errors || c.mismatches ? "rgba(150,100,0,.9)" : "rgba(20,90,40,.85)";
+  } else if (exec) {
+    state.hud.textContent = `Mazmorras ${VERSION} · ejecuta: ${exec.name}`;
+    state.hud.style.background = "rgba(0,0,0,.75)";
+  } else {
+    state.hud.textContent = `Mazmorras ${VERSION} · SIN EJECUTOR: ${configuredExecutorName() ?? "ningún GM"} desconectado, mazmorra en pausa`;
+    state.hud.style.background = "rgba(140,30,30,.85)";
+  }
+}
+
+/* ======================= Escena de prueba PoC 2 (lote B, sin cambios) ======================= */
+
+const SCENE_NAME = "PoC Visión";
+const cell = (col, row) => ({ x: col * 100, y: row * 100 });
+const NAMES = { pj1: "PoC PJ1", pj2: "PoC PJ2", h1: "PoC H1", h2: "PoC H2", h3: "PoC H3" };
+
+const WALLS = [
+  [100, 500, 900, 500], [100, 700, 900, 700], [100, 500, 100, 700],
+  [900, 200, 1500, 200], [900, 1000, 1500, 1000], [900, 200, 900, 500], [900, 700, 900, 1000],
+  [1200, 200, 1200, 650],
+  [1500, 200, 1500, 500], [1500, 700, 1500, 1000],
+  [1500, 200, 2900, 200], [1500, 1000, 2900, 1000], [2900, 200, 2900, 1000]
+];
+const DOOR = [900, 500, 900, 700];
+const LIGHTS = [{ x: 500, y: 600 }, { x: 1050, y: 850 }, { x: 1350, y: 300 }];
+
+function requireExecutor() {
+  if (!state.executor) throw new Error("Ejecuta esto en la consola de la cuenta ejecutora (GM-Servidor).");
+}
+
+function testScene() {
+  const s = game.scenes.find((x) => x.getFlag(MOD, "watch") && x.getFlag(MOD, "testScene")) ?? game.scenes.getName(SCENE_NAME);
+  if (!s) throw new Error(`No existe la escena "${SCENE_NAME}". Ejecuta poc.buildScene("NombreJugador").`);
+  return s;
+}
+
+async function ensureActor(name, type, extra = {}) {
+  let a = game.actors.getName(name);
+  if (!a) a = await Actor.implementation.create({ name, type, ...extra });
+  return a;
+}
+
+async function buildScene(playerName) {
+  requireExecutor();
+  const player = playerName ? game.users.getName(playerName) : game.users.find((u) => !u.isGM);
+  if (!player) throw new Error("No encuentro al jugador. Uso: poc.buildScene(\"NombreJugador\")");
+  const OWNER = CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER;
+  const hpPC = { system: { attributes: { hp: { value: 10, max: 10 } } } };
+  const hpNPC = { system: { attributes: { hp: { value: 7, max: 7 } } } };
+  const pj1 = await ensureActor(NAMES.pj1, "character", { ...hpPC, ownership: { [player.id]: OWNER } });
+  const pj2 = await ensureActor(NAMES.pj2, "character", { ...hpPC, ownership: { [player.id]: OWNER } });
+  const hs = [await ensureActor(NAMES.h1, "npc", hpNPC), await ensureActor(NAMES.h2, "npc", hpNPC), await ensureActor(NAMES.h3, "npc", hpNPC)];
+  const old = game.scenes.getName(SCENE_NAME);
+  if (old) await old.delete();
+  const scene = await Scene.implementation.create({
+    name: SCENE_NAME, width: 3000, height: 1200, padding: 0, backgroundColor: "#1b1b1b",
+    grid: { size: 100, distance: 5, units: "ft", type: CONST.GRID_TYPES.SQUARE },
+    tokenVision: true, environment: { darknessLevel: 1, globalLight: { enabled: false } },
+    flags: { [MOD]: { watch: true, testScene: true } }
+  });
+  const setupOpt = { [MOD]: { setup: true } };
+  await scene.createEmbeddedDocuments("Wall", [...WALLS.map((c) => ({ c })), { c: DOOR, door: C().DOOR.DOOR, ds: C().DOOR_STATE.CLOSED }], setupOpt);
+  await scene.createEmbeddedDocuments("AmbientLight", LIGHTS.map((l) => ({ ...l, walls: true, config: { dim: 25, bright: 10 } })), setupOpt);
+  const K = C();
+  const mk = async (actor, col, row, extra) => (await actor.getTokenDocument({ ...cell(col, row), ...extra })).toObject();
+  const pcSight = (range) => ({ sight: { enabled: true, range }, disposition: K.FRIENDLY, actorLink: true });
+  const tokens = [
+    await mk(pj1, 1, 5, pcSight(0)), await mk(pj2, 1, 6, pcSight(60)),
+    await mk(hs[0], 10, 5, { disposition: K.HOSTILE }), await mk(hs[1], 13, 3, { disposition: K.HOSTILE }), await mk(hs[2], 27, 5, { disposition: K.HOSTILE })
+  ];
+  await scene.createEmbeddedDocuments("Token", tokens, setupOpt);
+  await addEvent({ type: "build", scene: scene.id, player: player.name });
+  ui.notifications.info(`${MOD}: escena "${SCENE_NAME}" creada. Actívala para el jugador y lanza poc.setup("V1").`);
+  return scene;
+}
+
+const SETUPS = {
+  V1:  { door: true,  pj1: [1, 6],  pj2: [1, 5], h1: [11, 8], h2: null, h3: null },
+  V2:  { door: true,  pj1: [8, 6],  pj2: [1, 6], h1: null, h2: [13, 3], h3: null },
+  V3:  { door: false, pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null },
+  V4:  { door: true,  pj1: [4, 5],  pj2: [1, 6], h1: [11, 8], h2: null, h3: null },
+  V5:  { door: true,  pj1: [1, 5],  pj2: [13, 5], h1: null, h2: null, h3: [27, 5] },
+  V6:  { door: true,  pj1: [14, 5], pj2: [1, 6], h1: null, h2: null, h3: [17, 5] },
+  V7:  { door: false, pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null },
+  V8:  { door: false, pj1: [7, 5],  pj2: [7, 6], h1: [10, 5], h2: null, h3: null },
+  V8b: { door: true,  pj1: [7, 5],  pj2: [7, 6], h1: [10, 9], h2: null, h3: null },
+  V9:  { door: false, pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null },
+  V10: { door: false, pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null, hidden: ["h1"] },
+  V11: { door: true,  pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null, invisible: ["h1"] },
+  V12: { door: true,  pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null, invisible: ["h1"] }
+};
+
+async function setup(id) {
+  requireExecutor();
+  const cfg = SETUPS[id];
+  if (!cfg) throw new Error(`Prueba desconocida. Opciones: ${Object.keys(SETUPS).join(", ")}`);
+  const scene = testScene();
+  const opt = { [MOD]: { setup: true }, animate: false };
+  state.setupInProgress = true;
+  try {
+    return await doSetup(id, cfg, scene, opt, NAMES, (key) => cell(key === "h1" ? 2 : key === "h2" ? 3 : 4, 11), (key) => ({ sight: { enabled: true, range: key === "pj2" ? 60 : 0 } }));
+  } finally {
+    state.setupInProgress = false;
+  }
+}
+
+// Preparación común (PoC 2 y PoC 3). parkFn: dónde se aparcan los hostiles que no participan.
+async function doSetup(id, cfg, scene, opt, names, parkFn, pcExtra = () => ({}), hpFn = null) {
+  // v0.4.2: Foundry añade `parent` al objeto de opciones de cada operación; reutilizarlo para un Actor fallaba
+  // ("Actor is not a valid embedded Document within the Scene"). Opciones nuevas en cada llamada.
+  const O = () => ({ [MOD]: { setup: true }, animate: false });
+  const combats = game.combats.filter((c) => (c.scene?.id ?? c._source?.scene) === scene.id);
+  for (const c of combats) await c.delete();
+  if (scene.getFlag(MOD, "xpPool")) await scene.unsetFlag(MOD, "xpPool");
+  const door = scene.walls.find((w) => w.door !== C().DOOR.NONE);
+  if (door) await door.update({ ds: cfg.door ? C().DOOR_STATE.OPEN : C().DOOR_STATE.CLOSED }, O());
+  // v0.5.1: muros temporales de la prueba (p. ej. medio hueco de puerta para apretarse).
+  const oldWalls = scene.walls.filter((w) => w.getFlag?.(MOD, "testWall")).map((w) => w.id);
+  if (oldWalls.length) await scene.deleteEmbeddedDocuments("Wall", oldWalls, O());
+  if (cfg.extraWalls?.length) await scene.createEmbeddedDocuments("Wall", cfg.extraWalls.map((c) => ({ c, flags: { [MOD]: { testWall: true } } })), O());
+  const updates = [];
+  const moves = [];
+  for (const [key, name] of Object.entries(names)) {
+    const t = scene.tokens.find((x) => x.name === name);
+    if (!t) continue;
+    const pos = cfg[key];
+    const u = { _id: t.id, hidden: (cfg.hidden ?? []).includes(key), light: { dim: 0, bright: 0 }, [`flags.${MOD}.revealed`]: false };
+    if (key.startsWith("pj")) {
+      Object.assign(u, pcExtra(key));
+      if (senseRange(t, INVIS_MODES) > 0) {
+        try {
+          await t.update(Object.fromEntries(INVIS_MODES.map((m) => [`detectionModes.${m}`, { enabled: false, range: 0 }])), O());
+        } catch (err) {
+          console.warn(`${MOD} | no pude quitar los modos de detección de ${t.name}; quítalos a mano`, err);
+        }
+      }
+    }
+    if (t.actor) {
+      const inv = (cfg.invisible ?? []).includes(key);
+      if (isInvisible(t) !== inv) await t.actor.toggleStatusEffect("invisible", { active: inv });
+      if (t.actor.statuses?.has("dead")) await t.actor.toggleStatusEffect("dead", { active: false });
+      if (hpFn) {
+        const hp = hpFn(key, cfg);
+        if (hp !== null) await t.actor.update({ "system.attributes.hp.value": hp, "system.attributes.death.success": 0, "system.attributes.death.failure": 0 }, O());
+      }
+    }
+    const hostileKey = key.startsWith("h") || key.startsWith("g");
+    const dest = pos ? cell(...pos) : hostileKey ? parkFn(key) : null;
+    if (dest) moves.push({ name, ...dest });
+    u[`flags.${MOD}.ignore`] = hostileKey && !pos;
+    // v0.5.1: apretándose, Escondido (Sigilo) y bonificadores de Sigilo / Percepción pasiva de la prueba.
+    u[`flags.${MOD}.squeezing`] = (cfg.squeeze ?? []).includes(key) ? { ox: 0, oy: 0, s: 1 } : false;
+    const hideTotal = cfg.hiding?.[key] ?? null;
+    u[`flags.${MOD}.stealth`] = hideTotal ? { total: hideTotal, at: Date.now() } : null;
+    if (t.actor) {
+      if (isEscondido(t) !== !!hideTotal) await t.actor.toggleStatusEffect("hiding", { active: !!hideTotal }).catch((err) => console.warn(`${MOD} | hiding`, err));
+      const skillUp = {};
+      if (key.startsWith("pj") && (t.actor.system?.skills?.ste?.bonuses?.check ?? "") !== (cfg.stealthBonus?.[key] ?? "")) skillUp["system.skills.ste.bonuses.check"] = cfg.stealthBonus?.[key] ?? "";
+      if (hostileKey && (t.actor.system?.skills?.prc?.bonuses?.passive ?? "") !== (cfg.passiveBonus?.[key] ?? "")) skillUp["system.skills.prc.bonuses.passive"] = cfg.passiveBonus?.[key] ?? "";
+      if (Object.keys(skillUp).length) await t.actor.update(skillUp, O());
+    }
+    u[`flags.${MOD}.turnsTaken`] = 0;
+    // v0.5.0: estados de combate, fuentes, región de prueba y marcas de la PoC 5.
+    const inRegion = (cfg.region ?? []).includes(key) && !!pos;
+    u[`flags.${MOD}.encounter`] = inRegion ? TEST_REGION : null;
+    u[`flags.${MOD}.selected`] = inRegion;
+    u[`flags.${MOD}.heard`] = false;
+    u[`flags.${MOD}.gmRemoved`] = false;
+    const want = (cfg.conditions?.[key] ?? []).map((c) => (Array.isArray(c) ? c : [c, null]));
+    const srcOf = (st) => { const k = want.find(([s]) => s === st)?.[1]; return k ? scene.tokens.find((x) => x.name === names[k])?.id ?? null : null; };
+    u[`flags.${MOD}.source`] = { frightened: srcOf("frightened"), grappled: srcOf("grappled") };
+    if (t.actor) {
+      for (const st of COMBAT_STATUSES) {
+        const on = want.some(([s]) => s === st);
+        if (!!t.actor.statuses?.has?.(st) !== on) await t.actor.toggleStatusEffect(st, { active: on }).catch((err) => console.warn(`${MOD} | estado ${st}`, err));
+      }
+    }
+    updates.push(u);
+  }
+  state.lastSeen.clear();
+  state.forceMoveFail = 0;
+  state.stealthMoved.clear();
+  state.stealthChecked.clear();
+  await scene.updateEmbeddedDocuments("Token", updates, O());
+  // v0.4.3: colocar con teletransporte y comprobar la posición real.
+  const placed = [];
+  for (const m of moves) {
+    const t = scene.tokens.find((x) => x.name === m.name);
+    if (!t) continue;
+    const r = await teleport(t, m.x, m.y);
+    placed.push(`${m.name}: ${r.via}${r.ok ? "" : ` ¡FALLO! está en ${r.at.join(",")}`}`);
+  }
+  const bad = placed.filter((p) => p.includes("FALLO"));
+  if (bad.length) ui.notifications.error(`${MOD}: no pude colocar ${bad.join("; ")}. No sigas con esta prueba.`, { permanent: true });
+  const base = computeSightings(scene).pairs.map(({ dir, pc, h, seen, reason }) => `${dir === "npc" ? `${h}→${pc}` : `${pc}→${h}`}: ${seen ? "VE" : reason}`);
+  await addEvent({ type: "setup", test: id, scene: scene.name, version: VERSION, placed, placeOk: !bad.length, baseline: base });
+  console.log(`${MOD} | setup ${id} hecho. Línea base:`, base);
+  ui.notifications.info(`${MOD}: ${id} preparada.`);
+  return base;
+}
+
+const srcXY = (t) => [t._source?.x ?? t.x, t._source?.y ?? t.y];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// v0.4.3: en v14 actualizar x/y es un movimiento que se detiene en los muros. Para preparar pruebas se usa la acción
+// "displace" (teletransporte, sin muros). Si no funciona, se recrea el token en el destino (crear no es moverse).
+async function teleport(t, x, y) {
+  const scene = t.parent;
+  const name = t.name;
+  const at = () => srcXY(scene.tokens.get(t.id) ?? t);
+  const done = () => { const [cx, cy] = at(); return cx === x && cy === y; };
+  if (done()) { state.lastPos.delete(t.id); return { ok: true, via: "ya-estaba", at: at() }; }
+  const action0 = t._source?.movementAction ?? null;
+  try {
+    await t.move([{ x, y, action: "displace" }], { method: "api", autoRotate: false, showRuler: false, [MOD]: { setup: true } });
+  } catch (err) {
+    console.warn(`${MOD} | move(displace) falló para ${name}`, err);
+  }
+  for (let i = 0; i < 20 && !done(); i++) await sleep(100);
+  if (done()) {
+    state.lastPos.delete(t.id);
+    // Que el token no se quede con la acción "displace" (el jugador atravesaría muros al arrastrarlo).
+    const cur = scene.tokens.get(t.id);
+    if (cur && "movementAction" in (cur._source ?? {}) && cur._source.movementAction !== action0) {
+      try { await cur.update({ movementAction: action0 }, { [MOD]: { setup: true } }); } catch (err) { console.warn(`${MOD} | movementAction`, err); }
+    }
+    return { ok: true, via: "displace", at: at() };
+  }
+  try {
+    const data = t.toObject();
+    delete data._id;
+    data.x = x; data.y = y;
+    await scene.deleteEmbeddedDocuments("Token", [t.id], { [MOD]: { setup: true } });
+    const [nt] = await scene.createEmbeddedDocuments("Token", [data], { [MOD]: { setup: true } });
+    state.lastPos.delete(t.id);
+    const p = srcXY(nt);
+    return { ok: p[0] === x && p[1] === y, via: "recreado", at: p };
+  } catch (err) {
+    console.warn(`${MOD} | no pude recrear ${name}`, err);
+    return { ok: false, via: "error", at: at() };
+  }
+}
+
+async function place(name, col, row) {
+  const scene = testScene();
+  const t = scene.tokens.find((x) => x.name === name);
+  if (!t) throw new Error(`No hay token "${name}" en la escena.`);
+  const { x, y } = cell(col, row);
+  const prev = state.setupInProgress;
+  state.setupInProgress = true;
+  try { return await teleport(t, x, y); } finally { state.setupInProgress = prev; }
+}
+
+async function torch(name, dimFt = 20) {
+  const t = testScene().tokens.find((x) => x.name === name);
+  if (!t) throw new Error(`No hay token "${name}".`);
+  return t.update({ light: { dim: dimFt, bright: Math.round(dimFt / 2) } });
+}
+
+function findTokenAnywhere(name) {
+  for (const s of watchedScenes()) { const t = s.tokens.find((x) => x.name === name); if (t) return t; }
+  return null;
+}
+
+async function setInvisible(name, on = true) {
+  const t = findTokenAnywhere(name);
+  if (!t?.actor) throw new Error(`No hay token "${name}".`);
+  // v0.4.5: preparación de prueba; no debe disparar un combate por visión (F4 creó dos combates).
+  const prev = state.setupInProgress;
+  state.setupInProgress = true;
+  try {
+    await t.actor.toggleStatusEffect("invisible", { active: on });
+    if (!on) await t.unsetFlag(MOD, "revealed").catch(() => {});
+    return `${name}: invisible ${on ? "sí" : "no"}`;
+  } finally { state.setupInProgress = prev; }
+}
+
+// v0.5.0: pone o quita un estado de combate (sin disparar visión). source: nombre del token fuente (asustado, agarrado).
+async function setCondition(name, status, on = true, source = null) {
+  const t = findTokenAnywhere(name);
+  if (!t?.actor) throw new Error(`No hay token "${name}".`);
+  if (!COMBAT_STATUSES.includes(status) && status !== "invisible") throw new Error(`Estado desconocido. Opciones: ${COMBAT_STATUSES.join(", ")}`);
+  const prev = state.setupInProgress;
+  state.setupInProgress = true;
+  try {
+    await t.actor.toggleStatusEffect(status, { active: on });
+    if (status === "frightened" || status === "grappled") {
+      const src = source ? t.parent.tokens.find((x) => x.name === source) : null;
+      if (source && !src) throw new Error(`No hay token "${source}" en la escena.`);
+      await t.update({ [`flags.${MOD}.source.${status}`]: on ? src?.id ?? null : null }, { [MOD]: { setup: true } });
+    }
+    await addEvent({ type: "test-condition", token: name, status, on, source });
+    return `${name}: ${STATUS_ES[status] ?? status} ${on ? "sí" : "no"}${source ? ` (fuente: ${source})` : ""}`;
+  } finally { state.setupInProgress = prev; }
+}
+
+// v0.5.0: añade conjuros de salvación del SRD 2024 al PJ de prueba (por nombre original) y espacios de nivel 1.
+async function giveSpells(actorName = "PoC3 PJ1", names = ["Sacred Flame", "Thunderwave"]) {
+  requireExecutor();
+  const actor = game.actors.getName(actorName);
+  if (!actor) throw new Error(`No hay actor "${actorName}".`);
+  const pack = game.packs.get("dnd5e.spells24") ?? game.packs.get("dnd5e.spells");
+  if (!pack) throw new Error("No encuentro el compendio de conjuros de dnd5e.");
+  const idx = await pack.getIndex({ fields: ["system.level"] });
+  const out = [];
+  for (const n of names) {
+    const e = idx.find((x) => String(x.originalName ?? x.flags?.babele?.originalName ?? x.name).toLowerCase() === n.toLowerCase() || x.name.toLowerCase() === n.toLowerCase());
+    if (!e) { out.push(`${n}: no está en ${pack.collection}`); continue; }
+    if (actor.items.some((i) => i.getFlag?.(MOD, "spell") === e._id || i.name === e.name)) { out.push(`${e.name}: ya lo tiene`); continue; }
+    const doc = await pack.getDocument(e._id);
+    const data = doc.toObject();
+    foundry.utils.setProperty(data, `flags.${MOD}.spell`, e._id);
+    foundry.utils.setProperty(data, "system.prepared", 1);
+    await actor.createEmbeddedDocuments("Item", [data]);
+    out.push(`${e.name} (${n}, nivel ${e.system?.level ?? "?"}): añadido`);
+  }
+  await actor.update({ "system.spells.spell1.override": 4, "system.spells.spell1.value": 4, "system.attributes.spellcasting": "wis" });
+  return out;
+}
+
+async function setSense(name, id = "seeInvisibility", range = 30) {
+  const t = findTokenAnywhere(name);
+  if (!t) throw new Error(`No hay token "${name}".`);
+  return t.update({ [`detectionModes.${id}`]: { enabled: range > 0, range } });
+}
+
+async function nextTurn(sceneName) {
+  const scene = sceneName ? game.scenes.getName(sceneName) : canvas.scene;
+  const c = scene && ourCombat(scene.id);
+  if (!c?.started) throw new Error("No hay combate empezado en esa escena.");
+  await c.nextTurn();
+  return `Turno de ${c.combatant?.name}`;
+}
+
+async function setDoor(open = true) {
+  const door = testScene().walls.find((w) => w.door !== C().DOOR.NONE);
+  return door?.update({ ds: open ? C().DOOR_STATE.OPEN : C().DOOR_STATE.CLOSED });
+}
+
+/* ======================= Escena de prueba PoC 3 ("PoC NPC") ======================= */
+
+const NPC_SCENE = "PoC NPC";
+const N_NAMES = { pj1: "PoC3 PJ1", pj2: "PoC3 PJ2", h1: "PoC3 Esqueleto A", h2: "PoC3 Esqueleto B", g1: "PoC3 Grande" };
+const BIG_ACTOR = "PoC3 Grande";
+
+// Cuadrícula 100 px = 5 ft, 30 × 14 casillas. Interior: columnas 1–28, filas 1–12.
+// Sala A (cols 1–9) | tabique en x=1000 con ventana (filas 3–4) y puerta (filas 6–7) | Sala B (cols 10–28).
+// Sala B: reja en x=1600 (entre cols 15 y 16), filas 6–12; abierta por arriba (filas 1–5).
+const N_WALLS = [
+  [100, 100, 2900, 100], [100, 1300, 2900, 1300], [100, 100, 100, 1300], [2900, 100, 2900, 1300],
+  [1000, 100, 1000, 300], [1000, 500, 1000, 600], [1000, 800, 1000, 1300]
+];
+const N_WINDOW = [1000, 300, 1000, 500];   // ve a través, no se pasa
+const N_DOOR = [1000, 600, 1000, 800];
+const N_BARS = [1600, 600, 1600, 1300];    // reja: ve a través, no se pasa
+
+function npcScene() {
+  const s = game.scenes.find((x) => x.getFlag(MOD, "npcTestScene")) ?? game.scenes.getName(NPC_SCENE);
+  if (!s) throw new Error(`No existe la escena "${NPC_SCENE}". Ejecuta npc.buildScene("NombreJugador").`);
+  return s;
+}
+
+const weaponData = (name, die = 6) => ({
+  name, type: "weapon",
+  system: {
+    type: { value: "simpleM", baseItem: "" },
+    damage: { base: { number: 1, denomination: die, types: ["slashing"] } },
+    range: { reach: 5, units: "ft" },
+    properties: [], equipped: true, proficient: 1, quantity: 1
+  }
+});
+
+async function buildNpcScene(playerName) {
+  requireExecutor();
+  const player = playerName ? game.users.getName(playerName) : game.users.find((u) => !u.isGM);
+  if (!player) throw new Error("No encuentro al jugador. Uso: npc.buildScene(\"NombreJugador\")");
+  const OWNER = CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER;
+  const pcData = (ac) => ({
+    ownership: { [player.id]: OWNER },
+    system: { abilities: { str: { value: 14 }, dex: { value: 12 } }, attributes: { hp: { value: 20, max: 20 }, ac: { calc: "flat", flat: ac }, movement: { walk: 30 } } }
+  });
+  const npcData = {
+    system: {
+      abilities: { str: { value: 14 }, dex: { value: 12 }, con: { value: 12 } },
+      attributes: { hp: { value: 13, max: 13 }, ac: { calc: "flat", flat: 13 }, movement: { walk: 30, units: "ft" }, senses: { ranges: { darkvision: 60 } } },
+      details: { cr: 0.25 }
+    }
+  };
+  const pj1 = await ensureActor(N_NAMES.pj1, "character", pcData(12));
+  const pj2 = await ensureActor(N_NAMES.pj2, "character", pcData(14));
+  const h = await ensureActor("PoC3 Esqueleto", "npc", npcData);
+  for (const [a, w] of [[pj1, "Espada PoC"], [pj2, "Espada PoC"], [h, "Cimitarra PoC"]]) {
+    if (!a.items.getName(w)) await a.createEmbeddedDocuments("Item", [weaponData(w)]);
+  }
+  const old = game.scenes.getName(NPC_SCENE);
+  if (old) await old.delete();
+  const K = C();
+  const scene = await Scene.implementation.create({
+    name: NPC_SCENE, width: 3000, height: 1400, padding: 0, backgroundColor: "#2a2a2a",
+    grid: { size: 100, distance: 5, units: "ft", type: CONST.GRID_TYPES.SQUARE, diagonals: K.DIAG.EQUIDISTANT },
+    tokenVision: true,
+    environment: { darknessLevel: 0, globalLight: { enabled: true } },
+    flags: { [MOD]: { watch: true, npcTestScene: true } }
+  });
+  const setupOpt = { [MOD]: { setup: true } };
+  const NONE = K.SENSE.NONE;
+  await scene.createEmbeddedDocuments("Wall", [
+    ...N_WALLS.map((c) => ({ c })),
+    { c: N_WINDOW, sight: NONE, light: NONE, sound: NONE },
+    { c: N_BARS, sight: NONE, light: NONE, sound: NONE },
+    { c: N_DOOR, door: K.DOOR.DOOR, ds: K.DOOR_STATE.OPEN }
+  ], setupOpt);
+  const mk = async (actor, col, row, extra) => (await actor.getTokenDocument({ ...cell(col, row), ...extra })).toObject();
+  const pcTok = { sight: { enabled: true, range: 0 }, disposition: K.FRIENDLY, actorLink: true };
+  const tokens = [
+    await mk(pj1, 5, 6, pcTok), await mk(pj2, 2, 11, pcTok),
+    { ...(await mk(h, 11, 7, { disposition: K.HOSTILE, actorLink: false })), name: N_NAMES.h1 },
+    { ...(await mk(h, 17, 7, { disposition: K.HOSTILE, actorLink: false })), name: N_NAMES.h2 }
+  ];
+  await scene.createEmbeddedDocuments("Token", tokens, setupOpt);
+  await ensureBigToken(scene);
+  await addEvent({ type: "build", scene: scene.id, test: "PoC3", player: player.name });
+  ui.notifications.info(`${MOD}: escena "${NPC_SCENE}" creada. Actívala para el jugador y lanza npc.setup("N1").`);
+  return scene;
+}
+
+// Posiciones (columna, fila). order: iniciativa forzada en npc.start (mayor = antes).
+const N_SETUPS = {
+  N1:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: null, order: ["h1", "pj1", "pj2"] },
+  N2:  { door: true,  pj1: [14, 7], pj2: [2, 11], h1: null, h2: [17, 7], order: ["h2", "pj1", "pj2"] },
+  N3:  { door: false, pj1: [8, 3],  pj2: [2, 11], h1: [11, 4], h2: null, order: ["h1", "pj1", "pj2"] },
+  N3b: { door: true,  pj1: [8, 3],  pj2: [2, 11], h1: [11, 4], h2: null, order: ["h1", "pj1", "pj2"] },
+  N4:  { door: true,  pj1: [2, 6],  pj2: [2, 11], h1: [14, 7], h2: null, order: ["h1", "pj1", "pj2"] },
+  N5:  { door: true,  pj1: [8, 6],  pj2: [5, 7],  h1: [11, 6], h2: null, order: ["h1", "pj1", "pj2"], hp: { pj1: 0 } },
+  N5b: { door: true,  pj1: [8, 6],  pj2: [2, 11], h1: [11, 6], h2: null, order: ["h1", "pj1", "pj2"], hp: { pj1: 0, pj2: 0 } },
+  N6:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: [12, 7], order: ["h1", "h2", "pj1", "pj2"] },
+  N8:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: [12, 7], order: ["pj1", "pj2", "h1", "h2"] },
+  N10: { door: false, pj1: [2, 6],  pj2: [2, 11], h1: [11, 7], h2: null, invisible: ["h1"] },
+  N11: { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"] },
+  // v0.5.0 (PoC 5). conditions: { clave: ["estado", ["estado", "clave de la fuente"]] }. region: hostiles que comparten
+  // la región de prueba "PoC-Sala-B" (elegidos), para que los no vistos entren al combate por el ruido.
+  C1:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: null, order: ["h1", "pj1", "pj2"], conditions: { pj1: ["prone"] } },
+  C2:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: null, order: ["h1", "pj1", "pj2"], conditions: { h1: ["prone"] } },
+  C3:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["h1", "pj1", "pj2"], conditions: { h1: ["poisoned"] } },
+  C4:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["h1", "pj1", "pj2"], conditions: { pj1: ["paralyzed"] } },
+  C5:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: null, order: ["h1", "pj1", "pj2"], conditions: { h1: [["frightened", "pj1"]] } },
+  C6:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"], conditions: { h1: ["restrained"] } },
+  C7:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"], conditions: { h1: ["unconscious"] } },
+  C8:  { door: true,  pj1: [5, 7],  pj2: [8, 7],  h1: [11, 6], h2: null, order: ["h1", "pj1", "pj2"], conditions: { pj1: ["prone"] } },
+  S1:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"] },
+  S3:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"], conditions: { h1: ["paralyzed"] } },
+  H1:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: [12, 7], order: ["h1", "h2", "pj1", "pj2"] },
+  R1:  { door: true,  pj1: [8, 3],  pj2: [2, 11], h1: [11, 4], h2: [10, 1], region: ["h1", "h2"] },
+  M1:  { door: true,  pj1: [2, 6],  pj2: [2, 11], h1: [14, 7], h2: null, order: ["h1", "pj1", "pj2"], hp: { pj2: 0 } },
+  // v0.5.1 – criatura grande (PoC3 Grande, 2×2; posición = casilla superior izquierda) y apretarse.
+  G1:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: null, h2: null, g1: [12, 6], order: ["g1", "pj1", "pj2"] },
+  G2:  { door: true,  pj1: [14, 8], pj2: [2, 11], h1: null, h2: null, g1: [17, 8], order: ["g1", "pj1", "pj2"] },
+  G3:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: null, h2: null, g1: [12, 6], order: ["g1", "pj1", "pj2"], extraWalls: [[1000, 700, 1000, 800]] },
+  G4:  { door: true,  pj1: [8, 6],  pj2: [2, 11], h1: null, h2: null, g1: [9, 6], order: ["pj1", "pj2", "g1"], extraWalls: [[1000, 700, 1000, 800]], squeeze: ["g1"] },
+  // v0.5.1 – Sigilo. stealthBonus: bonificador temporal a Sigilo; hiding: PJ ya Escondido con ese total;
+  // passiveBonus: bonificador temporal a la Percepción pasiva del hostil.
+  E1:  { door: false, pj1: [5, 6],  pj2: [2, 11], h1: [14, 7], h2: null, stealthBonus: { pj1: "+20" } },
+  E1b: { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [14, 7], h2: null, stealthBonus: { pj1: "+20" } },
+  E1c: { door: false, pj1: [5, 6],  pj2: [2, 11], h1: [14, 7], h2: null, stealthBonus: { pj1: "-20" } },
+  E2:  { door: false, pj1: [5, 6],  pj2: [2, 11], h1: [14, 7], h2: null, hiding: { pj1: 25 }, hp: { pj2: 0 } },
+  E3:  { door: false, pj1: [5, 6],  pj2: [2, 11], h1: [14, 7], h2: null, hiding: { pj1: 25 }, hp: { pj2: 0 }, passiveBonus: { h1: "+40" } },
+  E4:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"], hiding: { pj1: 25 } },
+  E5:  { door: true,  pj1: [2, 2],  pj2: [2, 11], h1: [14, 7], h2: null, hiding: { pj1: 25 }, hp: { pj2: 0 } }
+};
+const TEST_REGION = "PoC-Sala-B";
+
+async function setupNpc(id) {
+  requireExecutor();
+  const cfg = N_SETUPS[id];
+  if (!cfg) throw new Error(`Prueba desconocida. Opciones: ${Object.keys(N_SETUPS).join(", ")}`);
+  const scene = npcScene();
+  // v0.5.1: la criatura grande de prueba se crea sola si la escena es anterior a esta versión.
+  if (!scene.tokens.some((t) => t.name === N_NAMES.g1)) {
+    state.setupInProgress = true;
+    try { await ensureBigToken(scene); } finally { state.setupInProgress = false; }
+  }
+  const missing = Object.values(N_NAMES).filter((n) => !scene.tokens.some((t) => t.name === n));
+  if (missing.length) throw new Error(`La escena "${scene.name}" no tiene los tokens de la PoC 3 (${missing.join(", ")}). Ejecuta npc.buildScene("NombreJugador").`);
+  const opt = { [MOD]: { setup: true }, animate: false };
+  state.setupInProgress = true;
+  state.forceError = false; state.forceHang = false;
+  try {
+    const parked = { h1: cell(26, 12), h2: cell(27, 12), g1: cell(23, 10) };
+    const hpFn = (key) => {
+      if (cfg.hp && key in cfg.hp) return cfg.hp[key];
+      return key.startsWith("pj") ? 20 : key === "g1" ? 30 : 13;
+    };
+    return await doSetup(id, cfg, scene, opt, N_NAMES, (k) => parked[k], () => ({ sight: { enabled: true, range: 0 } }), hpFn);
+  } finally {
+    state.setupInProgress = false;
+  }
+}
+
+// v0.5.1: actor "PoC3 Grande" (Grande, 2×2 casillas, 30 PG, CA 13, Cimitarra PoC) y su token sin vincular, aparcado.
+async function ensureBigToken(scene) {
+  const K = C();
+  const big = await ensureActor(BIG_ACTOR, "npc", {
+    system: {
+      abilities: { str: { value: 16 }, dex: { value: 10 }, con: { value: 14 } },
+      attributes: { hp: { value: 30, max: 30 }, ac: { calc: "flat", flat: 13 }, movement: { walk: 30, units: "ft" }, senses: { ranges: { darkvision: 60 } } },
+      traits: { size: "lg" },
+      details: { cr: 1 }
+    },
+    prototypeToken: { width: 2, height: 2 }
+  });
+  if (!big.items.getName("Cimitarra PoC")) await big.createEmbeddedDocuments("Item", [weaponData("Cimitarra PoC")]);
+  const td = (await big.getTokenDocument({ ...cell(23, 10), width: 2, height: 2, disposition: K.HOSTILE, actorLink: false })).toObject();
+  td.name = N_NAMES.g1;
+  td.width = 2; td.height = 2;
+  await scene.createEmbeddedDocuments("Token", [td], { [MOD]: { setup: true } });
+  await addEvent({ type: "build", scene: scene.id, test: "PoC5-grande", token: N_NAMES.g1 });
+}
+
+// Combate de prueba con iniciativas fijas (orden de cfg.order): sin esperar a los jugadores. La IA arranca sola.
+async function startNpc(id) {
+  requireExecutor();
+  const cfg = N_SETUPS[id];
+  if (!cfg?.order) throw new Error(`${id} no tiene orden fijo: se dispara por visión (abre la puerta o mueve al PJ).`);
+  const scene = npcScene();
+  // v0.5.1: mientras se crea el combate de prueba, la visión no crea ni completa otro combate en esta escena.
+  for (let i = 0; i < 50 && state.combatBusy.has(scene.id); i++) await sleep(100);
+  state.combatBusy.add(scene.id);
+  let combat;
+  try {
+  for (const c of game.combats.filter((c) => (c.scene?.id ?? c._source?.scene) === scene.id)) await c.delete();
+  const ids = cfg.order.map((k) => scene.tokens.find((t) => t.name === N_NAMES[k])?.id).filter(Boolean);
+  if (ids.length !== cfg.order.length) throw new Error(`Faltan tokens de la PoC 3 en "${scene.name}". Ejecuta npc.buildScene("NombreJugador") y npc.setup("${id}").`);
+  state.setupInProgress = true;
+  try {
+    combat = await Combat.implementation.create({ scene: scene.id, active: true, flags: { [MOD]: { encounter: true, trigger: `test:${id}`, createdAt: Date.now() } } });
+    const created = await combat.createEmbeddedDocuments("Combatant", ids.map((tid) => combatantData(scene, tid)));
+    await combat.updateEmbeddedDocuments("Combatant", created.map((c) => ({ _id: c.id, initiative: 20 - ids.indexOf(c.tokenId) })));
+  } finally {
+    state.setupInProgress = false;
+  }
+  for (const c of game.combats.filter((c) => c.id !== combat.id && (c.scene?.id ?? c._source?.scene) === scene.id)) await c.delete();
+  await dedupeCombatants(combat, "npc.start");
+  } finally {
+    state.combatBusy.delete(scene.id);
+  }
+  await addEvent({ type: "test-start", test: id, combat: combat.id, order: cfg.order.map((k) => N_NAMES[k]) });
+  pullPlayers(scene, combat, `test:${id}`);
+  await combat.startCombat();
+  driveTurn(combat, "test-start");
+  return `Combate ${id}: ${combat.turns.map((c) => c.name).join(" → ")}`;
+}
+
+/* ======================= Escena de prueba de encuentros ("PoC Encuentros") ======================= */
+
+const ENC_SCENE = "PoC Encuentros";
+
+// 4 salas de 9 × 6 casillas unidas por un pasillo (fila 8). Puertas abiertas. Iluminada.
+// Encuentro-1-2 y Encuentro-2-2 (misma dificultad: prueba de variedad), Encuentro-3-3 (muy difícil), Encuentro-4-0 (baja).
+// Sala de inicio de los PJ: columnas 1–3, fila 8 (fuera de regiones).
+const ENC_ROOMS = [
+  { name: "Encuentro-1-2", c0: 5, r0: 1 }, { name: "Encuentro-2-2", c0: 16, r0: 1 },
+  { name: "Encuentro-3-3", c0: 5, r0: 10 }, { name: "Encuentro-4-0", c0: 16, r0: 10 }
+];
+
+async function buildEncounterScene(options = {}) {
+  requireExecutor();
+  const old = game.scenes.getName(ENC_SCENE);
+  if (old) await old.delete();
+  const scene = await Scene.implementation.create({
+    name: ENC_SCENE, width: 2700, height: 1700, padding: 0, backgroundColor: "#2b2f36",
+    grid: { size: 100, distance: 5, units: "ft", type: CONST.GRID_TYPES.SQUARE },
+    tokenVision: true, environment: { darknessLevel: 0, globalLight: { enabled: true } },
+    flags: { [MOD]: { encounterTestScene: true } }
+  });
+  const K = C();
+  const W = 9, H = 6, px = (n) => n * 100;
+  const walls = [];
+  for (const r of ENC_ROOMS) {
+    const x0 = px(r.c0), y0 = px(r.r0), x1 = px(r.c0 + W), y1 = px(r.r0 + H);
+    // La pared que da al pasillo (fila 8) lleva una puerta abierta de 2 casillas en el centro.
+    const doorX = px(r.c0 + 3), doorX2 = px(r.c0 + 5);
+    const top = r.r0 > 8, side = top ? y0 : y1;
+    walls.push({ c: [x0, y0, x0, y1] }, { c: [x1, y0, x1, y1] }, { c: [x0, top ? y1 : y0, x1, top ? y1 : y0] });
+    walls.push({ c: [x0, side, doorX, side] }, { c: [doorX2, side, x1, side] });
+    walls.push({ c: [doorX, side, doorX2, side], door: K.DOOR.DOOR, ds: K.DOOR_STATE.OPEN });
+  }
+  const rect = (r) => ({ type: "rectangle", x: px(r.c0), y: px(r.r0), width: px(W), height: px(H), rotation: 0, hole: false });
+  const setupOpt = { [MOD]: { setup: true } };
+  await scene.createEmbeddedDocuments("Wall", walls, setupOpt);
+  let regionsOk = true;
+  try {
+    await scene.createEmbeddedDocuments("Region", ENC_ROOMS.map((r, i) => ({ name: r.name, color: ["#3a7bd5", "#3ad57b", "#d53a3a", "#d5c03a"][i], shapes: [rect(r)] })), setupOpt);
+  } catch (err) {
+    regionsOk = false;
+    console.error(`${MOD} | no pude crear las regiones; dibújalas a mano (ver README)`, err);
+  }
+  await addEvent({ type: "build", scene: scene.id, test: "encuentros", regionsOk });
+  if (!regionsOk) {
+    ui.notifications.warn(`${MOD}: escena creada SIN regiones (error en la consola). Dibuja las 4 regiones a mano y lanza enc.populate.`);
+    return scene;
+  }
+  const report = await populateScene(scene, { style: options.style ?? "mazmorra", levels: options.levels ?? [1, 4] });
+  ui.notifications.info(`${MOD}: "${ENC_SCENE}" creada y poblada. Prueba enc.preview("${ENC_SCENE}", { level: 2, size: 3 }).`);
+  return report;
+}
+
+/* ======================= API ======================= */
+
+function check(sceneName) {
+  const scene = sceneName ? game.scenes.getName(sceneName) : canvas.scene ?? testScene();
+  const { pairs, excluded } = computeSightings(scene);
+  console.table(pairs.map(({ dir, pc, h, seen, reason, via, distFt, canvasWalls, mismatch }) => ({ dir, pc, h, seen, reason, via, distFt, canvasWalls, mismatch })));
+  if (excluded.length) { console.log(`${MOD} | fuera de la evaluación:`); console.table(excluded); }
+  console.log(`${MOD} | luz de la escena:`, envSnapshot(scene));
+  const senses = scene.tokens.filter((t) => isPC(t) || isHostileCandidate(t)).map((t) => ({ token: t.name, ...viewerSenses(t) }));
+  console.log(`${MOD} | sentidos:`); console.table(senses);
+  return { pairs, excluded, senses };
+}
+
+// Plan de la IA para un hostil sin ejecutarlo (diagnóstico).
+function plan(name) {
+  const t = findTokenAnywhere(name);
+  if (!t) throw new Error(`No hay token "${name}" en una escena vigilada.`);
+  const scene = t.parent;
+  const g = gridInfo(scene);
+  const attacks = attackOptions(t.actor);
+  const n = (Number(t.getFlag(MOD, "turnsTaken")) || 0) + 1;
+  const step = rotationStep(t, n);
+  const resolved = resolvePlan(t.actor, attacks, step);
+  const primary = resolved.plan[0];
+  const occ = occupancy(scene, t);
+  const walls = moveWalls(scene, t.level ?? null);
+  occ.body = makeBody(scene, g, t, occ, walls);
+  const start = cellOf(t, g);
+  const rows = scene.tokens.filter(isPC).map((pc) => {
+    const v = canSee(scene, t, pc);
+    const p = primary ? findPath(scene, g, start, goalsFor(scene, g, pc, primary, occ, walls), occ, walls) : null;
+    const tr = p ? truncatePath(p, speedOf(t.actor), occ, g) : null;
+    return { pc: pc.name, hp: hpOf(pc).value, ve: v.seen ? v.via : v.reason, caminoFt: p?.costFt ?? null, mueveFt: tr?.costFt ?? null, llega: tr?.reached ?? null, seAprieta: p?.squeeze ?? false };
+  });
+  const multi = parseMultiattack(t.actor);
+  console.log(`${MOD} | ${name}: velocidad ${speedOf(t.actor)} ft · turno ${n} · paso LLM ${step ? JSON.stringify(step) : "ninguno"}`);
+  console.log(`${MOD} | plan (${resolved.source}${resolved.substituted ? `, sustituido: ${resolved.substituted}` : ""}): ${resolved.plan.map((a) => a.label + (a.meleeSwap ? ` (con PJ adyacente: ${a.meleeSwap.label})` : "")).join(" + ") || "ninguno"}`);
+  console.log(`${MOD} | multiataque: ${multi ? `${multi.text} [${multi.lang}]` : "no"}`);
+  console.table(attacks.map((a) => ({ ataque: a.label, modo: a.mode, alcance: a.mode === "melee" ? a.reachFt : `${a.rangeFt}/${a.longFt}`, dañoMedio: a.avg })));
+  console.table(rows);
+  return { attacks: attacks.map((a) => a.label), plan: resolved, rows };
+}
+
+function report() {
+  const events = game.settings.get(MOD, "events") ?? [];
+  const by = (t) => events.filter((e) => e.type === t);
+  const creates = by("combat-create");
+  const lat = creates.map((e) => e.eventToCombatMs).filter(Number.isFinite);
+  const calc = by("eval").map((e) => e.calcMs).filter(Number.isFinite);
+  const pct = (arr, p) => (arr.length ? [...arr].sort((a, b) => a - b)[Math.min(arr.length - 1, Math.floor(arr.length * p))] : null);
+  const turnStarts = by("ai-turn-start");
+  const keys = turnStarts.map((e) => e.key);
+  const dupKeys = keys.filter((k, i) => keys.indexOf(k) !== i);
+  const turnMs = by("ai-turn-end").map((e) => e.ms).filter(Number.isFinite);
+  const results = {};
+  for (const e of by("ai-turn-end")) results[e.result] = (results[e.result] ?? 0) + 1;
+  const r = {
+    version: game.modules.get(MOD)?.version,
+    executor: designatedExecutor()?.name ?? null,
+    soyEjecutor: state.executor,
+    sesion: state.counters,
+    registro: {
+      eventos: events.length,
+      evals: by("eval").length,
+      combatesCreados: creates.length,
+      añadidos: by("combat-add").length,
+      discrepanciasCanvas: by("mismatch").length,
+      errores: by("error").length + by("ai-error").length,
+      calcMs: { p50: pct(calc, 0.5), p95: pct(calc, 0.95), max: calc.length ? Math.max(...calc) : null },
+      eventoACombateMs: { p50: pct(lat, 0.5), max: lat.length ? Math.max(...lat) : null }
+    },
+    ia: {
+      turnos: turnStarts.length,
+      turnosDuplicados: dupKeys.length,
+      resultados: results,
+      turnoMs: { p50: pct(turnMs, 0.5), max: turnMs.length ? Math.max(...turnMs) : null },
+      ataques: by("ai-attack").length,
+      impactos: by("ai-attack").filter((e) => e.hit).length,
+      vigilante: by("ai-watchdog").length,
+      turnosConPestañaOculta: turnStarts.filter((e) => e.vis === "hidden").length,
+      turnosConOtraEscena: turnStarts.filter((e) => e.viewing !== "esta").length,
+      dañoJugadorAplicado: by("pc-damage-applied").length,
+      dañoJugadorIgnorado: by("pc-damage-ignored").length,
+      decididoPor: by("ai-target").reduce((o, e) => { const k = e.decidedBy ?? "basico"; o[k] = (o[k] ?? 0) + 1; return o; }, {})
+    },
+    llm: {
+      planes: by("ai-llm-plan").length,
+      ok: by("ai-llm-plan").filter((e) => e.ok).length,
+      fallos: by("ai-llm-plan").filter((e) => !e.ok).map((e) => `${e.region} ${e.backend}: ${e.error}`).slice(-5),
+      respaldoBasico: by("ai-llm-fallback").length,
+      ms: { p50: pct(by("ai-llm-plan").filter((e) => e.ok).map((e) => e.ms), 0.5), max: Math.max(0, ...by("ai-llm-plan").map((e) => e.ms ?? 0)) },
+      sustituciones: by("ai-substitute").length
+    },
+    poc5: {
+      hiddenRetirados: by("gm-hide").filter((e) => e.action === "retirado del combate").map((e) => e.npc),
+      entranPorRuido: by("combat-join-unseen").flatMap((e) => e.joined ?? []),
+      descubiertos: by("combatant-revealed").map((e) => `${e.npc} (${e.why})`),
+      busquedas: by("ai-seek").map((e) => `${e.npc}: ${e.mode}${e.ft !== undefined ? ` ${e.ft} ft` : ""}${e.note ? ` – ${e.note}` : ""}`),
+      seLevanta: by("ai-stand-up").map((e) => `${e.npc} (−${e.costFt} ft)`),
+      miedo: by("ai-fear").map((e) => `${e.npc} → ${e.source ?? "?"}`),
+      ataquesConEstados: by("ai-attack").filter((e) => e.conditions?.length).map((e) => `${e.npc}→${e.target}: ${e.advMode} [${e.conditions.join(", ")}]${e.autoCrit ? " crítico automático" : ""}`),
+      jugadoresConEstados: by("pc-attack").filter((e) => e.conditions?.length).map((e) => `${e.pc}→${e.target}: tiró ${e.advMode}, esperado ${e.expected}${e.autoCrit ? ", crítico automático" : ""}`),
+      salvaciones: by("pc-save-damage").map((e) => `${e.pc}→${e.target} ${e.spell}: ${e.auto ?? `${e.total} vs CD ${e.dc}`} ×${e.multiplier} (${e.hpBefore}→${e.hpAfter})`),
+      movimientoFallido: by("ai-move-fail").length,
+      reintentos: by("ai-move-retry").map((e) => `${e.npc}: ${e.ok ? "ok" : "falla"}${e.note ? ` – ${e.note}` : ""}`),
+      // v0.5.1
+      grandes: by("ai-move").filter((e) => e.size).map((e) => `${e.npc} ${e.size}: ${e.ft} ft${e.squeezeCells?.length ? `, apretándose en ${e.squeezeCells.map((x) => `${x.c},${x.r}`).join(" ")}` : ""}${e.endsSqueezed ? " (termina apretado)" : ""}, ${e.action}`),
+      apretado: by("ai-squeeze").map((e) => `${e.npc}: ${e.squeezing ? "se aprieta" : "deja de apretarse"}`),
+      sigilo: [...by("stealth-hide").map((e) => `${e.pc}: ${e.ok ? `se esconde (${e.total})` : `no (${e.why})`}`),
+        ...by("stealth-check").map((e) => `${e.by} no encuentra a ${e.pc} (${e.passive} < ${e.total})`),
+        ...by("stealth-found").map((e) => `${e.by} encuentra a ${e.pc} (${e.passive} ≥ ${e.total})`),
+        ...by("stealth-ended").map((e) => `${e.pc} deja de estar escondido: ${e.why}`)],
+      duplicados: by("combat-dedupe").map((e) => `${e.why}: ${e.removed.join(", ")}`),
+      criticoJugador: by("pc-damage-applied").filter((e) => e.autoCritExpected).map((e) => `${e.pc}→${e.target}: ${e.crit ? "crítico" : "SIN crítico"} (${e.formulas?.join(", ")})`)
+    },
+    encuentros: by("encounter-start").slice(-3).map((e) => ({ escena: e.scene, grupo: `${e.party?.size} PJ nv ${e.party?.level}`, regiones: e.regions?.map((r) => `${r.region} [${r.dificultad}]: ${r.xp}/${r.presupuesto} XP – ${r.composicion}${r.aviso ? ` (${r.aviso})` : ""}`) }))
+  };
+  console.log(`${MOD} | informe`, r);
+  return r;
+}
+
+function exportLog() {
+  const data = {
+    module: MOD, version: game.modules.get(MOD)?.version, foundry: game.version,
+    system: `${game.system.id} ${game.system.version}`, exportedBy: game.user.name, exportedAt: new Date().toISOString(),
+    report: report(), events: game.settings.get(MOD, "events") ?? []
+  };
+  const json = JSON.stringify(data, null, 2);
+  const name = `${MOD}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+  const save = foundry.utils.saveDataToFile ?? globalThis.saveDataToFile;
+  if (save) save(json, "application/json", name);
+  else {
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([json], { type: "application/json" })), download: name });
+    a.click();
+  }
+  return name;
+}
+
+async function reset() {
+  await game.settings.set(MOD, "events", []);
+  for (const k of Object.keys(state.counters)) state.counters[k] = 0;
+  state.last = null; state.lastAi = null;
+  renderHud();
+  log("registro borrado");
+}
+
+async function watch(sceneName, on = true) {
+  const s = sceneName ? game.scenes.getName(sceneName) : canvas.scene;
+  if (!s) throw new Error("Escena no encontrada");
+  await s.setFlag(MOD, "watch", on);
+  return `${s.name}: vigilada = ${on}`;
+}
+
+/* ======================= Botones en los ajustes (sin consola) ======================= */
+
+class ExportLogMenu extends foundry.applications.api.ApplicationV2 {
+  render() {
+    try {
+      const name = exportLog();
+      ui.notifications.info(`${MOD}: registro exportado (${name}).`);
+    } catch (err) {
+      ui.notifications.error(`${MOD}: no se pudo exportar: ${err.message}`);
+    }
+    return this;
+  }
+}
+
+class ResetLogMenu extends foundry.applications.api.ApplicationV2 {
+  render() {
+    foundry.applications.api.DialogV2.confirm({
+      window: { title: "Mazmorra: borrar registro" },
+      content: "<p>¿Borrar el registro de eventos? Exporta antes si lo necesitas.</p>"
+    }).then(async (yes) => {
+      if (!yes) return;
+      if (!isExecutor()) return ui.notifications.warn(`${MOD}: hazlo desde la cuenta ejecutora (GM-Servidor).`);
+      await reset();
+      ui.notifications.info(`${MOD}: registro borrado.`);
+    });
+    return this;
+  }
+}
+
+/* ======================= Ciclo de partida (v0.6.0): enlace con scripts/dungeon ======================= */
+
+// Lo rellena scripts/dungeon (para tokensOfActor). v0.7.0: también net, store y combatRequest.
+const ext = { instanceSceneOf: null };
+
+// v0.7.0: combate (scripts/combat/). Se crea en "init".
+let combatApi = null;
+
+/** v0.7.0: empuja un token N casillas alejándolo del atacante (maestría Empujar), sin cruzar muros ni criaturas. */
+async function pushToken(scene, fromTok, tok, cells = 2) {
+  const g = gridInfo(scene);
+  if (!g.ok) return { cells: 0, why: g.why };
+  const steps = pushSteps(tokenCenter(fromTok, scene), tokenCenter(tok, scene), cells);
+  const occ = occupancy(scene, tok);
+  const walls = moveWalls(scene, tok.level ?? null);
+  const c0 = cellOf(tok, g);
+  const w = Math.max(1, Math.round(tok.width ?? 1)), h = Math.max(1, Math.round(tok.height ?? 1));
+  let ok = 0, why = "sin sitio";
+  let prev = cellCenter(c0, g);
+  for (const st of steps) {
+    const cell = { c: c0.c + st.dc, r: c0.r + st.dr };
+    const body = [];
+    for (let i = 0; i < w; i++) for (let j = 0; j < h; j++) body.push(ckey(cell.c + i, cell.r + j));
+    if (body.some((k) => occ.blockEnd.has(k))) { why = "otra criatura detrás"; break; }
+    const next = cellCenter(cell, g);
+    if (wallsBlock(scene, "move", prev, next, null, walls).blocked) { why = "un muro detrás"; break; }
+    ok += 1;
+    prev = next;
+  }
+  if (!ok) return { cells: 0, why };
+  const dest = { c: c0.c + steps[ok - 1].dc, r: c0.r + steps[ok - 1].dr };
+  const r = await teleport(tok, dest.c * g.size, dest.r * g.size);
+  return { cells: r.ok ? ok : 0, why: r.ok ? "ok" : r.via };
+}
+
+/** v0.7.0: avisos de mapa para validar plantillas: lo que la visión y la IA del módulo no manejan. */
+function mapWarnings(scene) {
+  const out = [];
+  const levels = scene.levels?.size ?? scene.levels?.length ?? 0;
+  if (levels > 1) out.push(`${levels} niveles (v14): la IA y la visión del módulo no cruzan niveles; los hostiles de otro nivel no ven a los PJ ni encuentran camino`);
+  const elevRegions = [...(scene.regions ?? [])].filter((r) => [...(r.behaviors ?? [])].some((b) => /changeLevel|elevation|teleportToken/i.test(String(b.type ?? ""))));
+  if (elevRegions.length) out.push(`${elevRegions.length} región(es) de cambio de nivel, elevación o teletransporte: la IA no las usa para moverse`);
+  const d = scene.environment?.darknessLevel ?? 0;
+  const off = scene.lights.filter((l) => !l.hidden && !l.config?.negative && !lightActive(l.config, d)).length;
+  if (off) out.push(`${off} luz(ces) apagadas con la oscuridad actual (${d}): solo se encienden en otro rango de oscuridad`);
+  const neg = scene.lights.filter((l) => !l.hidden && l.config?.negative).length;
+  if (neg) out.push(`${neg} fuente(s) de oscuridad: dentro no hay luz (tampoco la global)`);
+  const doors = scene.walls.filter((w) => w.door === C().DOOR.DOOR && w.ds === C().DOOR_STATE.CLOSED).length;
+  if (doors) out.push(`${doors} puerta(s) cerradas: los hostiles inteligentes las abren (ajuste "Los hostiles abren puertas")`);
+  return out;
+}
+
+// v0.7.0: contexto para scripts/combat/ (funciones internas de este archivo).
+const combatCtx = {
+  MOD, state,
+  addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html),
+  isPC: (t) => isPC(t), hpOf: (t) => hpOf(t), isAlive: (t) => isAlive(t), hasStatus: (t, st) => hasStatus(t, st),
+  isDead: (a) => isDeadActor(a), get SAVE_AUTOFAIL() { return SAVE_AUTOFAIL_STR_DEX; },
+  onPcDamaged: (...a) => onPcDamaged(...a), markPcDead: (...a) => markPcDead(...a), markDefeated: (t) => markDefeated(t),
+  checkCombatEnd: (c, via) => checkCombatEnd(c, via), turnKey: (c) => turnKey(c), extendAiDeadline: (id, ms) => extendAiDeadline(id, ms),
+  pushToken: (...a) => pushToken(...a), net: () => ext.net
+};
+
+/** Encuentros de una instancia: repuebla si procede (como al activar una escena) y sortea con nivel, tamaño y dificultad forzados. */
+// v0.6.0.2: en una instancia se puebla SIEMPRE cada región según su tipo, para el nivel del grupo y con la dificultad
+// desplazada por la sala; después se sortea con el mismo desplazamiento.
+async function startInstanceEncounters(scene, { level, size, difficultyOffset = 0, reason = "instancia" } = {}) {
+  requireExecutor();
+  if (!encounterRegions(scene).length) return { skipped: "sin regiones de encuentro" };
+  const populate = await populateScene(scene, { reason, levels: [level, level], difficultyOffset });
+  const summary = await startEncounters(scene, { force: true, level, size, difficultyOffset, reason });
+  return { ...summary, populate };
+}
+
+const core = {
+  MOD, VERSION, state, ext, C, log,
+  addEvent, say, isPC, hpOf, isAlive, isExecutor, designatedExecutor, configuredExecutorName,
+  encounterRegions, parseEncounterRegion, pointInRegion, tokenInRegion, styleKey, freeCellsInRegion, occupiedCells, gridOf,
+  MAP_TYPES, MAP_STYLES, resetLog: reset, exportLog, populateScene, onPcDamaged,
+  startInstanceEncounters, crToXp, DIFF_LABELS, mapWarnings
+};
+
+// Pruebas en Node (sin Foundry): expone el core y algunas funciones internas.
+if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, pcDownedTurn, onPcDamaged, castsSpell, messageKind, state, syncUnconscious, movementBlock, computeSightings, canSee, combinedMods, targetForAttack, gridInfo, locates, npcTurn,
+  isLit, approachPath, doorsOnPath, closedDoors, moveWallsNoDoors, mapWarnings, doAttack, onPcRollMessage, onPcSaveUsage, applyAllyHealing, driveTurn, extendAiDeadline, getCombatApi: () => combatApi };
+
+/* ======================= Init ======================= */
+
+Hooks.once("init", () => {
+  registerMigrationSetting(MOD); // v1.0.0
+  Hooks.on("dnd5e.preRollAttack", (config) => onPreRollAttack(config));
+  Hooks.on("dnd5e.preRollDamage", (config, dialog) => onPreRollDamage(config, dialog));
+  Hooks.on("dnd5e.postDamageRollConfiguration", (rolls, config) => onPostDamageConfig(rolls, config));
+  const gmChoices = Object.fromEntries((game.data.users ?? []).filter((u) => u.role >= 3).map((u) => [u._id, u.name]));
+  const reg = (key, data) => game.settings.register(MOD, key, { scope: "world", ...data });
+  reg("executorUser", {
+    name: "Cuenta GM ejecutora", hint: "GM que ejecuta la mazmorra (el navegador que dejas abierto). Vacío = activeGM de Foundry.",
+    config: true, type: String, default: "", choices: { "": "Automático (activeGM de Foundry)", ...gmChoices }, onChange: () => refreshExecutor()
+  });
+  reg("fallbackToActiveGM", {
+    name: "Relevo si la cuenta ejecutora no está conectada", hint: "Desactivado: sin la cuenta ejecutora nadie ejecuta (mazmorra en pausa).",
+    config: true, type: Boolean, default: false, onChange: () => refreshExecutor()
+  });
+  reg("combatScope", {
+    name: "Quién entra en el combate", config: true, type: String, default: "party",
+    choices: { party: "Todos los PJ de la escena + hostiles vistos", involved: "Solo PJ implicados + hostiles vistos" }
+  });
+  reg("npcSightTriggers", {
+    name: "Un hostil que ve a un PJ también dispara el encuentro", hint: "Aunque el PJ no lo vea (p. ej. invisible o en la oscuridad).",
+    config: true, type: Boolean, default: true
+  });
+  reg("npcAmbushAdvantage", {
+    name: "Ventaja en iniciativa al hostil que ve sin ser visto", config: true, type: Boolean, default: true
+  });
+  reg("hiddenTrigger", { name: "Los hostiles ocultos por el GM disparan el encuentro", config: true, type: Boolean, default: false });
+  reg("maxDistanceFt", { name: "Distancia máxima en zonas iluminadas (ft, 0 = sin límite)", config: true, type: Number, default: 0 });
+  reg("crossCheckCanvas", { name: "Contrastar muros con el backend de Foundry si la escena está en pantalla", config: true, type: Boolean, default: true });
+  reg("initiativeTimeoutSec", {
+    name: "Plazo para que los jugadores tiren iniciativa (s)", hint: "Al vencer, el módulo tira por los que falten y empieza el combate.",
+    config: true, type: Number, default: 60
+  });
+  reg("aiEnabled", {
+    name: "IA de los hostiles", hint: "Los hostiles juegan su turno solos (objetivo, movimiento, multiataque y ataques cuerpo a cuerpo o a distancia).",
+    config: true, type: Boolean, default: true
+  });
+  reg("aiTurnTimeoutSec", {
+    name: "Tiempo máximo de un turno de la IA (s)", hint: "Vigilante: si un turno se cuelga, se registra y se pasa el turno.",
+    config: true, type: Number, default: 30
+  });
+  reg("autoSkipNpcTurns", {
+    name: "Sin IA: pasar solos los turnos de los hostiles", hint: "Solo si la IA está desactivada. Desactiva ambos para que el GM los juegue a mano.",
+    config: true, type: Boolean, default: true
+  });
+  reg("applyNpcDamageToPcs", { name: "Aplicar automáticamente a los PJ el daño de los hostiles", config: true, type: Boolean, default: true });
+  reg("defeatMode", {
+    name: "Derrota del grupo", hint: "Cuándo se pierde el combate (y la mazmorra). Al caer todos a 0 PG: como en la 0.x. Tras las salvaciones contra la muerte: los PJ a 0 PG tiran sus salvaciones en su turno; se pierde cuando todos están muertos o estabilizados a 0 PG (un 20 natural levanta al PJ).",
+    config: true, type: String, default: "zero", choices: { zero: "Al caer todos a 0 PG", deathSaves: "Tras las salvaciones contra la muerte" }
+  });
+  reg("autoDeathSaves", {
+    name: "Salvaciones contra la muerte automáticas", hint: "PJ a 0 PG en su turno: el módulo tira la salvación y pasa el turno. Daño a 0 PG = fallos; 3 fallos o daño masivo = muerto.",
+    config: true, type: Boolean, default: true
+  });
+  reg("deathStableHeal", {
+    name: "Estable (3 éxitos) recupera 1 PG al momento", hint: "Desactivado = reglas 2024: queda estable a 0 PG (1 PG tras 1d4 horas); solo un 20 natural da 1 PG.",
+    config: true, type: Boolean, default: false
+  });
+  reg("playerDamageMode", {
+    name: "Daño de los jugadores a los hostiles", hint: "Se aplica al objetivo marcado (tecla T) al tirar el daño.",
+    config: true, type: String, default: "hit",
+    choices: { hit: "Automático si la tirada de ataque impactó", always: "Automático siempre", off: "Manual (GM)" }
+  });
+  reg("aiMode", {
+    name: "Motor de decisión de los hostiles", hint: "LLM: al iniciar el mapa, una petición por región devuelve la rotación de acciones de cada criatura (backends del navegador ejecutor). Sin LLM o si falla, motor básico.",
+    config: true, type: String, default: "llm", choices: { llm: "LLM con respaldo al motor básico", basic: "Solo motor básico" }
+  });
+  reg("llmTimeoutSec", {
+    name: "Tiempo máximo de la petición al LLM por región (s)", hint: "Por backend. La petición se hace al iniciar el mapa y no bloquea el combate.",
+    config: true, type: Number, default: 45
+  });
+  reg("llmRotationTurns", { name: "Turnos de rotación que pide el LLM", hint: "Después se repiten en ciclo.", config: true, type: Number, default: 3, range: { min: 1, max: 10, step: 1 } });
+  game.settings.register(MOD, "llmBackends", { scope: "client", config: false, type: Array, default: [] });
+  initDungeon(core); // v0.6.0: ajustes, hooks y API del ciclo de partida
+  // v0.7.0: combate (Midi-QOL, economía de acciones, maestrías, daño directo…). Ajustes aquí; hooks del cliente en ready.
+  combatApi = initCombat(combatCtx);
+  ext.combatRequest = (userId, data) => combatApi.handleRequest(userId, data);
+  game.settings.registerMenu(MOD, "llmMenu", {
+    name: "Backends LLM", label: "Configurar", icon: "fas fa-robot", restricted: true, type: LlmConfigApp,
+    hint: "Nombre, tipo (openai_compat / gemini), URL, modelo y API key. Se guardan solo en este navegador: configúralos en el de GM-Servidor."
+  });
+  reg("encounterDefaultDifficulty", {
+    name: "Dificultad por defecto de las regiones", hint: "Para regiones sin dificultad en el nombre (Encuentro-<ID>-<0..3>).",
+    config: true, type: Number, default: 2, choices: { 0: "0 – Baja", 1: "1 – Moderada", 2: "2 – Difícil (Alta 2024)", 3: "3 – Muy difícil (Alta × factor)" }
+  });
+  reg("veryHardFactor", {
+    name: "Factor de Muy difícil", hint: "Multiplica el presupuesto Alto (1,25 – 2).",
+    config: true, type: Number, default: 1.5, range: { min: 1.25, max: 2, step: 0.05 }
+  });
+  reg("encounterRegionPrefix", { name: "Prefijo de las regiones de encuentro", config: true, type: String, default: "Encuentro-" });
+  reg("encounterMinFill", {
+    name: "Llenado mínimo del presupuesto", hint: "La selección aleatoria debe alcanzar al menos esta fracción de la mejor combinación posible (más bajo = más variedad).",
+    config: true, type: Number, default: 0.8, range: { min: 0.5, max: 1, step: 0.05 }
+  });
+  reg("autoStartEncounters", { name: "Iniciar los encuentros al activar la escena", config: true, type: Boolean, default: true });
+  reg("poolMaxPerRegion", { name: "Máximo de criaturas por región al poblar", config: true, type: Number, default: 14 });
+  reg("repopulateOnStart", {
+    name: "Nueva reserva de criaturas en cada partida", hint: "Al activar un mapa poblado por el módulo se crea una reserva nueva antes del sorteo (el mismo mapa no repite siempre las mismas criaturas).",
+    config: true, type: Boolean, default: true
+  });
+  reg("mapRepeatPct", {
+    name: "Repetición máxima de tipos entre salas de una mazmorra", hint: "Porcentaje de los tipos de las regiones que puede repetir un tipo de otra región del mismo mapa.",
+    config: true, type: Number, default: 25, choices: { 0: "0 %", 25: "25 %", 50: "50 %", 75: "75 %" }
+  });
+  reg("historyDepth", {
+    name: "Mazmorras recientes cuyos tipos se evitan", hint: "Al poblar, se evitan los tipos de criatura usados en las últimas N mazmorras (0 = sin historial).",
+    config: true, type: Number, default: 3, range: { min: 0, max: 10, step: 1 }
+  });
+  reg("creatureHistory", { config: false, type: Array, default: [] });
+  reg("creaturePack", { name: "Compendio de criaturas", hint: "Por defecto el SRD 5.2 de dnd5e (dnd5e.actors24).", config: true, type: String, default: "dnd5e.actors24" });
+  reg("oaNpcToPc", { name: "Ataques de oportunidad: hostil → PJ (aún no disponible)", hint: "Reservado. Ahora no tiene efecto.", config: true, type: Boolean, default: false });
+  reg("oaPcToNpc", { name: "Ataques de oportunidad: PJ → hostil (aún no disponible)", hint: "Reservado. Ahora no tiene efecto.", config: true, type: Boolean, default: false });
+  reg("lockMovement", {
+    name: "Bloquear movimiento en combate", hint: "Esperando iniciativa nadie se mueve; con el combate empezado, solo el token que tiene el turno.",
+    config: true, type: Boolean, default: true
+  });
+  reg("events", { config: false, type: Array, default: [] });
+  game.settings.registerMenu(MOD, "exportLogMenu", {
+    name: "Exportar registro", label: "Exportar JSON", icon: "fas fa-file-export", restricted: true, type: ExportLogMenu,
+    hint: "Descarga el registro de eventos para enviarlo. No hace falta la consola."
+  });
+  game.settings.registerMenu(MOD, "resetLogMenu", {
+    name: "Borrar registro", label: "Borrar", icon: "fas fa-trash", restricted: true, type: ResetLogMenu,
+    hint: "Vacía el registro antes de una prueba (solo desde la cuenta ejecutora)."
+  });
+});
+
+Hooks.once("ready", () => {
+  registerHooks();
+  const npc = {
+    buildScene: buildNpcScene, setup: setupNpc, start: startNpc, plan, check: (s) => check(s ?? NPC_SCENE),
+    failNext: () => { state.forceError = true; return "El próximo turno de IA lanzará un error."; },
+    hangNext: () => { state.forceHang = true; return "El próximo turno de IA se colgará (prueba del vigilante)."; },
+    invisible: setInvisible, sense: setSense, next: (s) => nextTurn(s ?? NPC_SCENE), SETUPS: N_SETUPS,
+    // v0.5.0
+    condition: setCondition, spells: giveSpells,
+    moveFailNext: (n = 1) => { state.forceMoveFail = Math.max(0, Number(n) || 0); return `Los próximos ${state.forceMoveFail} movimientos de la IA fallarán (prueba del reintento).`; },
+    memory: () => { const rows = [...state.lastSeen.entries()].map(([id, m]) => ({ npc: game.scenes.contents.flatMap((s) => [...s.tokens]).find((t) => t.id === id)?.name ?? id, casilla: `${m.c},${m.r}`, pj: m.pc, combate: m.combat })); console.table(rows); return rows; }
+  };
+  const enc = {
+    table: crTable,
+    budget: (level, size, difficulty) => encounterBudget(level, size, difficulty ?? game.settings.get(MOD, "encounterDefaultDifficulty")),
+    preview: (scene, o = {}) => startEncounters(scene, { ...o, dryRun: true }),
+    start: (scene, o = {}) => startEncounters(scene, { force: true, reason: "comando", ...o }),
+    reset: resetEncounters,
+    populate: populateScene,
+    styles: listStyles,
+    catalog: async (style) => { const l = await styleCatalog(style); console.table(l.map(({ name, original, cr, type, size, hab }) => ({ name, original, cr: crLabel(cr), type, size, hab: hab.join(", ") }))); return l.map((c) => c.name); },
+    buildScene: buildEncounterScene,
+    history: () => { const h = game.settings.get(MOD, "creatureHistory") ?? []; console.table(h.map((x) => ({ escena: x.scene, fecha: x.at, tipos: x.kinds.join(", ") }))); return h; },
+    clearHistory: async () => { await game.settings.set(MOD, "creatureHistory", []); return "historial de criaturas borrado"; }
+  };
+  const llm = {
+    backends: () => llmBackends().map(({ apiKey, ...b }) => ({ ...b, apiKey: apiKey ? "***" : "" })),
+    test: async (name) => {
+      const b = llmBackends().find((x) => x.name === name) ?? llmBackends()[0];
+      if (!b) throw new Error("No hay backends en este navegador.");
+      return testLlmBackend(b);
+    },
+    open: () => new LlmConfigApp().render(true),
+    plan: async (sceneName, regionName) => {
+      const scene = game.scenes.getName(sceneName) ?? canvas.scene;
+      const toks = scene.tokens.filter((t) => t.getFlag(MOD, "selected") && isAlive(t) && (!regionName || t.getFlag(MOD, "encounter") === regionName));
+      const regions = [...new Set(toks.map((t) => t.getFlag(MOD, "encounter")))];
+      const out = {};
+      for (const r of regions) out[r] = await planRegion(scene, r, toks.filter((t) => t.getFlag(MOD, "encounter") === r));
+      return out;
+    },
+    rotation: (name) => findTokenAnywhere(name)?.getFlag(MOD, "rotation") ?? null,
+    active: llmActive
+  };
+  game.modules.get(MOD).api = {
+    report, exportLog, reset, check, watch, canSee, plan, npc, enc, llm,
+    buildScene, setup, place, torch, door: setDoor, invisible: setInvisible, sense: setSense, next: nextTurn, SETUPS,
+    combat: combatApi?.api ?? null, // v0.7.0
+    // v1.0.0: repetir la migración desde mazmorra-poc-vision (force = true copia aunque ya haya valores nuevos)
+    migrate: (force = false) => migrateWorld(MOD, { force })
+  };
+  // v0.7.0: hooks del cliente del combate (economía de acciones, crítico del daño extra, maestrías con Midi).
+  combatApi?.clientInit(ext.net);
+  // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
+  if (game.user.isGM) Object.assign(globalThis, { poc: game.modules.get(MOD).api, npc, enc, llm });
+  refreshExecutor(true);
+  // v1.0.0: migración desde el módulo de pruebas (una vez) y aviso si sigue activo.
+  legacyActiveWarning(MOD);
+  const clientCopied = migrateClientSettings(MOD);
+  if (clientCopied.length) log(`migración: ajustes de este navegador copiados de ${OLD_ID}: ${clientCopied.join(", ")}`);
+  migrateWorld(MOD).then((r) => {
+    if (!r) return;
+    addEvent({ type: "migration", from: OLD_ID, ...r });
+    ui.notifications.info(`Mazmorras diarias: datos de "${OLD_ID}" migrados (${r.settings.length} ajustes, ${r.scenes} escenas, ${r.tokens} tokens, ${r.actors} actores, ${r.items} objetos). Recarga (F5) todos los navegadores, GM-Servidor incluido.`, { permanent: true });
+  }).catch((err) => { console.error(`${MOD} | migración`, err); ui.notifications.error(`Mazmorras diarias: la migración falló (${err.message}). Detalle en la consola.`); });
+  log(`listo (v${VERSION}). API: game.modules.get('${MOD}').api`);
+});

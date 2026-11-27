@@ -1,0 +1,9 @@
+{
+  "name": "mazmorras-diarias",
+  "private": true,
+  "description": "Módulo de Foundry VTT: mazmorras diarias automáticas para D&D 5e.",
+  "type": "module",
+  "scripts": {
+    "test": "node tests/pure.test.mjs \"$PWD\" && node tests/v100.test.mjs \"$PWD\" && node tests/integration.test.mjs \"$PWD\" > /dev/null && echo 'pruebas de integración: ok'"
+  }
+}

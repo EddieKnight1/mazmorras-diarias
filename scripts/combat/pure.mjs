@@ -1,0 +1,347 @@
+// Combate (v0.7.0): reglas puras, sin Foundry (se prueban en Node).
+//
+// - Economía de acciones de los PJ en combate (reglas 2024): una acción, una acción adicional y una reacción.
+//   La acción de Atacar permite tantos ataques con arma como dé el rasgo Ataque adicional; Oleada de acción da otra
+//   acción; Ligera / Mella (Nick) y Hender (Cleave) dan un ataque más.
+// - Daño extra ligado a un ataque (Hex, Marca del cazador, Castigo… tirados aparte): se aplica solo si el ataque
+//   impactó, y si fue crítico se duplican sus dados.
+// - Maestrías de arma (2024): qué hacer con cada una al impactar o fallar.
+// - Luces: activación por nivel de oscuridad, fuentes de oscuridad y luces en cono.
+// - Fórmulas de daño directo.
+
+/* ======================= Economía de acciones ======================= */
+
+/** Rasgos que dan ataques adicionales con la acción de Atacar (identificador de dnd5e 2024 → ataques totales). */
+export const EXTRA_ATTACK_FEATURES = { "extra-attack": 2, "two-extra-attacks": 3, "three-extra-attacks": 4 };
+export const ACTION_SURGE = "action-surge";
+
+/** Ataques por acción de Atacar a partir de los identificadores de los rasgos del actor. */
+export function attacksPerAction(identifiers = []) {
+  let n = 1;
+  for (const id of identifiers) n = Math.max(n, EXTRA_ATTACK_FEATURES[String(id ?? "").toLowerCase()] ?? 1);
+  return n;
+}
+
+/** Registro vacío de un turno. */
+// v1.0.0: TODAS las claves del registro están aquí. El registro se guarda con setFlag, que fusiona con lo guardado: una
+// clave que faltase aquí (en la 0.7.0, lightExtraUsed) se quedaba pegada del turno anterior y bloqueaba Mella.
+export const freshEconomy = (turnKey) => ({ turnKey, actions: 0, attackAction: false, attacks: 0, bonus: 0, reaction: 0, extraActions: 0,
+  extraAttacks: 0, lightAttack: false, lightExtraUsed: false, cleaveTurn: null, overrides: 0, moveFt: 0, dash: 0, stood: false });
+
+/**
+ * Registro efectivo para el uso que se va a hacer: si el guardado es de otro turno y ahora es el turno del PJ, empieza
+ * de cero (la reacción también se recupera al empezar su turno).
+ */
+export function currentEconomy(saved, { turnKey, isTurn }) {
+  if (!saved) return freshEconomy(isTurn ? turnKey : null);
+  if (isTurn && saved.turnKey !== turnKey) return freshEconomy(turnKey);
+  return { ...freshEconomy(saved.turnKey), ...saved };
+}
+
+/**
+ * Clasifica un uso. use = { activation: "action"|"bonus"|"reaction"|..., isWeaponAttack, isLight, identifier }.
+ * Devuelve el tipo de coste: "action" | "attack" | "bonus" | "reaction" | "free".
+ */
+export function useKind(use) {
+  const a = String(use?.activation ?? "").toLowerCase();
+  if (a === "reaction") return "reaction";
+  if (a === "bonus") return "bonus";
+  if (a === "action") return use?.isWeaponAttack ? "attack" : "action";
+  return "free";
+}
+
+/**
+ * ¿Puede hacer este uso? Pura.
+ * eco: registro actual (currentEconomy). use: ver useKind. opts: { isTurn, attacksPerAction, nick }.
+ * Devuelve { ok, kind, code?, why?, next } (next = registro tras el uso, si se hace).
+ */
+export function economyCheck(eco, use, { isTurn, attacksPerAction: apa = 1, nick = false } = {}) {
+  const kind = useKind(use);
+  const next = { ...eco };
+  const actionsAvail = 1 + (eco.extraActions || 0);
+  const deny = (code, why) => ({ ok: false, kind, code, why, next: null });
+  if (kind === "free") {
+    if (String(use?.identifier ?? "").toLowerCase() === ACTION_SURGE && isTurn) next.extraActions = (eco.extraActions || 0) + 1;
+    return { ok: true, kind, next };
+  }
+  if (kind === "reaction") {
+    if (eco.reaction >= 1) return deny("reaction-used", "ya has usado tu reacción desde el inicio de tu último turno");
+    next.reaction = eco.reaction + 1;
+    return { ok: true, kind, next };
+  }
+  if (!isTurn) return deny("not-turn", "no es tu turno (fuera de tu turno solo puedes usar reacciones)");
+  if (kind === "bonus") {
+    if (eco.bonus >= 1) return deny("bonus-used", "ya has usado tu acción adicional en este turno");
+    next.bonus = eco.bonus + 1;
+    return { ok: true, kind, next };
+  }
+  if (kind === "attack") {
+    const allowed = apa + (eco.extraAttacks || 0);
+    // Dentro de una acción de Atacar ya empezada: ataques hasta el máximo.
+    if (eco.attackAction && eco.attacks < allowed) {
+      next.attacks = eco.attacks + 1;
+      if (use?.isLight) next.lightAttack = true;
+      return { ok: true, kind, next };
+    }
+    // Ataque extra de un arma Ligera tras atacar con otra Ligera: acción adicional (o gratis con Mella, Nick).
+    if (eco.attackAction && use?.isLight && eco.lightAttack && !eco.lightExtraUsed) {
+      if (nick) { next.lightExtraUsed = true; next.attacks = eco.attacks + 1; return { ok: true, kind, next, note: "Mella (Nick): ataque de arma ligera dentro de la acción de Atacar" }; }
+      if (eco.bonus < 1) { next.lightExtraUsed = true; next.bonus = eco.bonus + 1; next.attacks = eco.attacks + 1; return { ok: true, kind, next, note: "ataque con arma ligera: gasta tu acción adicional" }; }
+    }
+    // Nueva acción de Atacar (si queda una acción: la normal u Oleada de acción).
+    if (eco.actions < actionsAvail) {
+      next.actions = eco.actions + 1;
+      next.attackAction = true;
+      // Cada acción de Atacar (la normal y la de Oleada de acción) cuenta sus ataques desde 1.
+      next.attacks = 1;
+      if (use?.isLight) next.lightAttack = true;
+      return { ok: true, kind, next };
+    }
+    const total = allowed + (eco.lightExtraUsed ? 1 : 0);
+    return deny(eco.attackAction ? "attacks-used" : "action-used",
+      eco.attackAction ? `ya has hecho tus ${total} ataque(s) de este turno (${allowed} de la acción de Atacar${eco.lightExtraUsed ? " + 1 de arma ligera" : ""})` : "ya has usado tu acción en este turno");
+  }
+  // kind === "action"
+  if (eco.actions >= actionsAvail) return deny("action-used", "ya has usado tu acción en este turno");
+  next.actions = eco.actions + 1;
+  // Una acción que no es Atacar cierra la acción de Atacar en curso (si la había): los ataques que quedaran se pierden.
+  next.attackAction = false;
+  return { ok: true, kind, next };
+}
+
+/** Texto corto del registro (para el jugador). */
+export function economyText(eco, { attacksPerAction: apa = 1 } = {}) {
+  const acts = 1 + (eco.extraActions || 0);
+  const parts = [`acción ${Math.min(eco.actions, acts)}/${acts}`];
+  if (eco.attackAction) {
+    const extra = eco.lightExtraUsed ? 1 : 0;
+    parts.push(`ataques ${eco.attacks}/${apa + (eco.extraAttacks || 0) + extra}${extra ? " (con el de arma ligera)" : ""}`);
+  }
+  parts.push(`adicional ${eco.bonus}/1`, `reacción ${eco.reaction}/1`);
+  return parts.join(" · ");
+}
+
+/* ======================= Daño extra ligado a un ataque ======================= */
+
+/** Ventana (ms) en la que un daño sin ataque se considera parte del último ataque del PJ contra ese objetivo. */
+export const BONUS_WINDOW_MS = 60000;
+
+/**
+ * Decide qué hacer con un daño que no tiene su propia tirada de ataque.
+ * last = { hit, crit, at, id } del último ataque del PJ a ese objetivo (o null); activityType = tipo de la actividad
+ * del daño ("damage", "utility", "attack", "save", ...). Devuelve { action: "apply"|"ignore"|"direct", crit, why }.
+ */
+export function bonusDamageDecision(last, { now = Date.now(), activityType = null, used = false, windowMs = BONUS_WINDOW_MS } = {}) {
+  if (last && now - last.at <= windowMs) {
+    if (used) return { action: "ignore", why: "ese daño extra ya se aplicó a ese ataque" };
+    if (!last.hit) return { action: "ignore", why: "el ataque al que acompaña falló" };
+    return { action: "apply", crit: !!last.crit, why: `daño extra del ataque ${last.crit ? "crítico " : ""}que impactó` };
+  }
+  if (activityType === "damage") return { action: "direct", crit: false, why: "daño directo (actividad de daño sin ataque reciente)" };
+  return { action: "ignore", why: "sin tirada de ataque previa" };
+}
+
+/** Fórmula de los dados extra de un crítico (los mismos dados otra vez, sin modificadores). dice = [{ number, faces }]. */
+export function critExtraFormula(dice = []) {
+  const parts = dice.filter((d) => Number(d?.number) > 0 && Number(d?.faces) > 0).map((d) => `${Number(d.number)}d${Number(d.faces)}`);
+  return parts.length ? parts.join(" + ") : null;
+}
+
+/* ======================= Daño directo ======================= */
+
+/** Fórmula válida para el daño directo: hasta 4 términos de dados (máx. 20d12) y modificadores enteros. */
+export function validDirectFormula(f) {
+  const s = String(f ?? "").replace(/\s+/g, "").toLowerCase();
+  if (!s || s.length > 40) return null;
+  if (!/^[+-]?(\d{1,2}d\d{1,3}|\d{1,3})([+-](\d{1,2}d\d{1,3}|\d{1,3}))*$/.test(s)) return null;
+  const terms = s.match(/[+-]?[^+-]+/g) ?? [];
+  if (terms.length > 6) return null;
+  let dice = 0;
+  for (const t of terms) {
+    const m = t.match(/(\d{1,2})d(\d{1,3})/);
+    if (!m) continue;
+    const n = Number(m[1]), f2 = Number(m[2]);
+    if (n < 1 || n > 20 || ![4, 6, 8, 10, 12, 20, 100].includes(f2)) return null;
+    dice += 1;
+  }
+  if (dice > 4) return null;
+  return s.replace(/^\+/, "");
+}
+
+/* ======================= Maestrías de arma (2024) ======================= */
+
+export const MASTERIES = ["cleave", "graze", "nick", "push", "sap", "slow", "topple", "vex"];
+export const MASTERY_ES = { cleave: "Hender", graze: "Rozar", nick: "Mella", push: "Empujar", sap: "Debilitar", slow: "Ralentizar", topple: "Derribar", vex: "Hostigar" };
+
+/**
+ * Qué hace una maestría en este ataque. info = { mastery, hit, melee, targetSize (tiny..grg), abilityMod }.
+ * Devuelve { do: "topple"|"sap"|"vex"|"slow"|"push"|"graze"|"cleave"|"nick"|null, why }.
+ */
+export function masteryAction({ mastery, hit, melee = true, targetSize = "med", abilityMod = 0 }) {
+  const m = String(mastery ?? "").toLowerCase();
+  if (!MASTERIES.includes(m)) return { do: null, why: "sin maestría" };
+  if (m === "graze") return hit ? { do: null, why: "Rozar solo al fallar" } : abilityMod > 0 ? { do: "graze", why: `Rozar: ${abilityMod} de daño al fallar` } : { do: null, why: "Rozar: modificador 0" };
+  if (!hit) return { do: null, why: `${MASTERY_ES[m]} solo al impactar` };
+  if (m === "push") {
+    const big = ["huge", "grg"].includes(String(targetSize));
+    return big ? { do: null, why: "Empujar: el objetivo es más grande que Grande" } : { do: "push", why: "Empujar 10 ft" };
+  }
+  if (m === "cleave" && !melee) return { do: null, why: "Hender solo cuerpo a cuerpo" };
+  return { do: m, why: MASTERY_ES[m] };
+}
+
+/** CD de Derribar: 8 + modificador de la característica del ataque + bonificador de competencia. */
+export const toppleDc = (abilityMod, prof) => 8 + (Number(abilityMod) || 0) + (Number(prof) || 0);
+
+/**
+ * Casillas de un empujón de 10 ft (2 casillas) alejándose del atacante: dirección de las 8 posibles más cercana a la
+ * recta atacante → objetivo. from/to = centros en píxeles. Devuelve [{dc, dr}, {dc, dr}] (pasos acumulados).
+ */
+export function pushSteps(from, to, cells = 2) {
+  const dx = to.x - from.x, dy = to.y - from.y;
+  if (!dx && !dy) return [];
+  const ang = Math.atan2(dy, dx);
+  const oct = Math.round(ang / (Math.PI / 4));
+  const DIRS = { 0: [1, 0], 1: [1, 1], 2: [0, 1], 3: [-1, 1], 4: [-1, 0], [-4]: [-1, 0], [-3]: [-1, -1], [-2]: [0, -1], [-1]: [1, -1] };
+  const [sc, sr] = DIRS[oct] ?? [Math.sign(dx), Math.sign(dy)];
+  return Array.from({ length: cells }, (_, i) => ({ dc: sc * (i + 1), dr: sr * (i + 1) }));
+}
+
+/* ======================= Luces ======================= */
+
+/** ¿Está encendida una luz con este nivel de oscuridad de la escena? (config.darkness = { min, max }) */
+export function lightActive(cfg, darkness = 0) {
+  const d = Number(darkness) || 0;
+  const min = Number(cfg?.darkness?.min ?? 0), max = Number(cfg?.darkness?.max ?? 1);
+  return d >= min - 1e-9 && d <= max + 1e-9;
+}
+
+/** ¿Está el punto dentro del cono de una luz? angle (grados, 360 = círculo), rotation (grados, 0 = abajo en Foundry). */
+export function inLightCone(src, point, angle = 360, rotation = 0) {
+  const a = Number(angle);
+  if (!Number.isFinite(a) || a >= 360 || a <= 0) return true;
+  const dx = point.x - src.x, dy = point.y - src.y;
+  if (!dx && !dy) return true;
+  // Foundry: rotación 0 apunta hacia abajo (+y). Ángulo del punto medido igual.
+  const deg = ((Math.atan2(dy, dx) * 180) / Math.PI - 90 + 360) % 360;
+  const rot = ((Number(rotation) || 0) % 360 + 360) % 360;
+  let diff = Math.abs(deg - rot);
+  if (diff > 180) diff = 360 - diff;
+  return diff <= a / 2 + 1e-6;
+}
+
+/* ======================= Puertas (IA) ======================= */
+
+/**
+ * ¿Abre puertas esta criatura? mode: "all" | "smart" | "none". smart: Inteligencia ≥ 5 y no es bestia, cieno ni
+ * planta (las bestias, los cienos y las plantas no manipulan picaportes).
+ */
+export function opensDoors({ int = 10, type = "humanoid" } = {}, mode = "smart") {
+  if (mode === "none") return false;
+  if (mode === "all") return true;
+  return Number(int) >= 5 && !["beast", "ooze", "plant"].includes(String(type ?? "").toLowerCase());
+}
+
+/* ======================= Ajustes de Midi-QOL ======================= */
+
+/**
+ * Valores recomendados de Midi-QOL para este módulo. key: candidatos (rutas dentro de MidiQOL.configSettings()).
+ * ok(v): ¿el valor encaja? Devuelve filas para el informe. Si no se encuentra la clave, estado "desconocido".
+ */
+export const MIDI_RECOMMENDED = [
+  { label: "Comprobar si el ataque impacta (Auto check hits)", keys: ["autoCheckHit"], want: "Check (all see result)", ok: (v) => !!v && v !== "none", need: "Necesario para que Midi pida las reacciones (Escudo, Silvery Barbs) al ser atacado." },
+  { label: "Tirar el daño (Auto roll damage)", keys: ["autoRollDamage"], want: "Attack Hits", ok: (v) => v === "onHit" || v === "always", need: "El daño se tira solo si impacta." },
+  { label: "Aplicar el daño (Auto apply damage)", keys: ["autoApplyDamage"], want: "Yes / Yes + damage card", ok: (v) => !!v && v !== "none" && v !== "no", need: "Si no, el módulo aplica el daño de los hostiles por su cuenta (plan B)." },
+  { label: "Comprobar salvaciones (Auto check saves)", keys: ["autoCheckSaves"], want: "Save - all see result", ok: (v) => !!v && v !== "none", need: "Conjuros de salvación de los PJ y efectos (Expulsar muertos vivientes)." },
+  { label: "Aplicar efectos (Auto apply item effects)", keys: ["autoItemEffects"], want: "Apply effects", ok: (v) => !!v && v !== "off" && v !== "none", need: "Efectos de los ataques (Sombra, Espectro) y de los conjuros." },
+  { label: "Reacciones de los jugadores (Check PLAYER reactions)", keys: ["doReactions"], want: "On", ok: (v) => !!v && v !== "none" && v !== "off", need: "Escudo, Silvery Barbs y demás reacciones al ser atacado." },
+  { label: "Reacciones de los NPC/GM (Check NPC/GM reactions)", keys: ["gmDoReactions"], want: "Off", ok: (v) => !v || v === "none" || v === "off", need: "GM-Servidor está desatendido: un aviso de reacción para el GM bloquearía el turno hasta el plazo." },
+  { label: "Plazo de las reacciones (Reaction check timeout)", keys: ["reactionTimeout"], want: "20–30 s", ok: (v) => Number(v) >= 5 && Number(v) <= 60, need: "El vigilante de la IA se alarga lo que dure este plazo." },
+  { label: "Objetivos que no ves (Targets you can see)", keys: ["optionalRules.targetsYouCanSee", "targetsYouCanSee", "optionalRules.checkVision"], want: "Do not check", ok: (v) => !v || v === "none" || v === false, need: "Decisión 21: un PJ que no se ve está localizado y se le ataca con desventaja; Midi no debe rechazar el ataque." },
+  { label: "Atacantes no vistos/invisibles (Unseen/Invisible attackers)", keys: ["optionalRules.invisAdvantage"], want: "Do not apply", ok: (v) => !v || v === "none", need: "El módulo ya aplica la regla 2024 con los sentidos del actor; los tokens NPC no suelen tener visión configurada y Midi daría ventaja siempre." },
+  { label: "Atacantes escondidos (Hidden attackers)", keys: ["optionalRules.hiddenAdvantage"], want: "Do not apply", ok: (v) => !v || v === "none", need: "El Escondido lo gestiona el módulo (Sigilo, Percepción pasiva)." },
+  { label: "Imponer reacciones (Enforce Reactions)", keys: ["enforceReactions"], want: "Off", ok: (v) => !v || v === "none", need: "La economía de acciones la lleva el módulo; con las dos se pregunta dos veces." },
+  { label: "Imponer acciones adicionales (Enforce Bonus Actions)", keys: ["enforceBonusActions"], want: "Off", ok: (v) => !v || v === "none", need: "La economía de acciones la lleva el módulo." }
+];
+
+const getPath = (obj, path) => path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), obj);
+
+/** Filas del informe: { ajuste, recomendado, actual, estado: "ok"|"revisar"|"desconocido", motivo }. */
+export function midiSettingsRows(cfg) {
+  return MIDI_RECOMMENDED.map((r) => {
+    let found = false, v;
+    for (const k of r.keys) { const x = getPath(cfg ?? {}, k); if (x !== undefined) { found = true; v = x; break; } }
+    const estado = !found ? "desconocido" : r.ok(v) ? "ok" : "revisar";
+    return { ajuste: r.label, recomendado: r.want, actual: found ? (typeof v === "object" ? JSON.stringify(v) : String(v)) : "—", estado, motivo: r.need };
+  });
+}
+
+/* ======================= Modo de ataque automático (v1.0.0) ======================= */
+
+const MELEE_MODES = ["oneHanded", "twoHanded", "offhand"];
+const THROWN_MODES = ["thrown", "thrown-offhand"];
+
+/**
+ * Modo de ataque de un arma de PJ sin la ventana de tirada. Pura.
+ * modes: modos que ofrece la actividad (dnd5e: oneHanded, twoHanded, offhand, thrown, thrown-offhand, ranged…).
+ * current: el que traería la tirada (el último usado). distFt: distancia al objetivo (null si no hay objetivo).
+ * reachFt: alcance cuerpo a cuerpo. rangeFt/longFt: alcance normal/largo al lanzar. lightExtra: es el ataque extra de
+ * arma Ligera (2024: sin modificador de característica al daño → modo "offhand" de dnd5e).
+ * Devuelve { mode, thrown, long, block?, why }.
+ */
+export function attackModeDecision({ modes = [], current = null, distFt = null, reachFt = 5, rangeFt = null, longFt = null, lightExtra = false } = {}) {
+  const has = (m) => modes.includes(m);
+  const melee = modes.filter((m) => MELEE_MODES.includes(m));
+  const thrownModes = modes.filter((m) => THROWN_MODES.includes(m));
+  // Armas sin modos cuerpo a cuerpo/arrojadizo (arcos, ballestas): lo que traiga la tirada.
+  if (!melee.length && !thrownModes.length) return { mode: current, thrown: false, long: false, why: "sin modos que elegir" };
+  const far = distFt !== null && distFt > reachFt + 0.01;
+  if (far && thrownModes.length) {
+    const normal = Number(rangeFt) || 20, long = Number(longFt) || normal;
+    if (distFt > long + 0.01) return { mode: null, thrown: true, long: true, block: true, why: `el objetivo está a ${Math.round(distFt)} ft y el arma se lanza hasta ${long} ft` };
+    const mode = lightExtra && has("thrown-offhand") ? "thrown-offhand" : has("thrown") ? "thrown" : thrownModes[0];
+    return { mode, thrown: true, long: distFt > normal + 0.01, why: distFt > normal + 0.01 ? `lanzada a larga distancia (${Math.round(distFt)} ft > ${normal} ft)` : "lanzada" };
+  }
+  if (far && !thrownModes.length) {
+    // Cuerpo a cuerpo fuera de alcance: se deja (Midi o el GM lo resolverán); el modo, el habitual.
+  }
+  if (lightExtra && has("offhand")) return { mode: "offhand", thrown: false, long: false, why: "ataque extra de arma ligera" };
+  const mode = melee.includes(current) && current !== "offhand" ? current : has("oneHanded") ? "oneHanded" : melee[0] ?? current;
+  return { mode, thrown: false, long: false, why: far ? "fuera de alcance cuerpo a cuerpo" : "cuerpo a cuerpo" };
+}
+
+/** Distancia en pies entre dos fichas (borde a borde, en casillas; 5-5-5 en diagonal). Pura. */
+export function tokenGapFt(a, b, gridSize, gridDistance) {
+  const ax2 = a.x + a.w, ay2 = a.y + a.h, bx2 = b.x + b.w, by2 = b.y + b.h;
+  const gx = Math.max(0, Math.max(b.x - ax2, a.x - bx2)), gy = Math.max(0, Math.max(b.y - ay2, a.y - by2));
+  const cells = Math.round(Math.max(gx, gy) / gridSize);
+  return (cells + 1) * gridDistance;
+}
+
+/* ======================= Desempate de iniciativa (v1.0.0) ======================= */
+
+/** Plan de desempate entre criaturas del mismo actor base y disposición (ver main.mjs, untieSameActor). Pura. */
+export function untiePlan(combatants, rnd = Math.random) {
+  const groups = new Map();
+  for (const c of combatants) {
+    if (c.initiative === null || c.initiative === undefined || c.hasPlayerOwner) continue;
+    const k = `${c.actorId}|${c.disposition}|${c.initiative}`;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(c);
+  }
+  const taken = new Set(combatants.filter((c) => c.initiative !== null && c.initiative !== undefined).map((c) => `${c.actorId}|${c.disposition}|${c.initiative}`));
+  const out = [];
+  for (const g of groups.values()) {
+    if (g.length < 2) continue;
+    const order = g.map((c) => ({ c, r: rnd() })).sort((a, b) => (b.c.dex ?? 0) - (a.c.dex ?? 0) || a.r - b.r).map((x) => x.c);
+    let step = 0;
+    for (const c of order.slice(1)) {
+      let v;
+      do { step++; v = Math.round((Number(c.initiative) - step * 0.01) * 100) / 100; } while (taken.has(`${c.actorId}|${c.disposition}|${v}`));
+      taken.add(`${c.actorId}|${c.disposition}|${v}`);
+      out.push({ _id: c.id, initiative: v, from: c.initiative, name: c.name });
+    }
+  }
+  return out;
+}
+

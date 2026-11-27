@@ -1,0 +1,50 @@
+# Publica una versión al subir una etiqueta vX.Y.Z: pasa las pruebas, rellena module.json (versión y URLs del
+# repositorio) y crea la release con module.json y mazmorras-diarias.zip. Foundry instala desde
+# https://github.com/<owner>/<repo>/releases/latest/download/module.json
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Pruebas
+        run: |
+          node tests/pure.test.mjs "$PWD"
+          node tests/v100.test.mjs "$PWD"
+          node tests/integration.test.mjs "$PWD" > integration.log 2>&1 || { tail -50 integration.log; exit 1; }
+          tail -1 integration.log
+
+      - name: module.json (versión y URLs)
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+        run: node tools/stamp-manifest.mjs "${TAG#v}" "$REPO" "$OWNER" "$TAG"
+
+      - name: Paquete
+        run: |
+          FILES="module.json README.md CHANGELOG.md scripts styles"
+          [ -f LICENSE ] && FILES="$FILES LICENSE"
+          zip -r mazmorras-diarias.zip $FILES -x "*.DS_Store"
+          unzip -l mazmorras-diarias.zip | tail -3
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Mazmorras diarias ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: |
+            module.json
+            mazmorras-diarias.zip

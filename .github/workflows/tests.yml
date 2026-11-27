@@ -1,0 +1,19 @@
+# Pruebas en Node (Foundry simulado) en cada push y pull request.
+name: Pruebas
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node tests/pure.test.mjs "$PWD"
+      - run: node tests/v100.test.mjs "$PWD"
+      - run: node tests/integration.test.mjs "$PWD" > integration.log 2>&1 || { tail -50 integration.log; exit 1; }

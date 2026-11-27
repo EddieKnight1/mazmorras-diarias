@@ -1,0 +1,471 @@
+// Integración de la v0.7.0 con Foundry simulado (node tests/integration.test.mjs <ruta del módulo>).
+import assert from "node:assert/strict";
+import * as F from "./foundry-stub.mjs";
+const root = process.argv[2];
+globalThis.__MAZMORRA_TEST__ = true;
+await import(`${root}/scripts/main.mjs`);
+Hooks.callAll("init");
+F.setSetting("executorUser", "gm1");
+Hooks.callAll("ready");
+const M = globalThis.__mazmorra;
+const MOD = "mazmorras-diarias";
+let n = 0, fail = 0;
+const t = async (name, fn) => { n++; try { await fn(); console.log(`ok   ${name}`); } catch (e) { fail++; console.log(`FAIL ${name}\n     ${e.stack?.split("\n").slice(0, 3).join("\n     ")}`); } };
+
+await t("C1 carga: ajustes nuevos registrados y API de combate", async () => {
+  assert.equal(game.settings.get(MOD, "midiMode"), "auto");
+  assert.equal(game.settings.get(MOD, "economyMode"), "soft");
+  assert.ok(game.modules.get(MOD).api.combat);
+  assert.ok(game.modules.get(MOD).api.dungeon);
+  assert.throws(() => game.settings.get(MOD, "midiIntegration"));
+});
+
+await t("C2 sin Midi: useMidi falso; informe dice no instalado", async () => {
+  assert.equal(M.getCombatApi().useMidi(), false);
+  const rows = game.modules.get(MOD).api.combat.midiReport();
+  assert.equal(rows[0].actual, "no instalado");
+});
+
+// ---------- luces ----------
+await t("L1 luz fuera de su rango de oscuridad no ilumina", async () => {
+  const s = F.mkScene({ darkness: 0.2, lights: [{ x: 500, y: 500, config: { dim: 30, bright: 10, darkness: { min: 0.5, max: 1 } } }] });
+  assert.equal(M.isLit(s, { x: 550, y: 550 }).lit, false);
+  s.environment.darknessLevel = 0.8;
+  assert.equal(M.isLit(s, { x: 550, y: 550 }).lit, true);
+});
+await t("L2 oscuridad mágica anula la luz global", async () => {
+  const s = F.mkScene({ global: true, lights: [{ x: 500, y: 500, config: { dim: 10, negative: true } }] });
+  assert.equal(M.isLit(s, { x: 520, y: 520 }).lit, false);
+  assert.equal(M.isLit(s, { x: 1500, y: 1500 }).lit, true);
+});
+await t("L3 luz en cono", async () => {
+  const s = F.mkScene({ lights: [{ x: 500, y: 500, rotation: 0, config: { dim: 30, angle: 60, darkness: { min: 0, max: 1 } } }] });
+  assert.equal(M.isLit(s, { x: 500, y: 700 }).lit, true);
+  assert.equal(M.isLit(s, { x: 500, y: 300 }).lit, false);
+});
+
+// ---------- puertas y acercarse ----------
+const corridor = () => {
+  // pasillo horizontal fila 5 con puerta cerrada en x=600 (entre columnas 5 y 6)
+  const walls = [{ c: [0, 500, 2000, 500] }, { c: [0, 600, 2000, 600] }, { c: [0, 500, 0, 600] }, { c: [2000, 500, 2000, 600] }, { c: [600, 500, 600, 600], door: 1, ds: 0 }];
+  return F.mkScene({ walls });
+};
+await t("P1 puerta en el camino: doorsOnPath la encuentra; sin puertas hay camino", async () => {
+  const s = corridor();
+  const g = M.gridInfo(s);
+  const doors = M.closedDoors(s, null);
+  assert.equal(doors.length, 1);
+  const cells = [{ c: 3, r: 5 }, { c: 4, r: 5 }, { c: 5, r: 5 }, { c: 6, r: 5 }, { c: 7, r: 5 }];
+  const on = M.doorsOnPath(s, g, cells, doors);
+  assert.equal(on.length, 1); assert.equal(on[0].i, 3);
+  assert.equal(M.moveWallsNoDoors(s, null).length, 4);
+});
+await t("P2 acercarse: casilla más cercana alcanzable", async () => {
+  const s = corridor();
+  const g = M.gridInfo(s);
+  const pc = F.mkToken(s, F.mkActor({ name: "PJ", type: "character", owner: true }), { c: 12, r: 5, disposition: 1 });
+  const occ = { blockPass: new Set(), blockEnd: new Set() };
+  const walls = s.walls.contents; // con la puerta cerrada
+  const ap = M.approachPath(s, g, { c: 2, r: 5 }, pc, occ, walls, 30);
+  assert.ok(ap); assert.equal(ap.cells.at(-1).c, 5, "se queda junto a la puerta");
+  const ap2 = M.approachPath(s, g, { c: 2, r: 5 }, pc, occ, M.moveWallsNoDoors(s, null), 30);
+  assert.ok(ap2.cells.at(-1).c > 5);
+});
+await t("P3 mapa: avisos de niveles, luces apagadas y puertas", async () => {
+  const s = corridor();
+  s.levels = new F.Coll([{ id: "l1" }, { id: "l2" }]);
+  s.lights = new F.Coll([{ id: "x", hidden: false, config: { dim: 10, darkness: { min: 0.5, max: 1 } } }]);
+  const w = M.mapWarnings(s);
+  assert.ok(w.some((x) => /2 niveles/.test(x)));
+  assert.ok(w.some((x) => /luz\(ces\) apagadas/.test(x)));
+  assert.ok(w.some((x) => /puerta/.test(x)));
+});
+
+// ---------- IA con Midi simulado ----------
+function midiSetup(behaviour) {
+  game.modules.set("midi-qol", { id: "midi-qol", active: true, version: "14.7.1" });
+  globalThis.MidiQOL = {
+    configSettings: () => ({ reactionTimeout: 1 }),
+    completeActivityUse: behaviour
+  };
+}
+function fightScene() {
+  const s = F.mkScene({ global: true });
+  const pcA = F.mkActor({ name: "Eddie", type: "character", owner: true, hp: 20, max: 20, ac: 15 });
+  const npcA = F.mkActor({ name: "Sombra", hp: 16, max: 16 });
+  const pc = F.mkToken(s, pcA, { c: 5, r: 5, disposition: 1 });
+  const npc = F.mkToken(s, npcA, { c: 6, r: 5 });
+  const item = { id: "i1", name: "Draining Swipe", uuid: "Item.i1", img: "a.png", effects: new F.Coll(), flags: { babele: { originalPayload: { system: { description: { value: "Hit: necrotic damage, and the target's Strength score decreases by 1d4." } } } } },
+    system: { description: { value: "" }, activities: new F.Coll() } };
+  const activity = { id: "act1", uuid: "Item.i1.Activity.act1", name: "Draining Swipe", type: "attack", item, effects: [], attack: { type: { value: "melee", classification: "weapon" } },
+    rollAttack: async () => [{ total: 18, isCritical: false, isFumble: false, formula: "1d20+4", d20: { total: 14 } }],
+    rollDamage: async () => [{ total: 5, options: { type: "necrotic" }, formula: "2d4+1" }] };
+  item.system.activities.set(activity.id, activity);
+  return { s, pc, npc, activity, pcA };
+}
+
+await t("A1 con Midi: el ataque lo resuelve Midi (impacto, daño aplicado por Midi) y se aplican los drenajes del texto", async () => {
+  const { s, pc, npc, activity, pcA } = fightScene();
+  let called = null;
+  midiSetup(async (act, usage) => {
+    called = usage;
+    Hooks.callAll("midi-qol.preItemRoll", { activity: act });
+    pcA.system.attributes.hp.value -= 6; // Midi aplica el daño
+    return { id: "wf1", hitTargets: new Set([pc]), isCritical: false, attackTotal: 17, damageTotal: 6, damageList: [], damageRolls: [], saves: new Set(), failedSaves: new Set() };
+  });
+  F.queueRolls(2); // 1d4 de Fuerza
+  const res = await M.doAttack(s, npc, pc, { activity, label: "x", name: "Draining Swipe", mode: "melee" });
+  assert.equal(res, "impacta");
+  assert.deepEqual(called.midiOptions.targetUuids, [pc.uuid]);
+  assert.equal(pcA.system.attributes.hp.value, 14);
+  assert.equal(pcA.applied.length, 0, "el módulo no aplica daño (ya lo hizo Midi)");
+  const eff = pcA.effects.contents.find((e) => e.flags?.[MOD]?.rider === "strength-drain");
+  assert.ok(eff, "drenaje de Fuerza aplicado"); assert.equal(eff.changes[0].value, "-2");
+});
+
+await t("A2 con Midi que no aplica el daño: lo aplica el módulo", async () => {
+  const { s, pc, npc, activity, pcA } = fightScene();
+  midiSetup(async (act) => { Hooks.callAll("midi-qol.preItemRoll", { activity: act }); return { hitTargets: new Set([pc]), isCritical: true, attackTotal: 25, damageTotal: 8, damageList: [], damageRolls: [{ total: 8, options: { type: "necrotic" } }], saves: new Set(), failedSaves: new Set() }; });
+  F.queueRolls(1);
+  const res = await M.doAttack(s, npc, pc, { activity, label: "x", name: "Draining Swipe", mode: "melee" });
+  assert.equal(res, "critico");
+  assert.equal(pcA.applied.length, 1);
+  assert.equal(pcA.system.attributes.hp.value, 12);
+});
+
+await t("A3 Midi no arranca: plan B (rollAttack/rollDamage del módulo)", async () => {
+  const { s, pc, npc, activity, pcA } = fightScene();
+  midiSetup(async () => undefined);
+  F.queueRolls(1);
+  const res = await M.doAttack(s, npc, pc, { activity, label: "x", name: "Draining Swipe", mode: "melee" });
+  assert.equal(res, "impacta");
+  assert.equal(pcA.system.attributes.hp.value, 15);
+});
+
+await t("A4 Debilitar (Sap) da desventaja al siguiente ataque del hostil y se gasta", async () => {
+  const { s, pc, npc, activity } = fightScene();
+  midiSetup(async () => undefined);
+  let cfgSeen = null;
+  activity.rollAttack = async (cfg) => { cfgSeen = cfg; return [{ total: 3, isCritical: false, isFumble: false, formula: "1d20" }]; };
+  await npc.setFlag(MOD, "sap", { by: pc.id, round: 1 });
+  const res = await M.doAttack(s, npc, pc, { activity, label: "x", name: "Garra", mode: "melee" });
+  assert.equal(res, "falla");
+  assert.equal(cfgSeen.disadvantage, true);
+  assert.equal(npc.getFlag(MOD, "sap"), undefined);
+});
+
+// ---------- vigilante ----------
+await t("W1 extendAiDeadline alarga el plazo vigente", async () => {
+  M.state.aiDeadline.set("c1", { key: "k", deadline: Date.now() + 1000 });
+  M.extendAiDeadline("c1", 60000);
+  assert.ok(M.state.aiDeadline.get("c1").deadline > Date.now() + 50000);
+  M.state.aiDeadline.delete("c1");
+});
+
+// ---------- jugadores, plan B ----------
+function pcFight() {
+  delete globalThis.MidiQOL; game.modules.delete("midi-qol");
+  const s = F.mkScene({ global: true });
+  const pcA = F.mkActor({ name: "Bruja", type: "character", owner: true });
+  const npcA = F.mkActor({ name: "Orco", hp: 30, max: 30, ac: 12 });
+  const pc = F.mkToken(s, pcA, { c: 5, r: 5, disposition: 1 });
+  const npc = F.mkToken(s, npcA, { c: 6, r: 5 });
+  const combat = { id: F.nid("c"), started: true, round: 1, combatants: new F.Coll([{ id: "cb1", tokenId: pc.id }, { id: "cb2", tokenId: npc.id }]), getFlag: (m, k) => (k === "encounter" ? true : undefined), _source: { scene: s.id } };
+  game.combats.set(combat.id, combat);
+  return { s, pcA, npcA, pc, npc, combat };
+}
+const atkMsg = (pcA, s, pc, npc, { total, crit = false, act = "Item.w.Activity.a1" }) => ({ id: F.nid("m"), speaker: { scene: s.id, token: pc.id, actor: pcA.id }, speakerActor: pcA,
+  flags: { dnd5e: { roll: { type: "attack" }, activity: { uuid: act, type: "attack" }, targets: [{ uuid: npc.actor.uuid, name: npc.name, ac: 12 }] } },
+  rolls: [{ total, isCritical: crit, isFumble: false, formula: "1d20+5", options: {} }] });
+const dmgMsg = (pcA, s, pc, npc, { total, act, type = "utility", crit = false }) => ({ id: F.nid("m"), speaker: { scene: s.id, token: pc.id, actor: pcA.id }, speakerActor: pcA,
+  flags: { dnd5e: { roll: { type: "damage" }, activity: { uuid: act, type }, targets: [{ uuid: npc.actor.uuid, name: npc.name }] } },
+  rolls: [{ total, isCritical: crit, formula: "1d6", dice: [{ number: 1, faces: 6 }], options: { type: "necrotic" } }] });
+
+await t("H1 Hex tras un crítico: se aplica y se duplican sus dados", async () => {
+  const { s, pcA, npcA, pc, npc } = pcFight();
+  await M.onPcRollMessage(atkMsg(pcA, s, pc, npc, { total: 25, crit: true }));
+  F.queueRolls(4); // dados extra del crítico
+  await M.onPcRollMessage(dmgMsg(pcA, s, pc, npc, { total: 3, act: "Item.hex.Activity.h1" }));
+  assert.equal(npcA.system.attributes.hp.value, 30 - 3 - 4);
+});
+await t("H2 Hex tras un fallo: no se aplica", async () => {
+  const { s, pcA, npcA, pc, npc } = pcFight();
+  await M.onPcRollMessage(atkMsg(pcA, s, pc, npc, { total: 5 }));
+  await M.onPcRollMessage(dmgMsg(pcA, s, pc, npc, { total: 3, act: "Item.hex.Activity.h1" }));
+  assert.equal(npcA.system.attributes.hp.value, 30);
+});
+await t("H3 Hex dos veces para el mismo ataque: solo una", async () => {
+  const { s, pcA, npcA, pc, npc } = pcFight();
+  await M.onPcRollMessage(atkMsg(pcA, s, pc, npc, { total: 20 }));
+  await M.onPcRollMessage(dmgMsg(pcA, s, pc, npc, { total: 3, act: "Item.hex.Activity.h1" }));
+  await M.onPcRollMessage(dmgMsg(pcA, s, pc, npc, { total: 3, act: "Item.hex.Activity.h1" }));
+  assert.equal(npcA.system.attributes.hp.value, 27);
+});
+await t("H4 actividad de solo daño sin ataque (Booming Blade al moverse): daño directo", async () => {
+  const { s, pcA, npcA, pc, npc } = pcFight();
+  await M.onPcRollMessage(dmgMsg(pcA, s, pc, npc, { total: 7, act: "Item.bb.Activity.d2", type: "damage" }));
+  assert.equal(npcA.system.attributes.hp.value, 23);
+});
+await t("H5 con Midi activo, el módulo no aplica el daño de los jugadores", async () => {
+  const { s, pcA, npcA, pc, npc } = pcFight();
+  game.modules.set("midi-qol", { id: "midi-qol", active: true, version: "14.7.1" }); globalThis.MidiQOL = { completeActivityUse: async () => undefined };
+  await M.onPcRollMessage(atkMsg(pcA, s, pc, npc, { total: 20, act: "Item.w.Activity.a9" }));
+  await M.onPcRollMessage(dmgMsg(pcA, s, pc, npc, { total: 9, act: "Item.w.Activity.a9", type: "attack" }));
+  assert.equal(npcA.system.attributes.hp.value, 30);
+  delete globalThis.MidiQOL; game.modules.delete("midi-qol");
+});
+await t("H6 curación a un aliado la aplica el ejecutor; la propia no", async () => {
+  const { s, pcA } = pcFight();
+  const ally = F.mkActor({ name: "Aliado", type: "character", owner: false, hp: 5, max: 20 });
+  const self = pcA; self.system.attributes.hp.value = 5;
+  const msg = { id: F.nid("m"), author: F.players[0], speaker: { scene: s.id, actor: pcA.id }, speakerActor: pcA,
+    flags: { dnd5e: { roll: { type: "damage" }, activity: { uuid: "Item.pot.Activity.p", type: "heal" }, targets: [{ uuid: ally.uuid, name: ally.name }, { uuid: self.uuid, name: self.name }] } },
+    rolls: [{ total: 7, options: { type: "healing" }, formula: "2d4+2" }] };
+  await M.onPcRollMessage(msg);
+  assert.equal(ally.system.attributes.hp.value, 12);
+  assert.equal(self.system.attributes.hp.value, 5);
+});
+
+// ---------- salvación sin daño (Expulsar muertos vivientes) ----------
+await t("S1 salvación sin daño: el hostil que falla recibe los efectos de la actividad", async () => {
+  const { s, pcA, npcA, pc, npc } = pcFight();
+  const eff = { id: "ef1", name: "Expulsado", transfer: false, toObject() { return { _id: "ef1", name: "Expulsado", statuses: ["frightened", "incapacitated"] }; } };
+  const item = { name: "Turn Undead", uuid: "Item.tu", effects: new F.Coll([eff]) };
+  const act = { id: "tu1", uuid: "Item.tu.Activity.tu1", type: "save", item, save: { ability: new Set(["wis"]), dc: { value: 13 } }, damage: { parts: [] }, effects: [{ _id: "ef1" }] };
+  F.uuids.set(act.uuid, act);
+  globalThis.__saveTotal = 4;
+  await M.onPcSaveUsage({ id: F.nid("m"), type: "usage", speakerActor: pcA, speaker: { actor: pcA.id }, flags: { dnd5e: { messageType: "usage", activity: { uuid: act.uuid, type: "save" }, targets: [{ uuid: npcA.uuid, name: npcA.name }] } } });
+  const got = npcA.effects.contents.find((e) => e.name === "Expulsado");
+  assert.ok(got, "efecto aplicado");
+  globalThis.__saveTotal = 20;
+  const npc2A = F.mkActor({ name: "Zombi 2" }); F.mkToken(s, npc2A, { c: 7, r: 5 });
+  // segundo, salva: sin efecto
+});
+
+// ---------- economía (cliente) ----------
+await t("K1 economía: segundo ataque sin Ataque adicional pide confirmación y se bloquea", async () => {
+  const { s, pcA, pc, combat } = pcFight();
+  game.user = F.players[0];
+  combat.combatant = combat.combatants.get("cb1");
+  combat.combatants.get("cb1").actor = pcA;
+  combat.combatants.get("cb1").name = pcA.name;
+  combat.combatants.get("cb1").flags = {};
+  combat.combatants.get("cb1").getFlag = function (m, k) { return this.flags?.[m]?.[k]; };
+  combat.combatants.get("cb1").setFlag = async function (m, k, v) { (this.flags[m] ??= {})[k] = v; };
+  const weapon = { name: "Espada", type: "weapon", system: { properties: new Set() }, flags: {}, actor: pcA };
+  const act = { uuid: "Item.sw.Activity.1", type: "attack", item: weapon, actor: pcA, activation: { type: "action" }, attack: { type: { classification: "weapon", value: "melee" } }, use() {} };
+  assert.notEqual(Hooks.call("dnd5e.preUseActivity", act), false, "primer ataque permitido");
+  Hooks.callAll("dnd5e.postUseActivity", act);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(combat.combatants.get("cb1").flags[MOD].economy.attacks, 1);
+  globalThis.__confirm = false;
+  assert.equal(Hooks.call("dnd5e.preUseActivity", act), false, "segundo ataque bloqueado (pregunta)");
+  game.user = F.gmUser;
+});
+
+
+
+await t("N0 turno de IA sin obstáculos (regresión): avanza y ataca como antes", async () => {
+  const s = F.mkScene({ global: true });
+  const pcA = F.mkActor({ name: "Eddie", type: "character", owner: true, hp: 20, max: 20, ac: 10 });
+  const npcA = F.mkActor({ name: "Bandido" });
+  const act = { id: "a1", uuid: "Item.sc3.Activity.a1", name: "Cimitarra", type: "attack", attack: { type: { value: "melee" } }, effects: [], _source: { attack: { type: { value: "melee" } } },
+    getDamageConfig: () => ({ rolls: [] }), rollAttack: async () => [{ total: 15, isCritical: false, isFumble: false }], rollDamage: async () => [{ total: 3, options: { type: "slashing" } }] };
+  const item = { id: "sc3", name: "Cimitarra", type: "weapon", uuid: "Item.sc3", effects: new F.Coll(), flags: {}, system: { activities: new F.Coll([act]), range: { reach: 5 }, properties: new Set(), description: { value: "" } } };
+  act.item = item; npcA.items = new F.Coll([item]);
+  const pc = F.mkToken(s, pcA, { c: 8, r: 5, disposition: 1 });
+  const npc = F.mkToken(s, npcA, { c: 4, r: 5 });
+  const cbs = [{ id: "p", tokenId: pc.id, token: pc, actor: pcA, name: "Eddie", hasPlayerOwner: true }, { id: "n", tokenId: npc.id, token: npc, actor: npcA, name: "Bandido", hidden: false, defeated: false }];
+  const combat = { id: F.nid("c"), started: true, round: 1, combatants: new F.Coll(cbs), flags: { [MOD]: { encounter: true } }, _source: { scene: s.id }, scene: s, getFlag(m, k) { return this.flags?.[m]?.[k]; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; } };
+  combat.combatant = combat.combatants.get("n");
+  game.combats.set(combat.id, combat);
+  const res = await M.npcTurn(combat, combat.combatant, `${combat.id}:1:n`);
+  assert.equal(npc.x, 700); assert.equal(res, "impacta"); assert.equal(pcA.system.attributes.hp.value, 17);
+  game.combats.delete(combat.id);
+});
+
+
+await t("U1 usos: detecta un rasgo con usos que ninguna actividad gasta y lo arregla", async () => {
+  const updates = [];
+  const feat = { id: "f1", name: "Segundo aliento", type: "feat", flags: {}, system: { uses: { max: 2, spent: 0 }, activities: new F.Coll([{ id: "x1", name: "Usar", activation: { type: "bonus" }, consumption: { targets: [] }, uses: { max: 0 } }]) },
+    async update(u) { updates.push(u); } };
+  const a = F.mkActor({ name: "Guerrera", type: "character", owner: true, items: [feat] });
+  const rows = game.modules.get(MOD).api.combat.usesAudit("Guerrera");
+  assert.equal(rows.length, 1); assert.match(rows[0].problema, /ninguna actividad gasta/);
+  const fixed = await game.modules.get(MOD).api.combat.usesFix("Guerrera");
+  assert.equal(fixed[0].objeto, "Segundo aliento");
+  assert.equal(updates[0]["system.activities.x1.consumption.targets"][0].type, "itemUses");
+});
+
+
+await t("MA1 maestría Derribar (plan B): el hostil falla la salvación de Con y queda derribado; Hostigar da ventaja", async () => {
+  const { s, pcA, npcA, pc, npc } = pcFight();
+  pcA.system.traits.weaponProf = { mastery: { value: new Set(["maul", "shortsword"]) } };
+  const maul = { id: "maul", name: "Mazo", type: "weapon", uuid: "Item.maul", flags: {}, system: { mastery: "topple", type: { baseItem: "maul" }, properties: new Set() } };
+  const act = { id: "m1", uuid: "Item.maul.Activity.m1", type: "attack", item: maul, attack: { type: { value: "melee", classification: "weapon" } }, ability: "str" };
+  F.uuids.set(act.uuid, act);
+  globalThis.__saveTotal = 3;
+  await M.onPcRollMessage(atkMsg(pcA, s, pc, npc, { total: 20, act: act.uuid }));
+  assert.ok(npcA.statuses.has("prone"), "derribado");
+  const ss = { id: "ss", name: "Espada corta", type: "weapon", uuid: "Item.ss", flags: {}, system: { mastery: "vex", type: { baseItem: "shortsword" }, properties: new Set(["lgt"]) } };
+  const act2 = { id: "v1", uuid: "Item.ss.Activity.v1", type: "attack", item: ss, attack: { type: { value: "melee", classification: "weapon" } }, ability: "dex" };
+  F.uuids.set(act2.uuid, act2);
+  await M.onPcRollMessage(atkMsg(pcA, s, pc, npc, { total: 20, act: act2.uuid }));
+  assert.equal(pc.getFlag(MOD, "vex")?.target, npc.id, "Hostigar anotado");
+  await M.onPcRollMessage(atkMsg(pcA, s, pc, npc, { total: 2, act: "Item.w.Activity.a1" }));
+  assert.equal(pc.getFlag(MOD, "vex"), undefined, "Hostigar gastado en el siguiente ataque");
+});
+
+// ---------- turno completo de la IA con una puerta cerrada ----------
+await t("N1 turno de IA: puerta cerrada entre el hostil y el PJ → la abre, avanza y ataca", async () => {
+  delete globalThis.MidiQOL; game.modules.delete("midi-qol");
+  const walls = [{ c: [0, 500, 2000, 500] }, { c: [0, 600, 2000, 600] }, { c: [0, 500, 0, 600] }, { c: [2000, 500, 2000, 600] }, { c: [600, 500, 600, 600], door: 1, ds: 0 }];
+  const s = F.mkScene({ walls, global: true });
+  const pcA = F.mkActor({ name: "Eddie", type: "character", owner: true, hp: 20, max: 20, ac: 10 });
+  const npcA = F.mkActor({ name: "Bandido", hp: 11, max: 11, int: 10 });
+  const act = { id: "a1", uuid: "Item.sc.Activity.a1", name: "Cimitarra", type: "attack", attack: { type: { value: "melee", classification: "weapon" } }, effects: [], _source: { attack: { type: { value: "melee" } } },
+    getDamageConfig: () => ({ rolls: [] }), rollAttack: async () => [{ total: 15, isCritical: false, isFumble: false, formula: "1d20+3" }], rollDamage: async () => [{ total: 4, options: { type: "slashing" }, formula: "1d6+1" }] };
+  const item = { id: "sc", name: "Cimitarra", type: "weapon", uuid: "Item.sc", effects: new F.Coll(), flags: {}, system: { activities: new F.Coll([act]), range: { reach: 5 }, properties: new Set(), description: { value: "" } } };
+  act.item = item;
+  npcA.items = new F.Coll([item]);
+  const pc = F.mkToken(s, pcA, { c: 8, r: 5, disposition: 1 });
+  const npc = F.mkToken(s, npcA, { c: 4, r: 5 });
+  const cbs = [{ id: "cbP", tokenId: pc.id, token: pc, actor: pcA, name: pcA.name, hasPlayerOwner: true }, { id: "cbN", tokenId: npc.id, token: npc, actor: npcA, name: npcA.name, hasPlayerOwner: false, defeated: false, hidden: false }];
+  const combat = { id: F.nid("c"), started: true, round: 1, combatants: new F.Coll(cbs), flags: { [MOD]: { encounter: true } }, _source: { scene: s.id }, scene: s,
+    getFlag(m, k) { return this.flags?.[m]?.[k]; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; } };
+  combat.combatant = combat.combatants.get("cbN");
+  game.combats.set(combat.id, combat);
+  const key = `${combat.id}:1:cbN`;
+  const res = await M.npcTurn(combat, combat.combatant, key);
+  const door = s.walls.contents.find((w) => w.door === 1);
+  assert.equal(door.ds, 1, "puerta abierta");
+  assert.ok(npc.x >= 700, `avanza más allá de la puerta (x=${npc.x})`);
+  assert.match(String(res), /impacta|critico|falla/);
+  assert.equal(pcA.system.attributes.hp.value, 16);
+  game.combats.delete(combat.id);
+});
+
+await t("N2 turno de IA: casillas de ataque ocupadas por aliados → se acerca en vez de esperar", async () => {
+  const s = F.mkScene({ global: true, walls: [{ c: [0, 500, 2000, 500] }, { c: [0, 600, 2000, 600] }, { c: [0, 500, 0, 600] }, { c: [2000, 500, 2000, 600] }] });
+  const pcA = F.mkActor({ name: "Eddie", type: "character", owner: true, hp: 20, max: 20, ac: 10 });
+  const pc = F.mkToken(s, pcA, { c: 12, r: 5, disposition: 1 });
+  const mates = [11, 13].map((c) => F.mkToken(s, F.mkActor({ name: `Aliado ${c}` }), { c, r: 5 }));
+  const npcA = F.mkActor({ name: "Bandido" });
+  const act = { id: "a1", uuid: "Item.sc2.Activity.a1", name: "Cimitarra", type: "attack", attack: { type: { value: "melee" } }, effects: [], _source: { attack: { type: { value: "melee" } } },
+    getDamageConfig: () => ({ rolls: [] }), rollAttack: async () => [{ total: 1, isFumble: true }], rollDamage: async () => [] };
+  const item = { id: "sc2", name: "Cimitarra", type: "weapon", uuid: "Item.sc2", effects: new F.Coll(), flags: {}, system: { activities: new F.Coll([act]), range: { reach: 5 }, properties: new Set(), description: { value: "" } } };
+  act.item = item; npcA.items = new F.Coll([item]);
+  const npc = F.mkToken(s, npcA, { c: 2, r: 5 });
+  const cbs = [{ id: "p", tokenId: pc.id, token: pc, actor: pcA, name: "Eddie", hasPlayerOwner: true }, { id: "n", tokenId: npc.id, token: npc, actor: npcA, name: "Bandido", hidden: false, defeated: false }];
+  const combat = { id: F.nid("c"), started: true, round: 1, combatants: new F.Coll(cbs), flags: { [MOD]: { encounter: true } }, _source: { scene: s.id }, scene: s, getFlag(m, k) { return this.flags?.[m]?.[k]; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; } };
+  combat.combatant = combat.combatants.get("n");
+  game.combats.set(combat.id, combat);
+  const res = await M.npcTurn(combat, combat.combatant, `${combat.id}:1:n`);
+  assert.ok(npc.x > 200, `se ha movido (x=${npc.x}, resultado ${res})`);
+  assert.match(String(res), /acerca/);
+  game.combats.delete(combat.id);
+});
+
+
+// ---------- v1.0.0 ----------
+const ownCbt = (combat, pcA) => {
+  const c = combat.combatants.get("cb1");
+  Object.assign(c, { actor: pcA, name: pcA.name, flags: {} });
+  c.getFlag = function (m, k) { return this.flags?.[m]?.[k]; };
+  c.setFlag = async function (m, k, v) { (this.flags[m] ??= {})[k] = v; };
+  combat.combatant = c;
+  return c;
+};
+
+await t("MV1 movimiento: 35 ft con velocidad 30 → en «Bloquear» no deja; en «Avisar» deja, suma y avisa", async () => {
+  const { pcA, pc, combat } = pcFight();
+  const cbt = ownCbt(combat, pcA);
+  game.user = F.players[0];
+  await game.settings.set(MOD, "movementMode", "strict");
+  assert.equal(Hooks.call("preUpdateToken", pc, { x: pc.x + 700 }, {}), false, "bloqueado");
+  await game.settings.set(MOD, "movementMode", "soft");
+  const before = F.chat.length;
+  assert.notEqual(Hooks.call("preUpdateToken", pc, { x: pc.x + 700 }, {}), false, "en avisar deja moverse");
+  Hooks.callAll("updateToken", pc, { x: pc.x + 700 }, {}, game.user.id);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(cbt.flags[MOD].economy.moveFt, 35);
+  assert.ok(F.chat.slice(before).some((m) => /más de su velocidad/.test(m.content ?? "")), "nota en el chat");
+  game.user = F.gmUser;
+  game.combats.delete(combat.id);
+});
+
+await t("MV2 movimiento: 25 ft caben; teletransporte no cuenta; correr duplica", async () => {
+  const { pcA, pc, combat } = pcFight();
+  const cbt = ownCbt(combat, pcA);
+  game.user = F.players[0];
+  pcA.isOwner = true;
+  game.user.character = pcA;
+  await game.settings.set(MOD, "movementMode", "strict");
+  assert.notEqual(Hooks.call("preUpdateToken", pc, { x: pc.x + 500 }, {}), false);
+  Hooks.callAll("updateToken", pc, { x: pc.x + 500 }, {}, game.user.id);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(cbt.flags[MOD].economy.moveFt, 25);
+  const tp = { movement: { [pc.id]: { waypoints: [{ x: pc.x + 1500, y: pc.y, action: "teleport" }] } } };
+  assert.notEqual(Hooks.call("preUpdateToken", pc, { x: pc.x + 1500 }, tp), false, "teletransporte libre");
+  assert.equal(Hooks.call("preUpdateToken", pc, { x: pc.x + 300 }, {}), false, "25 + 15 > 30");
+  const txt = await game.modules.get(MOD).api.combat.dash("action");
+  assert.match(String(txt), /corre/);
+  assert.notEqual(Hooks.call("preUpdateToken", pc, { x: pc.x + 300 }, {}), false, "corriendo: 25 + 15 ≤ 60");
+  await game.settings.set(MOD, "movementMode", "soft");
+  delete game.user.character;
+  game.user = F.gmUser;
+  game.combats.delete(combat.id);
+});
+
+await t("MIG1 migración desde mazmorra-poc-vision: ajustes de mundo y flags de escenas, tokens, actores y objetos", async () => {
+  game.user = F.gmUser;
+  const OLD = "mazmorra-poc-vision";
+  game.settings.storage = new Map([["world", new F.Coll([
+    { id: "s1", key: `${OLD}.dgMaxRunning`, value: "7" },
+    { id: "s2", key: `${OLD}.dgTemplateFolder`, value: JSON.stringify("Mis/Plantillas") },
+    { id: "s3", key: `${OLD}.events`, value: "[]" },
+    { id: "s4", key: `${OLD}.ajusteQueYaNoExiste`, value: "1" }
+  ])]]);
+  const sc = F.mkScene({ name: "Plantilla vieja" });
+  sc.flags[OLD] = { tpl: true }; delete sc.flags[MOD];
+  sc.update = async function (u) { for (const [k, v] of Object.entries(u)) { const ks = k.split("."); let o = this; for (const x of ks.slice(0, -1)) o = o[x] ??= {}; o[ks.at(-1)] = v; } };
+  const a = F.mkActor({ name: "PJ viejo", type: "character" });
+  const tok = F.mkToken(sc, a, { c: 1, r: 1 });
+  tok.flags[OLD] = { selected: true };
+  sc.updateEmbeddedDocuments = async (type, list) => { for (const u of list) { const d = sc.tokens.get(u._id); d.flags[MOD] = u[`flags.${MOD}`]; } };
+  const flee = { id: "i1", name: "FLEE", flags: { [OLD]: { flee: true } } };
+  a.items = new F.Coll([flee]);
+  a.updateEmbeddedDocuments = async (type, list) => { for (const u of list) a.items.get(u._id).flags[MOD] = u[`flags.${MOD}`]; };
+  const r = await game.modules.get(MOD).api.migrate(true);
+  assert.ok(r, "informe");
+  assert.equal(game.settings.get(MOD, "dgMaxRunning"), 7);
+  assert.equal(game.settings.get(MOD, "dgTemplateFolder"), "Mis/Plantillas");
+  assert.ok(r.skipped.includes("events"), "el registro no se copia");
+  assert.deepEqual(sc.flags[MOD], { tpl: true });
+  assert.deepEqual(tok.flags[MOD], { selected: true });
+  assert.deepEqual(flee.flags[MOD], { flee: true });
+  assert.ok(game.settings.get(MOD, "migratedFrom")[OLD], "marcada como hecha");
+  assert.equal(await game.modules.get(MOD).api.migrate(false), null, "no se repite");
+  delete game.settings.storage;
+  game.scenes.delete(sc.id);
+});
+
+await t("DF1 IA: hostil marcado como derrotado pero vivo → se desmarca y juega", async () => {
+  const s = F.mkScene({ global: true });
+  const pcA = F.mkActor({ name: "Eddie", type: "character", owner: true, hp: 20, max: 20, ac: 10 });
+  const pc = F.mkToken(s, pcA, { c: 5, r: 5, disposition: 1 });
+  const npcA = F.mkActor({ name: "Cultista C" });
+  const npc = F.mkToken(s, npcA, { c: 1, r: 5 });
+  const cn = { id: "n", tokenId: npc.id, token: npc, actor: npcA, name: "Cultista C", hidden: false, defeated: true, async update(u) { Object.assign(this, u); } };
+  const cbs = [{ id: "p", tokenId: pc.id, token: pc, actor: pcA, name: "Eddie", hasPlayerOwner: true }, cn];
+  const combat = { id: F.nid("c"), started: true, round: 1, combatants: new F.Coll(cbs), flags: { [MOD]: { encounter: true } }, _source: { scene: s.id }, scene: s, getFlag(m, k) { return this.flags?.[m]?.[k]; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; } };
+  combat.combatant = cn;
+  game.combats.set(combat.id, combat);
+  const res = await M.npcTurn(combat, cn, `${combat.id}:1:n`);
+  assert.equal(cn.defeated, false, "desmarcado");
+  assert.notEqual(res, "muerto");
+  game.combats.delete(combat.id);
+});
+
+console.log(`\n${n - fail}/${n} pruebas de integración`);
+process.exit(fail ? 1 : 0);

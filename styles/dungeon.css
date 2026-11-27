@@ -1,0 +1,37 @@
+/* Ventana de selección de mazmorra (v0.6.0) */
+.mazmorra-dg .dg-body { display: flex; flex-direction: column; gap: 0.6rem; }
+.mazmorra-dg .dg-body.dg-pending { opacity: 0.75; cursor: progress; }
+.mazmorra-dg section { border: 1px solid var(--color-border-light-tertiary, #7a7971); border-radius: 6px; padding: 0.5rem 0.7rem; }
+.mazmorra-dg h3 { margin: 0 0 0.4rem; border-bottom: none; }
+.mazmorra-dg .dg-status { margin: 0; font-size: 0.85em; opacity: 0.85; }
+.mazmorra-dg .dg-status .ok { color: #2e8b57; font-weight: bold; }
+.mazmorra-dg .dg-status .bad { color: #b22222; font-weight: bold; }
+.mazmorra-dg .dg-msg { margin: 0; padding: 0.35rem 0.5rem; border-radius: 4px; }
+.mazmorra-dg .dg-info { background: rgba(46, 139, 87, 0.15); }
+.mazmorra-dg .dg-error { background: rgba(178, 34, 34, 0.18); }
+.mazmorra-dg .dg-table { width: 100%; margin: 0; }
+.mazmorra-dg .dg-table td, .mazmorra-dg .dg-table th { padding: 0.2rem 0.3rem; text-align: left; }
+.mazmorra-dg .dg-empty { text-align: center; opacity: 0.7; font-style: italic; }
+.mazmorra-dg .dg-members { margin: 0.3rem 0; padding-left: 1rem; }
+.mazmorra-dg .dg-hint { font-size: 0.85em; opacity: 0.8; margin: 0.3rem 0; }
+.mazmorra-dg .dg-buttons { display: flex; gap: 0.5rem; justify-content: flex-end; margin-top: 0.4rem; }
+.mazmorra-dg .dg-buttons button { flex: 0 0 auto; width: auto; }
+.mazmorra-dg .dg-primary { font-weight: bold; }
+.mazmorra-dg .form-group { display: flex; align-items: center; gap: 0.5rem; margin: 0.25rem 0; }
+.mazmorra-dg .form-group label { flex: 0 0 6rem; }
+.mazmorra-dg .form-group select { flex: 1; }
+.mazmorra-dg .dg-footer { display: flex; justify-content: flex-end; }
+.mazmorra-dg .dg-footer button { width: auto; flex: 0 0 auto; }
+/* Ventana de recompensas (v0.6.1) */
+.mazmorra-dg.application .window-content { overflow-y: auto; }
+.mazmorra-dg .dg-rewards h4 { margin: 0.5rem 0 0.2rem; }
+.mazmorra-dg .dg-rewards .form-group label { flex: 0 0 auto; }
+.mazmorra-dg .dg-rewards .form-group input[type="number"] { width: 6em; flex: 0 0 auto; }
+.mazmorra-dg .dg-rewards .dg-table td input[type="number"] { text-align: right; }
+.mazmorra-dg .dg-rewards .dg-preview td { font-variant-numeric: tabular-nums; }
+/* v0.6.2: botón Expulsar en la lista de la sala */
+.mazmorra-dg .dg-members .dg-kick { display: inline-block; width: auto; margin-left: 0.4rem; padding: 0 0.4rem; line-height: 1.4; font-size: 0.85em; }
+/* v0.7.0: informe de Midi-QOL */
+.mazmorra-dg .dg-ok { color: #2e8b57; font-weight: bold; }
+.mazmorra-dg .dg-bad { color: #b22222; font-weight: bold; }
+.mazmorra-dg .dg-warn { color: #b8860b; font-weight: bold; }
