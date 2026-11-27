@@ -3,13 +3,13 @@
 Módulo de Foundry VTT para D&D 5e. Los jugadores entran en una mazmorra diaria, solos o en grupo, y el módulo hace de DM
 básico:
 
-- abre el combate cuando un PJ y un enemigo se ven (línea de visión, luz, visión en la oscuridad, sigilo);
-- prepara las iniciativas;
-- juega el turno de las criaturas: elige objetivo, se mueve (puertas incluidas) y ataca, con un LLM opcional para la táctica;
-- cierra los combates, reparte la XP y entrega el loot de las tablas por nivel;
-- restaura a los personajes al salir.
+- Abre el combate cuando un PJ y un enemigo se ven (línea de visión, luz, visión en la oscuridad, sigilo)
+- Prepara las iniciativas
+- Juega el turno de las criaturas: elige objetivo, se mueve (puertas incluidas) y ataca, con un LLM opcional para la táctica
+- Cierra los combates, reparte la XP y entrega el loot de las tablas por nivel
+- Restaura a los personajes al salir
 
-Con **Midi-QOL** activo, los ataques de la IA y de los jugadores los resuelve Midi: reacciones (Escudo, Silvery Barbs),
+Con **Midi-QOL** activo, los ataques de la IA y de los jugadores los resuelve Midi: reacciones (Escudo, Silvery Barbs...),
 críticos, daño y efectos. Sin Midi, el módulo usa su propio plan B.
 
 ## Requisitos
@@ -28,39 +28,23 @@ En Foundry: **Configuración → Módulos complementarios → Instalar módulo**
 https://github.com/EddieKnight1/mazmorras-diarias/releases/latest/download/module.json
 ```
 
-Cambia `<owner>` por el usuario u organización de GitHub donde esté el repositorio. Después, activa **Mazmorras diarias** en el mundo.
+Después, activa **Mazmorras diarias** en el mundo.
 
 Las actualizaciones aparecen en Foundry como cualquier otro módulo.
-
-### Si venías de `mazmorra-poc-vision` (versiones 0.x)
-
-El módulo cambia de nombre. Los ajustes y los datos del antiguo se copian solos la primera vez:
-
-1. Antes de actualizar, que **no haya ninguna mazmorra en curso** (macro *Listar partidas*). Las partidas en curso no se migran.
-2. Instala **Mazmorras diarias** y actívalo. **Desactiva** `mazmorra-poc-vision`: si los dos están activos, el módulo avisa en rojo.
-3. Entra con un GM. Sale un aviso con lo que se ha migrado:
-   - **ajustes del mundo**, salvo el registro de eventos;
-   - **flags** de las plantillas y de sus tokens;
-   - **flags** de los actores y de sus objetos (la acción FLEE);
-   - **servidores del LLM**: los copia cada navegador.
-4. Recarga (F5) todos los navegadores, GM-Servidor incluido.
-5. En GM-Servidor, ejecuta `await dg.installMacros()`. Así se crean las macros nuevas (carpetas *Mazmorras diarias* y *Mazmorras diarias · pruebas*) y se borran las antiguas, que ya no funcionan.
-
-Los datos del módulo antiguo no se borran. Para repetir la migración: `await game.modules.get("mazmorras-diarias").api.migrate(true)`.
 
 ## Puesta en marcha
 
 1. **Cuenta ejecutora.**
    - Crea un usuario GM dedicado (por ejemplo *GM-Servidor*) y elígelo en *Configurar ajustes → Mazmorras diarias → Cuenta GM ejecutora*.
    - Ese navegador tiene que estar abierto mientras se juega: es quien mueve a las criaturas y lleva las partidas.
-2. **Plantillas.** Son escenas en la carpeta `Encuentros/Plantillas diarias` (ajustable), con:
+2. **Macros.** En GM-Servidor: `await dg.installMacros()`.
+   - Las de jugador (*Mazmorra: abrir*, *huir*, *mis acciones*, *correr*, *daño directo*) las ven todos.
+   - Las de GM y las de pruebas, solo los GM.
+3. **Plantillas.** Son escenas en la carpeta `Encuentros/Plantillas diarias` (ajustable), con:
    - una región **INICIO** con sitio para todos los jugadores de la sala;
    - regiones `Encuentro-<ID>-<dificultad 0–3>-<tipo>` con su reserva de criaturas, o un estilo de mapa para que el módulo las pueble.
 
    Compruébalas con la macro *Mazmorras GM · Validar plantillas*.
-3. **Macros.** En GM-Servidor: `await dg.installMacros()`.
-   - Las de jugador (*Mazmorra: abrir*, *huir*, *mis acciones*, *correr*, *daño directo*) las ven todos.
-   - Las de GM y las de pruebas, solo los GM.
 4. **Personajes.** Cada jugador necesita un personaje asignado (*Configuración de usuario → Personaje*).
 5. **Midi-QOL**, si lo usas: ejecuta *Mazmorras GM · Midi-QOL: comprobar* y ajusta Midi según la tabla siguiente.
 
@@ -116,26 +100,3 @@ Los datos del módulo antiguo no se borran. Para repetir la migración: `await g
   - servidores del LLM (*Backends LLM → Configurar*);
   - tiempo máximo del turno.
 - **Recompensas y loot:** *Mazmorra diaria: recompensas y loot → Configurar*. Las tablas de loot se crean con la macro *Mazmorras GM · Tablas de loot*.
-
-## Desarrollo
-
-```
-scripts/main.mjs           visión, encuentros, IA de las criaturas, reglas de combate, registro
-scripts/combat/            Midi-QOL, economía de acciones, maestrías, movimiento, modo de ataque (pure.mjs: reglas puras)
-scripts/dungeon/           ciclo de partida: salas, instancias, ejecutor, recompensas, loot, restauración, ventana
-scripts/rules/             reglas editables: restauración, loot, efectos que solo están en el texto
-scripts/migrate.mjs        migración desde mazmorra-poc-vision
-tests/                     pruebas en Node con un Foundry simulado
-tools/stamp-manifest.mjs   prepara module.json en cada release
-```
-
-- **Pruebas:** `npm test` (Node 22). Se ejecutan también en GitHub en cada push.
-- **Publicar una versión:**
-  1. Sube la versión en `module.json` y en `VERSION` de `scripts/main.mjs`.
-  2. Añade la sección en `CHANGELOG.md`.
-  3. Crea la etiqueta y súbela:
-     ```
-     git tag v1.0.1
-     git push origin v1.0.1
-     ```
-  4. El flujo *Release* pasa las pruebas, rellena las URLs de `module.json` con las del repositorio y publica `module.json` y `mazmorras-diarias.zip`.
