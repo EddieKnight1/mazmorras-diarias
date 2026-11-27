@@ -25,7 +25,7 @@ críticos, daño y efectos. Sin Midi, el módulo usa su propio plan B.
 En Foundry: **Configuración → Módulos complementarios → Instalar módulo**. En *URL del manifiesto*, pega:
 
 ```
-https://github.com/<owner>/mazmorras-diarias/releases/latest/download/module.json
+https://github.com/EddieKnight1/mazmorras-diarias/releases/latest/download/module.json
 ```
 
 Cambia `<owner>` por el usuario u organización de GitHub donde esté el repositorio. Después, activa **Mazmorras diarias** en el mundo.
