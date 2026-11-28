@@ -1,4 +1,12 @@
-// Mazmorras diarias (mazmorras-diarias) v1.0.0 — antes "mazmorra-poc-vision" (PoC 2 a 6 y v0.7.0).
+// Mazmorras diarias (mazmorras-diarias) v1.0.1 — antes "mazmorra-poc-vision" (PoC 2 a 6 y v0.7.0).
+// v1.0.1: arreglos de las primeras partidas (registro del 28/11/2026). IA: vuela si vuela más rápido de lo que anda;
+//         escenas sin cuadrícula cuadrada con una cuadrícula virtual; ataques de Midi con la pestaña del ejecutor oculta
+//         por el plan B, y los que no terminan ya no cuentan como fallo; hostil sin camino varios turnos (ai-stuck).
+//         Combate: sin combatientes nulos al sacar a un PJ, no se cierra con hostiles vivos en el combate, empates PJ–hostil
+//         (primero el PJ), distancia máxima para empezar un encuentro, letras únicas por escena y cierre de las ventanas
+//         de "repartir XP" al terminar nuestros combates. LLM: sin razonamiento (reasoning_effort), plazo por backend,
+//         pausa tras fallos, calentamiento y mensajes claros en Probar. Registro: escritura agrupada (antes cada evento
+//         reescribía todo el registro y frenaba los turnos).
 // v1.0.0: nuevo id del módulo y migración de los datos del antiguo (scripts/migrate.mjs); Mella en todos los turnos
 //         (registro de la economía completo); hostil vivo marcado como derrotado → juega; desempate de iniciativa entre
 //         criaturas del mismo actor (no se agrupan); modo de ataque automático sin ventana (cuerpo a cuerpo / lanzada /
@@ -79,11 +87,11 @@ import { initDungeon } from "./dungeon/index.mjs";
 import { pcIsOut } from "./dungeon/state.mjs";
 import { initCombat } from "./combat/index.mjs";
 import { registerMigrationSetting, migrateClientSettings, migrateWorld, legacyActiveWarning, OLD_ID } from "./migrate.mjs";
-import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFormula, pushSteps, untiePlan } from "./combat/pure.mjs";
+import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFormula, pushSteps, untiePlan, bestSpeed, letterOf, pcTiePlan, openAiBody, rejectsReasoningParam, llmConfigWarnings, llmErrorHint, looksLikeXpAward } from "./combat/pure.mjs";
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 
 const state = {
   startedAt: Date.now(),
@@ -173,14 +181,30 @@ function refreshExecutor(initial = false) {
 /* ======================= Registro persistido ======================= */
 
 let writeQueue = Promise.resolve();
+// v1.0.1: escritura agrupada. Antes cada evento copiaba el registro entero (hasta 4.000 eventos, varios MB) y lo
+// reescribía en el ajuste del mundo, que Foundry reenvía a todos los navegadores: cada turno de la IA esperaba a 6–10
+// escrituras así (turnos de 3–4 s solo para moverse). Ahora los eventos se acumulan en memoria y se guardan juntos cada
+// pocos segundos; `allEvents()` (informe y exportación) incluye los pendientes.
+const EVENT_FLUSH_MS = 4000;
+const pendingEvents = [];
+let flushTimer = null;
 
 function addEvent(e) {
-  const entry = { t: Date.now(), iso: new Date().toISOString(), vis: document.visibilityState, ...e };
+  const entry = { t: Date.now(), iso: new Date().toISOString(), vis: globalThis.document?.visibilityState ?? null, ...e };
   if (!isExecutor()) { log("(no ejecutor, no se guarda)", entry); return Promise.resolve(); }
+  pendingEvents.push(entry);
+  if (!flushTimer) flushTimer = setTimeout(() => { flushTimer = null; flushEvents(); }, EVENT_FLUSH_MS);
+  return Promise.resolve();
+}
+
+function flushEvents() {
+  clearTimeout(flushTimer);
+  flushTimer = null;
   writeQueue = writeQueue.then(async () => {
+    if (!pendingEvents.length) return;
+    const batch = pendingEvents.splice(0);
     try {
-      const arr = foundry.utils.deepClone(game.settings.get(MOD, "events") ?? []);
-      arr.push(entry);
+      const arr = [...(game.settings.get(MOD, "events") ?? []), ...batch];
       if (arr.length > MAX_EVENTS) arr.splice(0, arr.length - MAX_EVENTS);
       await game.settings.set(MOD, "events", arr);
     } catch (err) {
@@ -188,6 +212,12 @@ function addEvent(e) {
     }
   });
   return writeQueue;
+}
+
+/** Registro completo: lo guardado más lo que aún está en memoria. */
+function allEvents() {
+  const saved = game.settings.get(MOD, "events") ?? [];
+  return pendingEvents.length ? [...saved, ...pendingEvents].slice(-MAX_EVENTS) : saved;
 }
 
 /* ======================= Geometría (sin canvas) ======================= */
@@ -622,7 +652,7 @@ function tokenInRegion(t, region) {
 }
 
 // v0.4.7: nombre del actor base (en v14 el actor de un token sin vincular se llama como el token: "Cuásit B").
-const baseActorName = (t) => game.actors.get(t.actorId)?.name ?? t.baseActor?.name ?? t.name.replace(/\s+[A-Z]$/, "");
+const baseActorName = (t) => game.actors.get(t.actorId)?.name ?? t.baseActor?.name ?? t.name.replace(/\s+[A-Z]{1,2}$/, "");
 
 // Tipo de criatura para la variedad: el actor base (todas las fichas de "Esqueleto" cuentan como el mismo tipo).
 const kindOf = (t) => t.actorId ?? t.baseActor?.id ?? t.actor?.name ?? t.name;
@@ -1065,6 +1095,8 @@ async function populateScene(sceneOrName, options = {}) {
   const creates = [];
   const g = gridOf(scene);
   const K = C();
+  // v1.0.1: letras únicas en toda la escena (antes por región: dos "Jefe de los bandidos B" en el mismo combate).
+  const sceneNum = new Map();
   for (const r of [...regions].sort(() => Math.random() - 0.5)) {
     const rStyle = styleOf(r);
     if (!rStyle) {
@@ -1123,7 +1155,8 @@ async function populateScene(sceneOrName, options = {}) {
       const cellPos = cells[0];
       for (let dc = 0; dc < n; dc++) for (let dr = 0; dr < n; dr++) occ.add(ckey(cellPos.c + dc, cellPos.r + dr));
       counts.set(k.key, (counts.get(k.key) ?? 0) + 1);
-      placed.push({ k, cell: cellPos, num: counts.get(k.key) });
+      sceneNum.set(k.key, (sceneNum.get(k.key) ?? 0) + 1);
+      placed.push({ k, cell: cellPos, num: sceneNum.get(k.key) });
       poolXp += k.xp;
       return true;
     };
@@ -1187,7 +1220,7 @@ async function populateScene(sceneOrName, options = {}) {
       const actor = await worldActorFor(p.k);
       const td = (await actor.getTokenDocument({
         x: p.cell.c * g.size, y: p.cell.r * g.size, hidden: true, disposition: K.HOSTILE, actorLink: false,
-        name: `${actor.name} ${String.fromCharCode(64 + p.num)}`,
+        name: `${actor.name} ${letterOf(p.num)}`,
         flags: { [MOD]: { pool: true, ignore: true, encounter: r.region.name, selected: false } }
       })).toObject();
       creates.push(td);
@@ -1252,8 +1285,13 @@ function schedule(scene, trigger) {
   })();
 }
 
+// v1.0.1: un PJ que está saliendo de la mazmorra (huida, expulsión, desconexión) ya no cuenta: entre sacarlo del combate
+// y borrar su token, una evaluación lo veía fuera del combate y lo volvía a añadir; al llegar el alta el token ya no
+// existía y quedaba un "Contendiente desconocido" (registro del 27/11, combate 1).
+const isLeaving = (t) => !!t?.getFlag?.(MOD, "leaving");
+
 function computeSightings(scene) {
-  const tokens = [...scene.tokens];
+  const tokens = [...scene.tokens].filter((t) => !isLeaving(t));
   const pcs = tokens.filter(isPC);
   const hostiles = tokens.filter(isHostileCandidate);
   const excluded = tokens.filter((t) => !isPC(t) && exclusionReason(t))
@@ -1321,7 +1359,20 @@ async function evaluate(scene, trigger) {
     noteSightings(scene, current, seen);
     await revealSeenCombatants(scene, current, seen);
   }
-  if (seen.length && !trigger.dryRun) await ensureCombat(scene, pcs, seen, trigger);
+  // v1.0.1: un encuentro solo empieza (o suma hostiles) si se ven a menos de la distancia máxima de detección. Antes
+  // bastaba con estar iluminado: 15 de los 21 avistamientos del registro del 27–28/11 fueron a más de 150 ft (hasta
+  // 273 ft); "te ven desde Pekín". Una vez en combate, la memoria y la localización siguen igual.
+  const triggerFt = Number(game.settings.get(MOD, "encounterTriggerFt")) || 0;
+  const triggering = triggerFt > 0 ? seen.filter((p) => !(Number(p.distFt) > triggerFt)) : seen;
+  if (triggering.length < seen.length && !trigger.dryRun && !triggering.length && !current) {
+    state.farNoted ??= new Map();
+    const key = seen.map((p) => `${p.pcId}|${p.hId}`).sort().join(",");
+    if (state.farNoted.get(scene.id) !== key) {
+      state.farNoted.set(scene.id, key);
+      await addEvent({ type: "sighting-too-far", scene: scene.name, limitFt: triggerFt, pairs: seen.map((p) => `${p.dir === "npc" ? `${p.h}→${p.pc}` : `${p.pc}→${p.h}`} (${p.distFt} ft)`) });
+    }
+  }
+  if (triggering.length && !trigger.dryRun) await ensureCombat(scene, pcs, triggering, trigger);
   renderHud();
 }
 
@@ -1415,19 +1466,27 @@ async function ensureCombatInner(scene, pcs, seen, trigger) {
 
   const existing = game.combats.find((c) => (c.scene?.id ?? c._source?.scene) === scene.id);
   const t0 = Date.now();
+  // v1.0.1: solo tokens que siguen existiendo, con actor y que no están saliendo (sin combatientes nulos).
+  const live = (id) => { const t = scene.tokens.get(id); return !!t?.actor && !isLeaving(t); };
   if (existing) {
     const have = new Set(existing.combatants.map((c) => c.tokenId));
-    const missing = wanted.filter((id) => !have.has(id));
+    const missing = wanted.filter((id) => !have.has(id) && live(id));
     if (!missing.length) {
       await addEvent({ type: "combat-skip", scene: scene.name, combat: existing.id, reason: "ya existe con todos" });
       return;
     }
     await resetTurns(scene, missing);
-    const created = await existing.createEmbeddedDocuments("Combatant", missing.map((id) => combatantData(scene, id)));
+    // v1.0.1: se vuelve a comprobar tras la espera (el token pudo borrarse mientras tanto).
+    const still = missing.filter(live);
+    if (!still.length) {
+      await addEvent({ type: "combat-skip", scene: scene.name, combat: existing.id, reason: "los que faltaban ya no están (salieron o se borraron)" });
+      return;
+    }
+    const created = await existing.createEmbeddedDocuments("Combatant", still.map((id) => combatantData(scene, id)));
     await dedupeCombatants(existing, "combat-add");
     state.counters.adds += 1;
-    await addEvent({ type: "combat-add", scene: scene.name, combat: existing.id, started: existing.started, added: missing.map((id) => scene.tokens.get(id)?.name) });
-    const npcs = created.filter((c) => !c.hasPlayerOwner);
+    await addEvent({ type: "combat-add", scene: scene.name, combat: existing.id, started: existing.started, added: still.map((id) => scene.tokens.get(id)?.name ?? id) });
+    const npcs = (created ?? []).filter((c) => c && !c.hasPlayerOwner && c.actor && c.token);
     if (npcs.length) {
       await rollNpcInit(existing, npcs, adv, "npc-joined");
       await say(scene, `<p><b>${npcs.map((c) => c.name).join(", ")}</b> se une${npcs.length > 1 ? "n" : ""} al combate.</p>`);
@@ -1438,6 +1497,7 @@ async function ensureCombatInner(scene, pcs, seen, trigger) {
     return;
   }
   await resetTurns(scene, wanted);
+  if (!wanted.some(live)) return;
   const combat = await Combat.implementation.create({
     scene: scene.id,
     active: true,
@@ -1445,7 +1505,7 @@ async function ensureCombatInner(scene, pcs, seen, trigger) {
     // el combate sin iniciativas).
     flags: { [MOD]: { encounter: true, trigger: trigger.kind, createdAt: Date.now(), initDeadline: Date.now() + game.settings.get(MOD, "initiativeTimeoutSec") * 1000 } }
   });
-  await combat.createEmbeddedDocuments("Combatant", wanted.map((id) => combatantData(scene, id)));
+  await combat.createEmbeddedDocuments("Combatant", wanted.filter(live).map((id) => combatantData(scene, id)));
   await dedupeCombatants(combat, "combat-create");
   // v0.5.0: hostiles de las mismas regiones que nadie ha visto: entran con el combatiente oculto (tiran iniciativa en
   // openEncounter, como el resto de hostiles).
@@ -1524,6 +1584,14 @@ async function untieSameActor(combat, why) {
   const list = combat.combatants.map((c) => ({ id: c.id, name: c.name, actorId: c.actorId, disposition: c.token?.disposition ?? null,
     initiative: c.initiative, hasPlayerOwner: c.hasPlayerOwner, dex: Number(c.actor?.system?.abilities?.dex?.mod) || 0 }));
   const plan = untiePlan(list);
+  // v1.0.1: empate entre un PJ y un hostil → primero el PJ (antes lo decidía Foundry: Avispa gigante 19 y Xandor 19).
+  if (game.settings.get(MOD, "initiativeTiePc") !== false) {
+    const after = list.map((c) => ({ ...c, initiative: plan.find((p) => p._id === c.id)?.initiative ?? c.initiative }));
+    for (const p of pcTiePlan(after)) {
+      const prev = plan.find((x) => x._id === p._id);
+      if (prev) prev.initiative = p.initiative; else plan.push({ ...p, name: list.find((c) => c.id === p._id)?.name ?? p.name });
+    }
+  }
   if (!plan.length) return;
   try {
     await combat.updateEmbeddedDocuments("Combatant", plan.map(({ _id, initiative }) => ({ _id, initiative })));
@@ -1643,7 +1711,9 @@ function combatSides(combat) {
   if (!scene) return null;
   const toks = combat.combatants.map((c) => scene.tokens.get(c.tokenId)).filter(Boolean);
   const pcs = toks.filter(isPC);
-  const hostilesInCombat = toks.filter((t) => !isPC(t) && t.disposition === C().HOSTILE);
+  // v1.0.1: cualquier no-PJ del combate que no sea amistoso cuenta como hostil (antes solo los de disposición hostil: uno
+  // con otra disposición no impedía la victoria).
+  const hostilesInCombat = toks.filter((t) => !isPC(t) && t.disposition !== C().FRIENDLY);
   // v0.5.0: las regiones del combate quedan en sus flags (si el GM retira al último hostil de una región, sigue contando).
   const regions = new Set([...(combat.getFlag(MOD, "regions") ?? []), ...hostilesInCombat.map((t) => t.getFlag(MOD, "encounter")).filter(Boolean)]);
   const fromRegions = scene.tokens.filter((t) => !isPC(t) && regions.has(t.getFlag(MOD, "encounter"))
@@ -1677,8 +1747,12 @@ async function checkCombatEnd(combat, via) {
     const xp = victory ? sides.hostiles.reduce((s, t) => s + crToXp(t.actor?.system?.details?.cr ?? 0), 0) : 0;
     let pool = Number(scene.getFlag(MOD, "xpPool")) || 0;
     if (xp) { pool += xp; await scene.setFlag(MOD, "xpPool", pool); }
+    // v1.0.1 (diagnóstico): hostiles vivos de la escena que no cuentan para este combate, con el motivo.
+    const counted = new Set([...sides.hostiles, ...sides.hiddenHostiles].map((t) => t.id));
+    const aliveOutside = scene.tokens.filter((t) => !isPC(t) && t.disposition === C().HOSTILE && isAlive(t) && t.getFlag(MOD, "selected") && !counted.has(t.id))
+      .map((t) => `${t.name} (${t.hidden ? "oculto" : "otra región"}: ${t.getFlag(MOD, "encounter") ?? "sin región"})`);
     await addEvent({ type: "combat-end", combat: combat.id, scene: scene.name, result: victory ? "victoria" : "derrota", via, round: combat.round,
-      xp, xpPool: pool, regions: sides.regions, hostiles: sides.hostiles.map((t) => `${t.name} ${hpOf(t).value}`), ignoredHidden: sides.hiddenHostiles.map((t) => t.name), pcs: sides.pcs.map((t) => `${t.name} ${hpOf(t).value}`) });
+      xp, xpPool: pool, regions: sides.regions, hostiles: sides.hostiles.map((t) => `${t.name} ${hpOf(t).value}`), ignoredHidden: sides.hiddenHostiles.map((t) => t.name), pcs: sides.pcs.map((t) => `${t.name} ${hpOf(t).value}`), aliveOutside });
     Hooks.callAll(`${MOD}.combatEnd`, { scene, combat, xp, victory }); // v0.6.0: XP acumulada en la partida
     if (victory) await say(scene, `<h3>¡Victoria!</h3><p>No quedan enemigos en pie${sides.regions.length ? ` en ${sides.regions.join(", ")}` : ""}. XP del combate: <b>${xp}</b> (acumulada: ${pool}; se entrega al completar la mazmorra).</p>`);
     else await say(scene, `<h3>Derrota</h3><p>Todo el grupo ha caído. El combate termina.</p>`);
@@ -2046,6 +2120,30 @@ async function driveTurn(combat, via) {
     state.lastAi = { npc: cbt.name, result, ms: Date.now() - t0, at: new Date().toLocaleTimeString() };
     await addEvent({ type: "ai-turn-end", combat: combat.id, key, npc: cbt.name, result, ms: Date.now() - t0 });
     await passTurnIf(combat, key, result);
+    // v1.0.1: hostil que no avanza (sin camino o sin objetivo) varios turnos seguidos: se registra (ai-stuck) para poder
+    // diagnosticarlo (comentario de los jugadores: "el fantasma se ha quedado mirando sin poder hacer pathfinding").
+    {
+      state.stuck ??= new Map();
+      const sk = `${combat.id}|${cbt.tokenId}`;
+      const stuckNow = ["sin-camino", "sin-objetivo-visible"].includes(result);
+      const n = stuckNow ? (state.stuck.get(sk) ?? 0) + 1 : 0;
+      state.stuck.set(sk, n);
+      if (n === 2) {
+        const sc = sceneOfCombat(combat);
+        const tk = sc?.tokens.get(cbt.tokenId);
+        await addEvent({ type: "ai-stuck", combat: combat.id, npc: cbt.name, turns: n, result, cell: tk ? cellOf(tk, gridInfo(sc)) : null, movement: tk?.actor?.system?.attributes?.movement ?? null, note: "dos turnos seguidos sin poder acercarse" });
+      }
+    }
+    // v1.0.1: un combatiente sin token ni actor (quedó de una salida a medias) se quita tras pasar su turno.
+    if (result === "sin-escena-o-token" || result === "sin-actor") {
+      try {
+        const c = game.combats.get(combat.id);
+        if (c?.combatants.get(cbt.id)) {
+          await c.deleteEmbeddedDocuments("Combatant", [cbt.id]);
+          await addEvent({ type: "combatant-orphan-removed", combat: combat.id, name: cbt.name, why: result });
+        }
+      } catch (err) { await addEvent({ type: "error", where: "orphan-combatant", msg: err.message }); }
+    }
     renderHud();
   }
 }
@@ -2118,6 +2216,13 @@ async function npcTurn(combat, cbt, key) {
 
   const grid = gridInfo(scene);
   if (!grid.ok) { await addEvent({ type: "ai-skip", npc: token.name, why: grid.why }); return grid.why; }
+  if (grid.virtual) {
+    state.virtualGridNoted ??= new Set();
+    if (!state.virtualGridNoted.has(scene.id)) {
+      state.virtualGridNoted.add(scene.id);
+      await addEvent({ type: "ai-virtual-grid", scene: scene.name, gridType: grid.gridType, size: grid.size, distance: grid.distance, note: "escena sin cuadrícula cuadrada: la IA usa una cuadrícula cuadrada virtual del mismo tamaño" });
+    }
+  }
   // v0.5.1: Sigilo con las posiciones actuales (Percepción pasiva de los hostiles con línea de visión).
   await checkStealth(scene);
   // v0.5.0: mientras su combatiente esté oculto (hostil de la región que aún no ha visto ningún PJ), nada en el chat.
@@ -2201,7 +2306,7 @@ async function npcTurn(combat, cbt, key) {
   const seenNow = cand.filter((c) => c.seen);
   if (seenNow.length) rememberSighting(token, target ?? seenNow.sort((a, b) => (a.pathFt ?? 999) - (b.pathFt ?? 999))[0], combat, grid);
   await addEvent({
-    type: "ai-target", combat: combat.id, npc: token.name, turno: turnNo, speedFt, standCost, statuses: statusList(token),
+    type: "ai-target", combat: combat.id, npc: token.name, turno: turnNo, speedFt, moveAction: moveActionOf(actor), standCost, statuses: statusList(token),
     plan: resolved.plan.map((a) => a.label), source: resolved.source, step: step ?? null, pref,
     candidates: cand.map(({ pc, hp, ac, why, via, pathFt, edge, edgeWhy }) => ({ pc, hp, ac, why, via, pathFt, edge, edgeWhy })), chosen: target?.pc ?? null,
     decidedBy: step ? `llm:${token.getFlag(MOD, "rotation")?.backend ?? "?"}` : "basico", hiddenCombatant: !!cbt.hidden
@@ -2784,13 +2889,32 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   if (disadvantage || inv.disadvantage || cond.disadvantage) cfg.disadvantage = true;
   // v0.7.0: con Midi-QOL, el ataque lo resuelve Midi (reacciones del jugador, crítico, daño y efectos). Si Midi no
   // arranca el uso, sigue el plan B de abajo.
-  if (combatApi?.useMidi()) {
+  // v1.0.1: con la pestaña del ejecutor en segundo plano, el uso de Midi no termina (registro del 27–28/11: 8 de 8
+  // ataques con la pestaña oculta acabaron en timeout y 12 de 12 con la pestaña visible salieron bien). En ese caso el
+  // ataque lo resuelve el plan B del módulo (sin reacciones de los jugadores), salvo que el ajuste diga lo contrario.
+  const tabHidden = globalThis.document?.visibilityState === "hidden";
+  const midiHidden = game.settings.get(MOD, "midiHiddenTab") ?? "planB";
+  const skipMidi = tabHidden && midiHidden === "planB" && !!combatApi?.useMidi();
+  if (skipMidi) await addEvent({ type: "midi-skip-hidden-tab", npc: token.name, target: targetToken.name, activity: pick.label, note: "pestaña del ejecutor oculta: plan B" });
+  if (combatApi?.useMidi() && !skipMidi) {
     const combat = game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === token.id)) ?? null;
     const adv = !!cfg.advantage && !cfg.disadvantage, dis = !!cfg.disadvantage && !cfg.advantage;
-    const r = await combatApi.npcAttack({ scene, combat, token, targetToken, pick, advantage: adv, disadvantage: dis }).catch(async (err) => {
+    let r = await combatApi.npcAttack({ scene, combat, token, targetToken, pick, advantage: adv, disadvantage: dis }).catch(async (err) => {
       await addEvent({ type: "error", where: "npcAttackMidi", npc: token.name, msg: err.message });
       return null;
     });
+    // v1.0.1: Midi no terminó (timeout sin tirada): no es un fallo. Si la pestaña está oculta ahora, se intenta el plan B
+    // (el uso de Midi colgado se aborta antes); si no, el ataque queda "sin resolver" y se avisa en el chat.
+    if (r && r.timeout && r.total === null && !r.hit) {
+      const nowHidden = globalThis.document?.visibilityState === "hidden";
+      await addEvent({ type: "ai-attack", via: "midi", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, unresolved: true, timeout: true,
+        aborted: r.abortedWorkflow ?? null, tabHidden: nowHidden, fallback: nowHidden && midiHidden === "planB" && r.abortedWorkflow ? "plan B" : null });
+      if (!(nowHidden && midiHidden === "planB" && r.abortedWorkflow)) {
+        await say(scene, `<p><i>El ataque de ${token.name} contra ${targetToken.name} con ${pick.name} no se ha podido resolver (Midi-QOL no terminó a tiempo). No cuenta como fallo.</i></p>`);
+        return "sin-resolver";
+      }
+      r = null; // sigue el plan B de abajo
+    }
     if (r) {
       if (isInvisible(token)) await endInvisibility(token, "ataca");
       state.counters.aiAttacks += 1;
@@ -2854,7 +2978,10 @@ function gridInfo(scene) {
   const K = C();
   const { size, distance } = gridOf(scene);
   const type = scene.grid?.type ?? CONST.GRID_TYPES?.SQUARE ?? 1;
-  if (type !== (CONST.GRID_TYPES?.SQUARE ?? 1)) return { ok: false, why: "cuadrícula no cuadrada (fuera del MVP)" };
+  // v1.0.1: sin cuadrícula o hexagonal → cuadrícula cuadrada virtual del mismo tamaño (antes la IA se saltaba el turno
+  // entero, ataque incluido: registro del 28/11, Knight B contra Nacht en "El sótano del molino").
+  const virtual = type !== (CONST.GRID_TYPES?.SQUARE ?? 1);
+  if (virtual && !(size > 0 && distance > 0)) return { ok: false, why: "cuadrícula no cuadrada sin tamaño ni distancia" };
   // Límites: unión del rectángulo de la escena (si existe) y de todo lo que hay en ella (muros y tokens), +2 casillas.
   // v0.4.1: antes solo se usaba scene.dimensions; en escenas con relleno (padding) sin dimensiones calculadas, parte del
   // mapa quedaba fuera y no se encontraba camino.
@@ -2866,7 +2993,7 @@ function gridInfo(scene) {
   for (const t of scene.tokens) { const p = posOf(t); add(p.x, p.y); add(p.x + t.width * size, p.y + t.height * size); }
   if (!Number.isFinite(x0)) { x0 = 0; y0 = 0; x1 = scene.width ?? 5000; y1 = scene.height ?? 5000; }
   return {
-    ok: true, size, distance, diag: scene.grid?.diagonals ?? K.DIAG.EQUIDISTANT, K,
+    ok: true, size, distance, diag: scene.grid?.diagonals ?? K.DIAG.EQUIDISTANT, K, virtual, gridType: type,
     minC: Math.floor(x0 / size) - 2, minR: Math.floor(y0 / size) - 2,
     maxC: Math.ceil(x1 / size) + 1, maxR: Math.ceil(y1 / size) + 1
   };
@@ -3225,12 +3352,13 @@ function truncatePath(path, speedFt, occ, g) {
   return { cells: cells.slice(0, last + 1), costFt: +costs[last].toFixed(2), reached: last === cells.length - 1 };
 }
 
+// v1.0.1: la mayor de sus velocidades (andar, volar, trepar, nadar). Antes solo `walk`: el Manto oscuro y la Avispa
+// gigante (andar 10 ft) tardaban 10 rondas en llegar. moveActionOf da la acción de movimiento de Foundry que toca.
+const movementOf = (actor) => bestSpeed(actor?.system?.attributes?.movement ?? {}, actor?.statuses ?? new Set());
 function speedOf(actor) {
-  const m = actor.system?.attributes?.movement ?? {};
-  if (actor.statuses?.has?.("grappled") || actor.statuses?.has?.("restrained")) return 0;
-  const walk = Number(m.walk);
-  return Number.isFinite(walk) ? walk : 30;
+  return movementOf(actor).ft;
 }
+const moveActionOf = (actor) => movementOf(actor).action;
 
 // Mueve el token por las casillas (un solo movimiento con waypoints). Espera al updateToken con el destino, no a la
 // animación (con la pestaña oculta requestAnimationFrame se detiene).
@@ -3242,6 +3370,8 @@ async function moveAlong(scene, token, cells, g, action = "walk") {
   // v0.4.3: acción explícita (si el token quedara con "displace" de una preparación, atravesaría muros).
   // v0.5.1: al apretarse, el cuerpo de la criatura se solapa con los muros y Foundry rechazaría el paso: el camino
   // (ya legal según el A*) se ejecuta con "displace".
+  // v1.0.1: una criatura que vuela más rápido de lo que anda se mueve volando (los muros de movimiento le siguen afectando).
+  if (action === "walk") action = moveActionOf(token.actor);
   const waypoints = cells.slice(1).map((cell) => ({ x: cell.c * g.size, y: cell.r * g.size, action }));
   let hookId;
   const arrived = new Promise((res) => {
@@ -3450,14 +3580,22 @@ const llmActive = () => game.settings.get(MOD, "aiMode") === "llm" && llmBackend
 // Mensajes de error sin datos sensibles (la clave nunca va en la URL, pero por si acaso).
 const scrub = (txt, b) => String(txt ?? "").split(b?.apiKey || "\u0000").join("***").slice(0, 300);
 
-/** Una llamada de chat. Devuelve el texto de la respuesta. */
-async function llmChat(b, system, user, timeoutMs) {
+/**
+ * Una llamada de chat. Devuelve el texto de la respuesta. `info` (opcional) recibe { ms, usage, reasoning, noThink,
+ * retriedWithoutNoThink }.
+ * v1.0.1: en openai_compat se pide sin razonamiento (`reasoning_effort: "none"`, opción del backend activada por
+ * defecto); si el proveedor rechaza el parámetro (HTTP 400), se repite una vez sin él y se recuerda para ese backend.
+ */
+async function llmChat(b, system, user, timeoutMs, info = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const t0 = Date.now();
+  state.llmNoThinkRejected ??= new Set();
   try {
     let url, body;
     const headers = { "Content-Type": "application/json" };
     const base = (b.url || LLM_DEFAULT_URL[b.type]).replace(/\/+$/, "");
+    let noThink = false;
     if (b.type === "gemini") {
       url = `${base}/models/${encodeURIComponent(b.model)}:generateContent`;
       if (b.apiKey) headers["x-goog-api-key"] = b.apiKey;
@@ -3470,15 +3608,26 @@ async function llmChat(b, system, user, timeoutMs) {
       url = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
       if (b.apiKey) headers.Authorization = `Bearer ${b.apiKey}`;
       // Cuerpo mínimo: algunos modelos rechazan temperature o max_tokens.
-      body = { model: b.model, messages: [{ role: "system", content: system }, { role: "user", content: user }] };
+      noThink = b.noThink !== false && !state.llmNoThinkRejected.has(b.name);
+      body = openAiBody(b, system, user, { noThink });
     }
-    const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal });
-    const raw = await res.text();
+    let res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal });
+    let raw = await res.text();
+    if (!res.ok && noThink && rejectsReasoningParam(res.status, raw)) {
+      state.llmNoThinkRejected.add(b.name);
+      info.retriedWithoutNoThink = true;
+      noThink = false;
+      delete body.reasoning_effort;
+      res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal });
+      raw = await res.text();
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${scrub(raw, b)}`);
     const data = JSON.parse(raw);
+    const msg = data.choices?.[0]?.message ?? {};
     const text = b.type === "gemini"
       ? (data.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("")
-      : data.choices?.[0]?.message?.content ?? "";
+      : msg.content ?? "";
+    Object.assign(info, { ms: Date.now() - t0, noThink, usage: data.usage ?? data.usageMetadata ?? null, reasoning: !!(msg.reasoning || msg.reasoning_content) });
     if (!text) throw new Error("respuesta vacía");
     return text;
   } catch (err) {
@@ -3486,6 +3635,31 @@ async function llmChat(b, system, user, timeoutMs) {
     throw new Error(scrub(err.message, b));
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// v1.0.1: plazo por backend (campo "Plazo (s)"); vacío = el del ajuste general.
+const llmTimeoutMs = (b, fallbackSec) => Math.max(5, Number(b?.timeoutSec) || Number(fallbackSec) || 45) * 1000;
+
+// v1.0.1: un backend que falla queda en pausa unos minutos (no se espera su plazo en cada región ni en cada mazmorra).
+const LLM_PAUSE_MS = 10 * 60 * 1000;
+function llmPaused(b) {
+  const until = state.llmDown?.get(b.name) ?? 0;
+  return Date.now() < until;
+}
+function llmMarkDown(b, ok) {
+  state.llmDown ??= new Map();
+  if (ok) state.llmDown.delete(b.name); else state.llmDown.set(b.name, Date.now() + LLM_PAUSE_MS);
+}
+
+/** v1.0.1: petición mínima a cada backend local para que cargue el modelo antes del primer plan (no bloquea). */
+function llmWarmup(why = "arranque") {
+  if (!state.executor || game.settings.get(MOD, "aiMode") !== "llm") return;
+  for (const b of llmBackends().filter(llmUsable).filter((x) => x.type === "openai_compat" && !llmPaused(x))) {
+    const info = {};
+    llmChat(b, "Responde solo: OK", "OK", llmTimeoutMs(b, 60), info)
+      .then(() => addEvent({ type: "llm-warmup", why, backend: b.name, ok: true, ms: info.ms, tokens: info.usage?.completion_tokens ?? null }))
+      .catch((err) => addEvent({ type: "llm-warmup", why, backend: b.name, ok: false, error: err.message }));
   }
 }
 
@@ -3579,10 +3753,13 @@ async function planRegion(scene, regionName, tokens) {
     instrucciones: `Devuelve ${turns} pasos por criatura (turno 1..${turns}); después se repiten en ciclo. Las acciones con "ejecutable": false (conjuros y rasgos) se pueden elegir, pero el motor las sustituirá por su mejor ataque.`
   };
   const user = JSON.stringify(payload);
-  for (const b of backends) {
+  // v1.0.1: los backends en pausa (fallaron hace poco) van al final; si no hay otro, se prueban igualmente.
+  const ordered = [...backends.filter((b) => !llmPaused(b)), ...backends.filter(llmPaused)];
+  for (const b of ordered) {
     const t0 = Date.now();
+    const info = {};
     try {
-      const text = await llmChat(b, LLM_SYSTEM, user, timeoutMs);
+      const text = await llmChat(b, LLM_SYSTEM, user, llmTimeoutMs(b, timeoutMs / 1000), info);
       const parsed = parseJsonLoose(text);
       const list = Array.isArray(parsed.criaturas) ? parsed.criaturas : Array.isArray(parsed) ? parsed : [];
       const updates = [];
@@ -3604,12 +3781,15 @@ async function planRegion(scene, regionName, tokens) {
       if (!updates.length) throw new Error("ninguna criatura con rotación válida");
       state.setupInProgress = true;
       try { await scene.updateEmbeddedDocuments("Token", updates, { [MOD]: { setup: true } }); } finally { state.setupInProgress = false; }
-      await addEvent({ type: "ai-llm-plan", scene: scene.name, region: regionName, backend: b.name, model: b.model, ms: Date.now() - t0, ok: true, criaturas: summary, promptChars: user.length });
+      llmMarkDown(b, true);
+      await addEvent({ type: "ai-llm-plan", scene: scene.name, region: regionName, backend: b.name, model: b.model, ms: Date.now() - t0, ok: true, criaturas: summary, promptChars: user.length,
+        tokens: info.usage?.completion_tokens ?? null, noThink: info.noThink ?? null, reasoning: info.reasoning ?? null });
       console.log(`${MOD} | plan del LLM para ${regionName} (${b.name}, ${Date.now() - t0} ms)`);
       console.table(summary);
       return summary;
     } catch (err) {
-      await addEvent({ type: "ai-llm-plan", scene: scene.name, region: regionName, backend: b.name, model: b.model, ms: Date.now() - t0, ok: false, error: scrub(err.message, b) });
+      llmMarkDown(b, false);
+      await addEvent({ type: "ai-llm-plan", scene: scene.name, region: regionName, backend: b.name, model: b.model, ms: Date.now() - t0, ok: false, error: scrub(err.message, b), hint: llmErrorHint(err.message, { url: b.url, pageHttps: globalThis.location?.protocol === "https:" }) });
     }
   }
   await addEvent({ type: "ai-llm-fallback", scene: scene.name, region: regionName, note: "ningún backend devolvió un plan válido: motor básico" });
@@ -3627,9 +3807,13 @@ function rotationStep(token, n) {
 /** Prueba de un backend desde la configuración o la consola. */
 async function testLlmBackend(b) {
   const t0 = Date.now();
-  const text = await llmChat(b, "Responde solo JSON.", JSON.stringify({ opciones: [{ id: "O1", accion: "atacar" }], instruccion: "Elige O1: {\"opcion\":\"O1\",\"motivo\":\"prueba\"}" }), 20000);
+  const info = {};
+  // v1.0.1: el plazo de la prueba es el del backend (o 30 s); devuelve también tokens y si el modelo razonó.
+  const text = await llmChat(b, "Responde solo JSON.", JSON.stringify({ opciones: [{ id: "O1", accion: "atacar" }], instruccion: "Elige O1: {\"opcion\":\"O1\",\"motivo\":\"prueba\"}" }), llmTimeoutMs(b, 30), info);
   const parsed = parseJsonLoose(text);
-  return { ok: parsed.opcion === "O1", ms: Date.now() - t0, respuesta: JSON.stringify(parsed).slice(0, 200) };
+  llmMarkDown(b, true);
+  return { ok: parsed.opcion === "O1", ms: Date.now() - t0, respuesta: JSON.stringify(parsed).slice(0, 200), tokens: info.usage?.completion_tokens ?? null,
+    reasoning: !!info.reasoning, noThink: !!info.noThink, retriedWithoutNoThink: !!info.retriedWithoutNoThink };
 }
 
 /* ----------------------- Ventana de configuración de backends ----------------------- */
@@ -3671,6 +3855,8 @@ class LlmConfigApp extends foundry.applications.api.ApplicationV2 {
         <td><input type="text" data-f="url" value="${esc(b.url)}" placeholder="${esc(LLM_DEFAULT_URL[b.type] ?? "")}"></td>
         <td><input type="text" data-f="model" value="${esc(b.model)}" placeholder="Modelo"></td>
         <td><input type="password" data-f="apiKey" value="${esc(b.apiKey)}" placeholder="API key" autocomplete="off"></td>
+        <td style="text-align:center" title="Pide la respuesta sin razonamiento (reasoning_effort: none). Necesario con Qwen3/3.5 y otros modelos que razonan; si el proveedor no lo acepta, se repite sin él."><input type="checkbox" data-f="noThink" ${b.type === "gemini" ? "disabled" : b.noThink !== false ? "checked" : ""}></td>
+        <td><input type="number" data-f="timeoutSec" value="${esc(b.timeoutSec ?? "")}" placeholder="${esc(game.settings.get(MOD, "llmTimeoutSec"))}" min="5" max="300" style="width:4.5em" title="Plazo de este backend (s). Vacío = el del ajuste general."></td>
         <td style="white-space:nowrap">
           <button type="button" data-action="test" data-i="${i}" title="Probar"><i class="fas fa-plug"></i></button>
           <button type="button" data-action="up" data-i="${i}" title="Subir"><i class="fas fa-arrow-up"></i></button>
@@ -3680,8 +3866,9 @@ class LlmConfigApp extends foundry.applications.api.ApplicationV2 {
     const el = document.createElement("div");
     el.style.padding = "0.5rem";
     el.innerHTML = `${head}
-      <table style="width:100%"><thead><tr><th>Activo</th><th>Nombre</th><th>Tipo</th><th>URL</th><th>Modelo</th><th>API key</th><th></th></tr></thead>
-      <tbody>${rows || "<tr><td colspan=\"7\"><i>Sin backends: la IA usa el motor básico.</i></td></tr>"}</tbody></table>
+      <table style="width:100%"><thead><tr><th>Activo</th><th>Nombre</th><th>Tipo</th><th>URL</th><th>Modelo</th><th>API key</th><th>Sin razonar</th><th>Plazo (s)</th><th></th></tr></thead>
+      <tbody>${rows || "<tr><td colspan=\"9\"><i>Sin backends: la IA usa el motor básico.</i></td></tr>"}</tbody></table>
+      <p style="margin:.5rem 0 0;font-size:90%">Las peticiones salen de este navegador. Con Ollama en otro equipo: <code>OLLAMA_HOST=0.0.0.0</code> y <code>OLLAMA_ORIGINS</code> con la dirección de Foundry (o <code>*</code>); si Foundry va por https, el backend también.</p>
       <div style="display:flex;gap:.5rem;margin-top:.5rem">
         <button type="button" data-action="add"><i class="fas fa-plus"></i> Añadir</button>
         <button type="button" data-action="save"><i class="fas fa-save"></i> Guardar</button>
@@ -3725,21 +3912,31 @@ class LlmConfigApp extends foundry.applications.api.ApplicationV2 {
     const b = this.rows[Number(target.dataset.i)];
     if (!llmUsable({ ...b, enabled: true })) return ui.notifications.warn("Falta el tipo o el modelo.");
     ui.notifications.info(`Probando ${b.name}…`);
+    const pageHttps = globalThis.location?.protocol === "https:";
+    for (const w of llmConfigWarnings(b, { pageHttps })) ui.notifications.warn(`${b.name}: ${w}.`);
     try {
       const r = await testLlmBackend(b);
-      ui.notifications[r.ok ? "info" : "warn"](`${b.name}: ${r.ok ? "OK" : "responde, pero no eligió O1"} (${r.ms} ms) ${r.respuesta}`);
+      const extra = [r.tokens !== null ? `${r.tokens} tokens` : null, r.reasoning ? "el modelo ha razonado: activa \"Sin razonar\" o usa un modelo sin razonamiento" : null,
+        r.retriedWithoutNoThink ? "el proveedor no acepta reasoning_effort: se pide sin él" : null, r.ms > 15000 ? "lento para la partida: revisa el modelo o la GPU" : null].filter(Boolean).join("; ");
+      ui.notifications[r.ok && !r.reasoning ? "info" : "warn"](`${b.name}: ${r.ok ? "OK" : "responde, pero no eligió O1"} (${r.ms} ms${extra ? `; ${extra}` : ""}) ${r.respuesta}`, { permanent: !r.ok || r.reasoning });
     } catch (err) {
-      ui.notifications.error(`${b.name}: ${err.message}`);
+      const hint = llmErrorHint(err.message, { url: b.url, pageHttps });
+      ui.notifications.error(`${b.name}: ${err.message}${hint ? ` — ${hint}` : ""}`, { permanent: !!hint });
     }
   }
 
   static async #onSave() {
     this.#read();
     const clean = this.rows.filter((b) => b.name || b.model).map((b) => ({
-      name: b.name || b.model, type: LLM_TYPES[b.type] ? b.type : "openai_compat", url: b.url ?? "", model: b.model ?? "", apiKey: b.apiKey ?? "", enabled: b.enabled !== false
+      name: b.name || b.model, type: LLM_TYPES[b.type] ? b.type : "openai_compat", url: b.url ?? "", model: b.model ?? "", apiKey: b.apiKey ?? "", enabled: b.enabled !== false,
+      noThink: b.noThink !== false, timeoutSec: Number(b.timeoutSec) > 0 ? Math.min(300, Math.max(5, Number(b.timeoutSec))) : null
     }));
     await game.settings.set(MOD, "llmBackends", clean);
+    state.llmDown?.clear?.();
     ui.notifications.info(`${clean.length} backend(s) guardados en este navegador.`);
+    // v1.0.1: avisos de configuración (modelo con URL, http con Foundry en https…).
+    const pageHttps = globalThis.location?.protocol === "https:";
+    for (const b of clean) for (const w of llmConfigWarnings(b, { pageHttps })) ui.notifications.warn(`${b.name}: ${w}.`, { permanent: true });
     if (state.executor) addEvent({ type: "llm-config", backends: clean.map((b) => ({ name: b.name, type: b.type, model: b.model, url: b.url || "(por defecto)", enabled: b.enabled, key: b.apiKey ? "sí" : "no" })) });
   }
 }
@@ -4180,7 +4377,8 @@ function registerHooks() {
     if (!("initiative" in changes)) return;
     addEvent({ type: "initiative-set", combat: cbt.parent?.id, name: cbt.name, initiative: cbt.initiative, player: cbt.hasPlayerOwner });
     // v1.0.0: deshacer empates entre criaturas del mismo actor (una vez por ráfaga de tiradas)
-    if (cbt.parent?.getFlag(MOD, "encounter") && !cbt.hasPlayerOwner) {
+    // v1.0.1: también al tirar un PJ (empates PJ–hostil).
+    if (cbt.parent?.getFlag(MOD, "encounter")) {
       state.untie ??= new Map();
       clearTimeout(state.untie.get(cbt.parent.id));
       state.untie.set(cbt.parent.id, setTimeout(() => untieSameActor(cbt.parent, "empate"), 150));
@@ -4281,6 +4479,12 @@ function registerHooks() {
       const actor = effect.parent instanceof Actor ? effect.parent : effect.parent?.actor;
       if (!actor) return;
       const statuses = [...(effect.statuses ?? [])];
+      // v1.0.1 (diagnóstico de Hex): qué efectos se crean o se borran durante un combate del módulo, quién y de dónde.
+      // Comentario de los jugadores: "al aplicar el daño del Hex le quita los debuffos, pero mantiene la concentración".
+      if (ev !== "updateActiveEffect" && tokensOfActor(actor).some((t) => ourCombat(t.parent?.id)?.started)) {
+        addEvent({ type: ev === "deleteActiveEffect" ? "effect-deleted" : "effect-created", actor: actor.name, effect: effect.name ?? null, statuses,
+          origin: effect.origin ?? null, by: game.users.get(userId)?.name ?? null });
+      }
       for (const t of tokensOfActor(actor)) {
         schedule(t.parent, { kind: `${ev}${statuses.length ? ` (${statuses.join(",")})` : ""}`, doc: t.name, user: game.users.get(userId)?.name });
       }
@@ -4325,6 +4529,26 @@ function registerHooks() {
     endInvisibility(t, why);
   });
   Hooks.on("userConnected", () => refreshExecutor());
+  // v1.0.1: al terminar un combate del módulo, otro módulo o el sistema puede abrir una ventana para repartir XP (los
+  // jugadores la vieron quedarse en pantalla). La XP la entrega el módulo al completar la mazmorra: aceptarla la daría
+  // dos veces. Durante unos segundos tras borrar uno de nuestros combates, esas ventanas se cierran solas (ajuste).
+  Hooks.on("deleteCombat", (combat) => {
+    if (!combat?.getFlag?.(MOD, "encounter") || !game.settings.get(MOD, "closeXpAwardDialogs")) return;
+    state.xpGuardUntil = Date.now() + 10000;
+  });
+  const closeXp = (app) => {
+    try {
+      if (!(Date.now() < (state.xpGuardUntil ?? 0))) return;
+      const info = { title: String(app?.title ?? app?.options?.window?.title ?? app?.options?.title ?? ""), className: app?.constructor?.name ?? "", id: String(app?.id ?? app?.options?.id ?? "") };
+      if (String(info.id).startsWith(MOD) || !looksLikeXpAward(info)) return;
+      app.close?.();
+      addEvent({ type: "xp-dialog-closed", ...info, note: "ventana de repartir XP abierta al terminar un combate del módulo" });
+      log(`ventana de XP cerrada: ${info.title || info.className}`);
+    } catch (err) { /* nada */ }
+  };
+  Hooks.on("renderApplicationV2", closeXp);
+  Hooks.on("renderApplication", closeXp);
+  Hooks.on("renderDialog", closeXp);
   // Ajustes visibles pero aún no disponibles (ataques de oportunidad): se muestran desactivados. v0.7.0: Midi-QOL ya está (midiMode).
   Hooks.on("renderSettingsConfig", (app, html) => {
     const root = html instanceof HTMLElement ? html : html?.[0];
@@ -5024,7 +5248,7 @@ function plan(name) {
 }
 
 function report() {
-  const events = game.settings.get(MOD, "events") ?? [];
+  const events = allEvents();
   const by = (t) => events.filter((e) => e.type === t);
   const creates = by("combat-create");
   const lat = creates.map((e) => e.eventToCombatMs).filter(Number.isFinite);
@@ -5105,7 +5329,7 @@ function exportLog() {
   const data = {
     module: MOD, version: game.modules.get(MOD)?.version, foundry: game.version,
     system: `${game.system.id} ${game.system.version}`, exportedBy: game.user.name, exportedAt: new Date().toISOString(),
-    report: report(), events: game.settings.get(MOD, "events") ?? []
+    report: report(), events: allEvents()
   };
   const json = JSON.stringify(data, null, 2);
   const name = `${MOD}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
@@ -5119,6 +5343,8 @@ function exportLog() {
 }
 
 async function reset() {
+  pendingEvents.length = 0;
+  await writeQueue;
   await game.settings.set(MOD, "events", []);
   for (const k of Object.keys(state.counters)) state.counters[k] = 0;
   state.last = null; state.lastAi = null;
@@ -5211,6 +5437,10 @@ function mapWarnings(scene) {
   if (neg) out.push(`${neg} fuente(s) de oscuridad: dentro no hay luz (tampoco la global)`);
   const doors = scene.walls.filter((w) => w.door === C().DOOR.DOOR && w.ds === C().DOOR_STATE.CLOSED).length;
   if (doors) out.push(`${doors} puerta(s) cerradas: los hostiles inteligentes las abren (ajuste "Los hostiles abren puertas")`);
+  // v1.0.1: cuadrícula no cuadrada (sin cuadrícula o hexagonal): la IA funciona con una cuadrícula virtual, pero los
+  // tokens no caen en casillas y las distancias pueden no coincidir con las de Foundry.
+  const gt = scene.grid?.type ?? globalThis.CONST?.GRID_TYPES?.SQUARE ?? 1;
+  if (gt !== (globalThis.CONST?.GRID_TYPES?.SQUARE ?? 1)) out.push("cuadrícula no cuadrada (sin cuadrícula o hexagonal): la IA usa una cuadrícula cuadrada virtual; se recomienda cuadrícula cuadrada");
   return out;
 }
 
@@ -5241,11 +5471,12 @@ const core = {
   addEvent, say, isPC, hpOf, isAlive, isExecutor, designatedExecutor, configuredExecutorName,
   encounterRegions, parseEncounterRegion, pointInRegion, tokenInRegion, styleKey, freeCellsInRegion, occupiedCells, gridOf,
   MAP_TYPES, MAP_STYLES, resetLog: reset, exportLog, populateScene, onPcDamaged,
-  startInstanceEncounters, crToXp, DIFF_LABELS, mapWarnings
+  startInstanceEncounters, crToXp, DIFF_LABELS, mapWarnings,
+  llmWarmup: (why) => llmWarmup(why), flushEvents: () => flushEvents() // v1.0.1
 };
 
 // Pruebas en Node (sin Foundry): expone el core y algunas funciones internas.
-if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, pcDownedTurn, onPcDamaged, castsSpell, messageKind, state, syncUnconscious, movementBlock, computeSightings, canSee, combinedMods, targetForAttack, gridInfo, locates, npcTurn,
+if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, addEvent, allEvents, flushEvents, untieSameActor, ensureCombat, evaluate, pcDownedTurn, onPcDamaged, castsSpell, messageKind, state, syncUnconscious, movementBlock, computeSightings, canSee, combinedMods, targetForAttack, gridInfo, locates, npcTurn,
   isLit, approachPath, doorsOnPath, closedDoors, moveWallsNoDoors, mapWarnings, doAttack, onPcRollMessage, onPcSaveUsage, applyAllyHealing, driveTurn, extendAiDeadline, getCombatApi: () => combatApi };
 
 /* ======================= Init ======================= */
@@ -5278,7 +5509,12 @@ Hooks.once("init", () => {
   });
   reg("hiddenTrigger", { name: "Los hostiles ocultos por el GM disparan el encuentro", config: true, type: Boolean, default: false });
   reg("maxDistanceFt", { name: "Distancia máxima en zonas iluminadas (ft, 0 = sin límite)", config: true, type: Number, default: 0 });
+  reg("encounterTriggerFt", {
+    name: "Distancia máxima para empezar un encuentro (ft, 0 = sin límite)", hint: "Un hostil y un PJ que se ven más lejos no empiezan el combate ni se suman a uno en marcha hasta acercarse. Ya en combate, los hostiles siguen localizando a los PJ como antes.",
+    config: true, type: Number, default: 120
+  });
   reg("crossCheckCanvas", { name: "Contrastar muros con el backend de Foundry si la escena está en pantalla", config: true, type: Boolean, default: true });
+  reg("initiativeTiePc", { name: "Empate de iniciativa entre un PJ y un hostil: primero el PJ", config: true, type: Boolean, default: true });
   reg("initiativeTimeoutSec", {
     name: "Plazo para que los jugadores tiren iniciativa (s)", hint: "Al vencer, el módulo tira por los que falten y empieza el combate.",
     config: true, type: Number, default: 60
@@ -5295,7 +5531,15 @@ Hooks.once("init", () => {
     name: "Sin IA: pasar solos los turnos de los hostiles", hint: "Solo si la IA está desactivada. Desactiva ambos para que el GM los juegue a mano.",
     config: true, type: Boolean, default: true
   });
+  reg("closeXpAwardDialogs", {
+    name: "Cerrar las ventanas de repartir XP al terminar un combate", hint: "Otros módulos (o el sistema) pueden abrir una ventana de experiencia al terminar un combate. En las mazmorras la XP se entrega al completarla: aceptar esa ventana la daría dos veces.",
+    config: true, type: Boolean, default: true
+  });
   reg("applyNpcDamageToPcs", { name: "Aplicar automáticamente a los PJ el daño de los hostiles", config: true, type: Boolean, default: true });
+  reg("midiHiddenTab", {
+    name: "Ataques de la IA con la pestaña del ejecutor oculta", hint: "Con Midi-QOL y la pestaña de GM-Servidor en segundo plano, los ataques de Midi no terminan. Plan B: el módulo tira el ataque y el daño (sin reacciones de los jugadores). Lo mejor es dejar esa pestaña visible.",
+    config: true, type: String, default: "planB", choices: { planB: "Plan B del módulo (recomendado)", midi: "Midi-QOL igualmente" }
+  });
   reg("defeatMode", {
     name: "Derrota del grupo", hint: "Cuándo se pierde el combate (y la mazmorra). Al caer todos a 0 PG: como en la 0.x. Tras las salvaciones contra la muerte: los PJ a 0 PG tiran sus salvaciones en su turno; se pierde cuando todos están muertos o estabilizados a 0 PG (un 20 natural levanta al PJ).",
     config: true, type: String, default: "zero", choices: { zero: "Al caer todos a 0 PG", deathSaves: "Tras las salvaciones contra la muerte" }
@@ -5419,10 +5663,12 @@ Hooks.once("ready", () => {
       return out;
     },
     rotation: (name) => findTokenAnywhere(name)?.getFlag(MOD, "rotation") ?? null,
+    warmup: () => llmWarmup("consola"), // v1.0.1
+    paused: () => [...(state.llmDown ?? new Map()).entries()].map(([name, until]) => ({ name, hasta: new Date(until).toLocaleTimeString() })),
     active: llmActive
   };
   game.modules.get(MOD).api = {
-    report, exportLog, reset, check, watch, canSee, plan, npc, enc, llm,
+    report, exportLog, reset, check, watch, canSee, plan, npc, enc, llm, flushLog: () => flushEvents(),
     buildScene, setup, place, torch, door: setDoor, invisible: setInvisible, sense: setSense, next: nextTurn, SETUPS,
     combat: combatApi?.api ?? null, // v0.7.0
     // v1.0.0: repetir la migración desde mazmorra-poc-vision (force = true copia aunque ya haya valores nuevos)
@@ -5433,6 +5679,15 @@ Hooks.once("ready", () => {
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
   if (game.user.isGM) Object.assign(globalThis, { poc: game.modules.get(MOD).api, npc, enc, llm });
   refreshExecutor(true);
+  // v1.0.1: el registro se guarda por lotes: al cerrar la pestaña se guarda lo pendiente. Se anota cuándo la pestaña del
+  // ejecutor pasa a segundo plano (los ataques de Midi no terminan con la pestaña oculta) y se calientan los LLM locales.
+  globalThis.addEventListener?.("pagehide", () => flushEvents());
+  globalThis.document?.addEventListener?.("visibilitychange", () => {
+    if (!state.executor) return;
+    addEvent({ type: "executor-tab", visibility: globalThis.document.visibilityState });
+    if (globalThis.document.visibilityState === "hidden") flushEvents();
+  });
+  setTimeout(() => llmWarmup("arranque"), 5000);
   // v1.0.0: migración desde el módulo de pruebas (una vez) y aviso si sigue activo.
   legacyActiveWarning(MOD);
   const clientCopied = migrateClientSettings(MOD);

@@ -362,6 +362,8 @@ export class Executor {
       };
     });
     this.event({ type: "room-created", run: runId, creator: this.userName(userId), mode, difficulty: diff, template });
+    // v1.0.1: los LLM locales cargan el modelo mientras el grupo se prepara (la carga en frío retrasaba el primer plan).
+    try { this.core.llmWarmup?.("sala"); } catch (err) { /* opcional */ }
     return { runId };
   }
 
@@ -937,6 +939,12 @@ export class Executor {
       // (F4, 17/10: "Cannot read properties of undefined (reading '_id')").
       if (!m.exit.combatRemoved && scene) {
         const indiv = Object.values(EXIT).includes(reason);
+        // v1.0.1: el token se marca como "saliendo" antes de sacarlo del combate: las evaluaciones de visión lo ignoran
+        // y no lo vuelven a añadir mientras se borra (antes quedaba un combatiente nulo, "Contendiente desconocido").
+        const leavingTok = scene.tokens.get(m.tokenId);
+        if (leavingTok) {
+          try { await leavingTok.update({ [`flags.${this.core.MOD}.leaving`]: true }, { [this.core.MOD]: { setup: true } }); } catch (err) { /* sigue */ }
+        }
         let res = [];
         try {
           res = indiv ? await removePcFromCombats(this.core, scene.id, m.tokenId) : await deleteCombats(this.core, scene.id);

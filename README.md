@@ -16,7 +16,7 @@ críticos, daño y efectos. Sin Midi, el módulo usa su propio plan B.
 
 | | Versión |
 |---|---|
-| Foundry VTT | 14 (probado en 14.370) |
+| Foundry VTT | 14 (probado en 14.371) |
 | Sistema dnd5e | 5.3 o posterior (probado en 6.1.2) |
 | Midi-QOL (opcional) | La que pida tu versión de dnd5e: 14.7.x con dnd5e 6.1; 14.6.x con dnd5e 6.0. Necesita DAE. |
 
@@ -37,6 +37,9 @@ Las actualizaciones aparecen en Foundry como cualquier otro módulo.
 1. **Cuenta ejecutora.**
    - Crea un usuario GM dedicado (por ejemplo *GM-Servidor*) y elígelo en *Configurar ajustes → Mazmorras diarias → Cuenta GM ejecutora*.
    - Ese navegador tiene que estar abierto mientras se juega: es quien mueve a las criaturas y lleva las partidas.
+   - Con Midi-QOL, deja **su pestaña visible** (o en una ventana propia sin minimizar). Con la pestaña en segundo plano,
+     los ataques de Midi no terminan; el módulo los resuelve entonces con su plan B, sin reacciones de los jugadores
+     (ajuste *Ataques de la IA con la pestaña del ejecutor oculta*).
 2. **Macros.** En GM-Servidor: `await dg.installMacros()`.
    - Las de jugador (*Mazmorra: abrir*, *huir*, *mis acciones*, *correr*, *daño directo*) las ven todos.
    - Las de GM y las de pruebas, solo los GM.
@@ -44,7 +47,8 @@ Las actualizaciones aparecen en Foundry como cualquier otro módulo.
    - una región **INICIO** con sitio para todos los jugadores de la sala;
    - regiones `Encuentro-<ID>-<dificultad 0–3>-<tipo>` con su reserva de criaturas, o un estilo de mapa para que el módulo las pueble.
 
-   Compruébalas con la macro *Mazmorras GM · Validar plantillas*.
+   Compruébalas con la macro *Mazmorras GM · Validar plantillas*. Usa cuadrícula **cuadrada**: sin cuadrícula o con
+   hexágonos, la IA funciona con una cuadrícula virtual, pero las distancias pueden no coincidir.
 4. **Personajes.** Cada jugador necesita un personaje asignado (*Configuración de usuario → Personaje*).
 5. **Midi-QOL**, si lo usas: ejecuta *Mazmorras GM · Midi-QOL: comprobar* y ajusta Midi según la tabla siguiente.
 
@@ -64,6 +68,29 @@ Las actualizaciones aparecen en Foundry como cualquier otro módulo.
 | Rules | Unseen/Invisible attackers, Hidden attackers | **Do not apply** (lo hace el módulo) |
 | Rules | Check weapon range | Fail beyond long range |
 | Mechanics | Mark defeated in combat tracker (GM) | Como quieras: el módulo evita que se agrupen criaturas iguales |
+
+Armas con daño extra contra un tipo de criatura (por ejemplo, la *espada matadragones*): si el daño extra está como una
+parte más del daño, sin condición, se suma contra cualquier objetivo. Ponle una condición (daño condicional de Midi o una
+macro) para que solo cuente contra ese tipo.
+
+### LLM (opcional)
+
+Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de Foundry. Configúralas en
+*Backends LLM → Configurar* de ese navegador y pulsa **Probar** en cada una.
+
+- **Ollama en otro equipo:**
+  - `OLLAMA_HOST=0.0.0.0:11434` (que escuche en la red);
+  - `OLLAMA_ORIGINS` con la dirección de Foundry (por ejemplo `https://foundry.midominio.com`) o `*` en una red de confianza;
+  - `OLLAMA_KEEP_ALIVE=-1` (el modelo se queda cargado; la primera petición en frío puede tardar mucho).
+
+  Reinicia Ollama después de cambiarlas. Si Foundry va por **https**, el backend también tiene que ir por https (por
+  ejemplo detrás de un proxy); el navegador bloquea las peticiones http desde una página https.
+- **Modelos que razonan** (Qwen3, Qwen3.5…): deja marcada la columna *Sin razonar* (envía `reasoning_effort: "none"`).
+  Sin ella, Qwen3.5-9B tardó 24 s en una prueba que con ella tarda menos de 1 s.
+- En el campo *Modelo* va solo el nombre del modelo (`qwen2.5:7b`), nunca la URL.
+- Para comprobar un backend fuera de Foundry, con curl:
+  - `curl -i https://<backend>/v1/models -H "Origin: https://<tu-foundry>"` tiene que dar 200 con la cabecera `Access-Control-Allow-Origin`;
+  - sin la cabecera `Origin`, curl no comprueba el CORS (por eso puede funcionar con curl y fallar en Foundry).
 
 ## Cómo se juega
 
@@ -87,6 +114,11 @@ Las actualizaciones aparecen en Foundry como cualquier otro módulo.
   - *partidas por día* (0 = sin límite);
   - *el límite cuenta por* jugador o por personaje;
   - *zona horaria del cambio de día* (por defecto, `Europe/Madrid`).
+- **Encuentros:**
+  - *distancia máxima para empezar un encuentro* (por defecto 120 ft; 0 = sin límite);
+  - *empate de iniciativa entre un PJ y un hostil: primero el PJ*;
+  - *cerrar las ventanas de repartir XP al terminar un combate* (la XP la entrega el módulo al completar la mazmorra;
+    aceptar esas ventanas la daría dos veces).
 - **Derrota del grupo:**
   - *al caer todos a 0 PG*;
   - o *tras las salvaciones contra la muerte* (se pierde cuando todos están muertos o estabilizados a 0 PG).
@@ -97,6 +129,7 @@ Las actualizaciones aparecen en Foundry como cualquier otro módulo.
   - *maestrías de arma automáticas*.
 - **IA:**
   - *los hostiles abren puertas* (solo los inteligentes, todos o ninguno);
-  - servidores del LLM (*Backends LLM → Configurar*);
-  - tiempo máximo del turno.
+  - servidores del LLM (*Backends LLM → Configurar*), con plazo propio y *sin razonar* por servidor;
+  - tiempo máximo del turno;
+  - *ataques de la IA con la pestaña del ejecutor oculta* (plan B del módulo o Midi-QOL igualmente).
 - **Recompensas y loot:** *Mazmorra diaria: recompensas y loot → Configurar*. Las tablas de loot se crean con la macro *Mazmorras GM · Tablas de loot*.

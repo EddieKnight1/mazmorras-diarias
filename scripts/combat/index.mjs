@@ -545,7 +545,9 @@ export function initCombat(ctx) {
       const total = used + stand + ft;
       const over = total > limit + 0.01;
       const why = `${Math.round(ft)} ft${stand ? ` + ${stand} ft por levantarse` : ""}; llevas ${used} de ${limit} ft${eco.dash ? " (corriendo)" : ""}`;
-      if (over && mode === "strict") return { block: true, why: `No te quedan pies de movimiento: ${why}.` };
+      // v1.0.1: mensaje claro (antes "No te quedan pies de movimiento: 30 ft; llevas 0 de 20 ft").
+      const left = Math.max(0, limit - used);
+      if (over && mode === "strict") return { block: true, why: `Ese movimiento es de ${Math.round(ft + stand)} ft${stand ? ` (${stand} ft por levantarse)` : ""} y solo te quedan ${left} ft (llevas ${used} de ${limit} ft${eco.dash ? ", corriendo" : ""}).` };
       pendingMove.set(doc.id, { cost: ft + stand, stood: prone, over, limit, used, why, at: Date.now() });
       return null;
     } catch (err) {

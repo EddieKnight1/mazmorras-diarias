@@ -102,8 +102,13 @@ export async function npcAttackMidi(ctx, { token, targetToken, activity, advanta
     await ctx.addEvent({ type: "midi-fallback", npc: token.name, activity: activity.name, why: error ?? "Midi no arrancó el uso", ms: Date.now() - t0 });
     return null;
   }
+  // v1.0.1: si se agotó el plazo, se intenta abortar el uso que se quedó colgado (si se reanudara después aplicaría su
+  // daño fuera del turno, y el plan B lo duplicaría). Solo cuenta como abortado si se encuentra el workflow.
+  let abortedWorkflow = false;
+  if (timeout && !wf) abortedWorkflow = await abortHungWorkflow(MidiQOL, activity).catch(() => false);
   if (!wf || wf.aborted) {
-    await ctx.addEvent({ type: "midi-attack-incomplete", npc: token.name, target: targetToken.name, timeout, error, aborted: !!wf?.aborted, ms: Date.now() - t0 });
+    await ctx.addEvent({ type: "midi-attack-incomplete", npc: token.name, target: targetToken.name, timeout, error, aborted: !!wf?.aborted, abortedWorkflow,
+      tabHidden: globalThis.document?.visibilityState === "hidden", ms: Date.now() - t0 });
   }
   const hitDocs = docsOf(wf?.hitTargets);
   const hit = hitDocs.some((d) => d.id === targetToken.id);
@@ -132,9 +137,28 @@ export async function npcAttackMidi(ctx, { token, targetToken, activity, advanta
   }
   return {
     hit, crit, fumble, total, raw, applied, appliedBy, before: before.value, after: after.value,
-    saves: docsOf(wf?.saves).length + docsOf(wf?.failedSaves).length, workflowId: wf?.id ?? null, timeout, error,
+    saves: docsOf(wf?.saves).length + docsOf(wf?.failedSaves).length, workflowId: wf?.id ?? null, timeout, error, abortedWorkflow,
     advMode: wf?.attackRoll?.hasAdvantage ? "ventaja" : wf?.attackRoll?.hasDisadvantage ? "desventaja" : "normal"
   };
+}
+
+/** v1.0.1: busca el workflow de Midi de esta actividad y lo aborta. true si lo encontró. Sin probar en Foundry. */
+async function abortHungWorkflow(MidiQOL, activity) {
+  const W = MidiQOL?.Workflow;
+  if (!W) return false;
+  const ids = [activity?.uuid, activity?.item?.uuid].filter(Boolean);
+  let wf = null;
+  for (const id of ids) { try { wf = W.getWorkflow?.(id) ?? null; } catch (err) { wf = null; } if (wf) break; }
+  if (!wf && W.workflows && typeof W.workflows.values === "function") {
+    for (const w of W.workflows.values()) if (w?.activity?.uuid === activity?.uuid) { wf = w; break; }
+  }
+  if (!wf) return false;
+  try {
+    wf.aborted = true;
+    if (typeof wf.abort === "function") await wf.abort();
+    if (typeof W.removeWorkflow === "function") W.removeWorkflow(wf.id ?? wf.uuid);
+  } catch (err) { /* marcado como abortado igualmente */ }
+  return true;
 }
 
 /**

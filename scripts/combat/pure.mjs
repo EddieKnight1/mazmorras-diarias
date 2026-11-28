@@ -345,3 +345,92 @@ export function untiePlan(combatants, rnd = Math.random) {
   return out;
 }
 
+
+/* ======================= v1.0.1 ======================= */
+
+/**
+ * Velocidad de movimiento de la IA: la mayor entre andar, volar, trepar y nadar (en ese orden de preferencia si empatan).
+ * Antes solo se leía `walk`, y el Manto oscuro o la Avispa gigante (andar 10 ft, volar 30–50 ft) avanzaban 10 ft.
+ * Agarrado o apresado = 0. `action` es la acción de movimiento de Foundry v14 que corresponde ("walk", "fly"…). Pura.
+ */
+export function bestSpeed(movement = {}, statuses = new Set()) {
+  const has = (s) => (statuses?.has ? statuses.has(s) : Array.isArray(statuses) && statuses.includes(s));
+  if (has("grappled") || has("restrained")) return { ft: 0, action: "walk", hover: false };
+  const n = (k) => { const v = Number(movement?.[k]); return Number.isFinite(v) && v > 0 ? v : 0; };
+  const walkRaw = Number(movement?.walk);
+  const walk = Number.isFinite(walkRaw) ? Math.max(0, walkRaw) : (n("fly") || n("climb") || n("swim") ? 0 : 30);
+  let best = { ft: walk, action: "walk" };
+  for (const [k, action] of [["fly", "fly"], ["climb", "climb"], ["swim", "swim"]]) if (n(k) > best.ft) best = { ft: n(k), action };
+  return { ...best, hover: !!movement?.hover };
+}
+
+/** Letra del n-ésimo ejemplar (1 → A … 26 → Z, 27 → AA…). Pura. */
+export function letterOf(n) {
+  let k = Math.max(1, Math.floor(Number(n) || 1)), s = "";
+  while (k > 0) { k -= 1; s = String.fromCharCode(65 + (k % 26)) + s; k = Math.floor(k / 26); }
+  return s;
+}
+
+/**
+ * Empates de iniciativa entre un PJ y un hostil (v1.0.1): actúa primero el PJ; el hostil baja 0,005 (no choca con las
+ * centésimas del desempate entre criaturas del mismo actor). Recibe la lista ya desempatada. Pura.
+ */
+export function pcTiePlan(combatants) {
+  const valid = (c) => c.initiative !== null && c.initiative !== undefined && Number.isFinite(Number(c.initiative));
+  const pcVals = new Set(combatants.filter((c) => valid(c) && c.hasPlayerOwner).map((c) => Number(c.initiative)));
+  const taken = new Set(combatants.filter(valid).map((c) => Number(c.initiative)));
+  const out = [];
+  for (const c of combatants) {
+    if (!valid(c) || c.hasPlayerOwner || !pcVals.has(Number(c.initiative))) continue;
+    let v = Number(c.initiative), i = 0;
+    do { i += 1; v = Math.round((Number(c.initiative) - i * 0.005) * 1000) / 1000; } while (taken.has(v) && i < 50);
+    taken.add(v);
+    out.push({ _id: c.id, initiative: v, from: c.initiative, name: c.name });
+  }
+  return out;
+}
+
+/**
+ * Cuerpo de una petición `openai_compat` (v1.0.1). Con `noThink` (por defecto) se añade `reasoning_effort: "none"`: en
+ * Ollama desactiva el razonamiento de Qwen3/3.5 (24 s y 2.051 tokens → 0,8 s y 13 tokens en la prueba del 28/11). Pura.
+ */
+export function openAiBody(b, system, user, { noThink = b?.noThink !== false } = {}) {
+  const body = { model: b.model, messages: [{ role: "system", content: system }, { role: "user", content: user }] };
+  if (noThink) body.reasoning_effort = "none";
+  return body;
+}
+
+/** ¿El error HTTP del proveedor rechaza el parámetro de razonamiento? (para reintentar sin él). Pura. */
+export const rejectsReasoningParam = (status, text) => Number(status) === 400 && /reasoning/i.test(String(text ?? ""));
+
+/**
+ * Avisos de la configuración de un backend LLM (v1.0.1). `pageHttps`: la página de Foundry va por https. Pura.
+ */
+export function llmConfigWarnings(b, { pageHttps = false } = {}) {
+  const out = [];
+  const url = String(b?.url ?? "").trim(), model = String(b?.model ?? "").trim();
+  if (/^https?:\/\//i.test(model)) out.push("el campo Modelo contiene una URL: ahí va el nombre del modelo (p. ej. qwen2.5:7b) y la URL en su campo");
+  if (pageHttps && /^http:\/\//i.test(url)) out.push("Foundry va por https y esta URL es http://: el navegador la bloquea (contenido mixto). Usa https");
+  if (url && !/^https?:\/\//i.test(url)) out.push("la URL debe empezar por http:// o https://");
+  return out;
+}
+
+/** Explicación de un fallo de la prueba de un backend (v1.0.1): "Failed to fetch" no dice nada por sí solo. Pura. */
+export function llmErrorHint(message, { url = "", pageHttps = false } = {}) {
+  const m = String(message ?? "");
+  if (/failed to fetch|networkerror|load failed/i.test(m)) {
+    if (pageHttps && /^http:\/\//i.test(url)) return "contenido mixto: Foundry va por https y el backend por http; el navegador lo bloquea";
+    return "el navegador bloqueó o no pudo hacer la petición: CORS (en Ollama, OLLAMA_ORIGINS), servidor apagado o inaccesible desde este navegador, o IP privada desde una página pública. El motivo exacto está en la consola (F12)";
+  }
+  if (/tiempo agotado/i.test(m)) return "el servidor no respondió a tiempo: modelo cargándose en frío, modelo que razona (activa \"Sin razonamiento\") o GPU sin memoria suficiente";
+  if (/HTTP 403/.test(m)) return "403: el servidor rechaza el origen (en Ollama, OLLAMA_ORIGINS) o el proxy no deja pasar la petición";
+  if (/HTTP 404/.test(m) && /model/i.test(m)) return "404: el modelo no existe en ese servidor (revisa el nombre del campo Modelo)";
+  if (/HTTP 401/.test(m)) return "401: falta la API key o no es válida";
+  return null;
+}
+
+/** ¿Es una ventana de "repartir experiencia" de otro módulo o del sistema? (por título o nombre de clase). Pura. */
+export function looksLikeXpAward({ title = "", className = "", id = "" } = {}) {
+  const s = `${title} ${className} ${id}`;
+  return /\baward\b|award\s*xp|experiencia|experience|\bxp\b|\bpx\b/i.test(s);
+}

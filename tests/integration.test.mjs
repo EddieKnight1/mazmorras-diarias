@@ -467,5 +467,153 @@ await t("DF1 IA: hostil marcado como derrotado pero vivo → se desmarca y juega
   game.combats.delete(combat.id);
 });
 
+// ---------- v1.0.1 ----------
+function meleeNpc(name, { walk = 30, fly = 0, hover = false } = {}) {
+  const npcA = F.mkActor({ name });
+  npcA.system.attributes.movement = { walk, fly, hover };
+  const act = { id: "a1", uuid: `Item.${name}.Activity.a1`, name: "Aguijón", type: "attack", attack: { type: { value: "melee" } }, effects: [], _source: { attack: { type: { value: "melee" } } },
+    getDamageConfig: () => ({ rolls: [] }), rollAttack: async () => [{ total: 15, isCritical: false, isFumble: false }], rollDamage: async () => [{ total: 3, options: { type: "piercing" } }] };
+  const item = { id: `it${name}`, name: "Aguijón", type: "weapon", uuid: `Item.${name}`, effects: new F.Coll(), flags: {}, system: { activities: new F.Coll([act]), range: { reach: 5 }, properties: new Set(), description: { value: "" } } };
+  act.item = item; npcA.items = new F.Coll([item]);
+  return npcA;
+}
+function combatOf(s, pc, npc) {
+  const cbs = [{ id: "p", tokenId: pc.id, token: pc, actor: pc.actor, name: pc.name, hasPlayerOwner: true }, { id: "n", tokenId: npc.id, token: npc, actor: npc.actor, name: npc.name, hidden: false, defeated: false }];
+  const combat = { id: F.nid("c"), started: true, round: 1, combatants: new F.Coll(cbs), flags: { [MOD]: { encounter: true } }, _source: { scene: s.id }, scene: s, getFlag(m, k) { return this.flags?.[m]?.[k]; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; } };
+  combat.combatant = combat.combatants.get("n");
+  game.combats.set(combat.id, combat);
+  return combat;
+}
+
+await t("V101-1 IA: la Avispa gigante (andar 10, volar 50) vuela 50 ft y llega", async () => {
+  delete globalThis.MidiQOL; game.modules.delete("midi-qol");
+  const s = F.mkScene({ global: true });
+  const pcA = F.mkActor({ name: "Xandor", type: "character", owner: true, hp: 42, max: 42, ac: 10 });
+  const pc = F.mkToken(s, pcA, { c: 12, r: 5, disposition: 1 });
+  const npc = F.mkToken(s, meleeNpc("Avispa", { walk: 10, fly: 50 }), { c: 2, r: 5 });
+  let action = null;
+  const move0 = npc.move.bind(npc);
+  npc.move = async (wps, o) => { action = wps.at(-1).action; return move0(wps, o); };
+  const combat = combatOf(s, pc, npc);
+  const res = await M.npcTurn(combat, combat.combatant, `${combat.id}:1:n`);
+  assert.equal(action, "fly");
+  assert.equal(npc.x, 1100, "a 5 ft del PJ (10 casillas en un turno)");
+  assert.equal(res, "impacta");
+  game.combats.delete(combat.id);
+});
+
+await t("V101-2 IA en escena sin cuadrícula: ataca con la cuadrícula virtual (antes se saltaba el turno)", async () => {
+  const s = F.mkScene({ global: true });
+  s.grid.type = 0; // sin cuadrícula
+  const pcA = F.mkActor({ name: "Nacht", type: "character", owner: true, hp: 30, max: 30, ac: 10 });
+  const pc = F.mkToken(s, pcA, { c: 6, r: 5, disposition: 1 });
+  pc.x = 612; pc.y = 497; pc._source = { x: 612, y: 497 }; // no cae en casilla
+  const npc = F.mkToken(s, meleeNpc("Knight"), { c: 5, r: 5 });
+  const combat = combatOf(s, pc, npc);
+  const res = await M.npcTurn(combat, combat.combatant, `${combat.id}:1:n`);
+  assert.equal(res, "impacta");
+  assert.equal(pcA.system.attributes.hp.value, 27);
+  const w = M.mapWarnings(s);
+  assert.ok(w.some((x) => /cuadrícula no cuadrada/.test(x)), "aviso al validar");
+  game.combats.delete(combat.id);
+});
+
+await t("V101-3 Midi con la pestaña del ejecutor oculta: plan B, sin llamar a Midi", async () => {
+  const { s, pc, npc, activity, pcA } = fightScene();
+  let midiCalled = false;
+  midiSetup(async () => { midiCalled = true; return undefined; });
+  globalThis.document.visibilityState = "hidden";
+  try {
+    F.queueRolls(1);
+    const res = await M.doAttack(s, npc, pc, { activity, label: "x", name: "Draining Swipe", mode: "melee" });
+    assert.equal(midiCalled, false);
+    assert.equal(res, "impacta");
+    assert.equal(pcA.system.attributes.hp.value, 15);
+  } finally { globalThis.document.visibilityState = "visible"; }
+});
+
+await t("V101-4 Midi no termina (timeout sin tirada): «sin resolver», no «falla», y aviso en el chat", async () => {
+  const { s, pc, npc, activity, pcA } = fightScene();
+  midiSetup(async () => undefined);
+  const api = M.getCombatApi();
+  const orig = api.npcAttack;
+  api.npcAttack = async () => ({ hit: false, crit: false, fumble: false, total: null, raw: 0, applied: false, before: 20, after: 20, timeout: true, abortedWorkflow: false });
+  try {
+    const before = F.chat.length;
+    const res = await M.doAttack(s, npc, pc, { activity, label: "x", name: "Draining Swipe", mode: "melee" });
+    assert.equal(res, "sin-resolver");
+    assert.ok(F.chat.slice(before).some((m) => /no se ha podido resolver/.test(m.content ?? "")));
+    assert.equal(pcA.system.attributes.hp.value, 20);
+  } finally { api.npcAttack = orig; }
+});
+
+await t("V101-5 Midi no termina y la pestaña está oculta con el uso abortado: plan B", async () => {
+  const { s, pc, npc, activity, pcA } = fightScene();
+  midiSetup(async () => undefined);
+  const api = M.getCombatApi();
+  const orig = api.npcAttack;
+  api.npcAttack = async () => { globalThis.document.visibilityState = "hidden"; return { hit: false, total: null, raw: 0, timeout: true, abortedWorkflow: true }; };
+  try {
+    F.setSetting("midiHiddenTab", "midi"); // para que llegue a Midi con la pestaña visible al empezar
+    const resMidi = await M.doAttack(s, npc, pc, { activity, label: "x", name: "Draining Swipe", mode: "melee" });
+    assert.equal(resMidi, "sin-resolver", "con el ajuste «Midi igualmente» no hay plan B");
+    globalThis.document.visibilityState = "visible";
+    F.setSetting("midiHiddenTab", "planB");
+    F.queueRolls(1);
+    const res = await M.doAttack(s, npc, pc, { activity, label: "x", name: "Draining Swipe", mode: "melee" });
+    assert.equal(res, "impacta");
+    assert.equal(pcA.system.attributes.hp.value, 15);
+  } finally { api.npcAttack = orig; globalThis.document.visibilityState = "visible"; F.setSetting("midiHiddenTab", "planB"); }
+});
+
+await t("V101-6 PJ saliendo (flag leaving): no se ve ni se vuelve a añadir al combate", async () => {
+  delete globalThis.MidiQOL; game.modules.delete("midi-qol");
+  const s = F.mkScene({ global: true });
+  const a = F.mkToken(s, F.mkActor({ name: "Xandor", type: "character", owner: true, hp: 20, max: 20 }), { c: 5, r: 5, disposition: 1 });
+  const k = F.mkToken(s, F.mkActor({ name: "Kuromori", type: "character", owner: true, hp: 0, max: 12 }), { c: 5, r: 6, disposition: 1 });
+  F.mkToken(s, F.mkActor({ name: "Jefe B" }), { c: 7, r: 5 });
+  await k.setFlag(MOD, "leaving", true);
+  const { pcs } = M.computeSightings(s);
+  assert.deepEqual(pcs.map((t) => t.name), ["Xandor"]);
+  assert.ok(a);
+});
+
+await t("V101-7 fin del combate: un hostil del combate con otra disposición impide la victoria", async () => {
+  const s = F.mkScene({ global: true });
+  const pc = F.mkToken(s, F.mkActor({ name: "Eddie", type: "character", owner: true, hp: 20, max: 20 }), { c: 5, r: 5, disposition: 1 });
+  const pirate = F.mkToken(s, F.mkActor({ name: "Pirata", hp: 0, max: 10 }), { c: 6, r: 5 });
+  const ghost = F.mkToken(s, F.mkActor({ name: "Fantasma", hp: 20, max: 20 }), { c: 9, r: 5, disposition: 0 });
+  const cbs = [pc, pirate, ghost].map((t, i) => ({ id: `c${i}`, tokenId: t.id, token: t, actor: t.actor, name: t.name, hasPlayerOwner: i === 0 }));
+  let deleted = false;
+  const combat = { id: F.nid("c"), started: true, round: 3, combatants: new F.Coll(cbs), flags: { [MOD]: { encounter: true } }, _source: { scene: s.id }, scene: s,
+    getFlag(m, k) { return this.flags?.[m]?.[k]; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; }, async delete() { deleted = true; game.combats.delete(this.id); } };
+  game.combats.set(combat.id, combat);
+  const sides = M.combatSides(combat);
+  assert.deepEqual(sides.hostiles.map((t) => t.name).sort(), ["Fantasma", "Pirata"]);
+  assert.equal(deleted, false);
+  game.combats.delete(combat.id);
+});
+
+await t("V101-9 detección: hostil iluminado a 200 ft no empieza el encuentro (límite 120 ft)", async () => {
+  const s = F.mkScene({ global: true });
+  F.mkToken(s, F.mkActor({ name: "Xandor", type: "character", owner: true, hp: 20, max: 20 }), { c: 2, r: 5, disposition: 1 });
+  F.mkToken(s, F.mkActor({ name: "Manto" }), { c: 42, r: 5 });
+  const n0 = game.combats.size;
+  await M.evaluate(s, { kind: "prueba", at: Date.now() });
+  assert.equal(game.combats.size, n0, "sin combate");
+  assert.ok(M.allEvents().some((e) => e.type === "sighting-too-far" && e.scene === s.name));
+  game.scenes.delete(s.id);
+});
+
+await t("V101-8 registro por lotes: addEvent no escribe al momento; flushLog lo guarda todo", async () => {
+  F.setSetting("events", []);
+  await M.addEvent({ type: "prueba-1" });
+  await M.addEvent({ type: "prueba-2" });
+  assert.equal(game.settings.get(MOD, "events").length, 0, "aún en memoria");
+  assert.equal(M.allEvents().filter((e) => /^prueba-/.test(e.type)).length, 2, "el informe ve los pendientes");
+  await game.modules.get(MOD).api.flushLog();
+  assert.deepEqual(game.settings.get(MOD, "events").map((e) => e.type).filter((x) => /^prueba-/.test(x)), ["prueba-1", "prueba-2"]);
+});
+
 console.log(`\n${n - fail}/${n} pruebas de integración`);
 process.exit(fail ? 1 : 0);
