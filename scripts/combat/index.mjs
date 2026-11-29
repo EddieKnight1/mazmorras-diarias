@@ -13,7 +13,7 @@
 // ctx: funciones internas de main.mjs (visión, estados, daño, chat, registro, rejilla…).
 
 import * as P from "./pure.mjs";
-import { midiStatus, useMidi, midiConfig, npcAttackMidi, registerMidiClientHooks } from "./midi.mjs";
+import { midiStatus, useMidi, midiConfig, npcAttackMidi, registerMidiClientHooks, registerAiRollGuard, aiRollOf, beginAiRoll, endAiRoll } from "./midi.mjs";
 import RIDERS from "../rules/rider-rules.js";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -111,11 +111,49 @@ export function initCombat(ctx) {
   /* ======================= IA: ataque con Midi ======================= */
   async function npcAttack({ scene, combat, token, targetToken, pick, advantage, disadvantage }) {
     if (!useMidi(MOD)) return null;
+    const attackMode = npcAttackMode(pick.activity, token, targetToken)?.mode ?? null;
     return npcAttackMidi({
       MOD, addEvent: ctx.addEvent,
       extendAiDeadline: (ms) => ctx.extendAiDeadline(combat?.id, ms),
       applyFallback: (damages) => targetToken.actor.applyDamage(damages)
-    }, { token, targetToken, activity: pick.activity, advantage, disadvantage });
+    }, { token, targetToken, activity: pick.activity, advantage, disadvantage, attackMode });
+  }
+
+  /**
+   * v1.0.2: modo de ataque de la IA (cuerpo a cuerpo, a dos manos, lanzada…) según la distancia al objetivo. Sin él, Midi
+   * abre el diálogo de tirada con las armas arrojadizas y el ataque se queda esperando. null si el arma no tiene modos.
+   */
+  function npcAttackMode(activity, token, targetToken) {
+    try {
+      const item = itemOf(activity);
+      if (!item || !token || !targetToken) return null;
+      const sysModes = list(item.system?.attackModes).map((m) => m?.value ?? m).filter((m) => typeof m === "string");
+      const modes = sysModes.length ? sysModes : attackModesOf(activity, item);
+      if (!modes.length) return null;
+      const scene = token.parent;
+      const size = scene?.grid?.size ?? 100, dist = scene?.grid?.distance ?? 5;
+      const distFt = P.tokenGapFt(boxOf(token, size), boxOf(targetToken, size), size, dist);
+      const props = item.system?.properties;
+      const has = (k) => !!(props?.has?.(k) || (Array.isArray(props) && props.includes(k)));
+      const reachFt = Number(item.system?.range?.reach) || (has("rch") ? 10 : 5);
+      const shield = Number(token.actor?.system?.attributes?.ac?.shield) > 0
+        || list(token.actor?.items).some((i) => i.type === "equipment" && i.system?.type?.value === "shield" && i.system?.equipped);
+      return P.npcAttackModeDecision({ modes, distFt, reachFt, rangeFt: item.system?.range?.value, longFt: item.system?.range?.long, shield });
+    } catch (err) {
+      console.warn(`${MOD} | modo de ataque de la IA`, err);
+      return null;
+    }
+  }
+
+  /** v1.0.2: plan B con Midi activo: Midi también envuelve rollAttack. Marca el ataque de la IA y devuelve la config. */
+  function npcPlanBRoll(activity, token, targetToken, cfg, advMode) {
+    const d = npcAttackMode(activity, token, targetToken);
+    if (d?.mode) {
+      cfg.attackMode = d.mode;
+      cfg.midiOptions = { ...(cfg.midiOptions ?? {}), workflowOptions: { ...(cfg.midiOptions?.workflowOptions ?? {}), attackMode: d.mode } };
+    }
+    beginAiRoll(activity, { npc: token.name, target: targetToken.name, mode: d?.mode ?? null, adv: advMode, addEvent: ctx.addEvent });
+    return { mode: d?.mode ?? null, done: () => endAiRoll(activity, { closeDialogs: true }) };
   }
 
   /* ======================= IA: efectos secundarios ======================= */
@@ -443,7 +481,17 @@ export function initCombat(ctx) {
     const cbt = c?.combatants.get(p.combatantId);
     if (!cbt) return;
     // v1.0.0: una actividad de Correr (Dash, p. ej. en Acción astuta) duplica el movimiento del turno.
-    if (/\b(dash|correr|carrera)\b/i.test(`${activity?.name ?? ""} ${itemOf(activity)?.name ?? ""} ${activity?.identifier ?? ""}`)) p.next = { ...p.next, dash: (p.next.dash || 0) + 1 };
+    // v1.0.2: también "esprintar"/"sprint".
+    if (P.isDashUse({ name: activity?.name, itemName: itemOf(activity)?.name, identifier: activity?.identifier })) p.next = { ...p.next, dash: (p.next.dash || 0) + 1 };
+    // v1.0.2: conjuro o actividad de teletransporte (Paso brumoso, Puerta dimensional…): el siguiente movimiento no cuenta.
+    {
+      const tpFt = P.teleportRangeFt({ type: activity?.type, name: activity?.name, itemName: itemOf(activity)?.name, identifier: itemOf(activity)?.system?.identifier,
+        rangeFt: Number(activity?.range?.value ?? itemOf(activity)?.system?.range?.value) || null, units: activity?.range?.units ?? itemOf(activity)?.system?.range?.units });
+      if (tpFt > 0) {
+        p.next = { ...p.next, teleportFt: tpFt };
+        ui.notifications.info(`${cbt.name}: mueve el token hasta ${tpFt} ft en línea recta; no gasta movimiento.`);
+      }
+    }
     try { await cbt.setFlag(MOD, "economy", p.next); } catch (err) { console.warn(`${MOD} | economía: no se pudo anotar`, err); }
     const item = itemOf(activity);
     if (p.override) {
@@ -524,6 +572,44 @@ export function initCombat(ctx) {
     return { ft, action };
   }
 
+  /** v1.0.2: datos de la velocidad del PJ para explicar por qué es menor que la de su ficha. */
+  function speedBreakdown(actor, action = "walk") {
+    const m = actor?.system?.attributes?.movement ?? {};
+    const src = actor?._source?.system?.attributes?.movement ?? {};
+    const num = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
+    const base = num(src.speeds?.[action]) ?? num(src[action]) ?? num(m.fromSpecies?.[action]) ?? null;
+    const st = actor?.statuses ?? new Set();
+    const has = (k) => !!st.has?.(k);
+    const armor = actor?.system?.attributes?.ac?.equippedArmor ?? null;
+    return {
+      action, base, now: speedFor(actor, action),
+      encumbered: has("encumbered"), heavilyEncumbered: has("heavilyEncumbered"), exceeding: has("exceedingCarryingCapacity"),
+      armor: armor?.name ?? null, armorStr: Number(armor?.system?.strength) || 0, str: Number(actor?.system?.abilities?.str?.value) || null,
+      ignoreArmor: !!actor?.flags?.dnd5e?.ignoreArmorSpeedReduction,
+      statuses: [...st].filter((x) => !["encumbered", "heavilyEncumbered", "exceedingCarryingCapacity"].includes(x))
+    };
+  }
+
+  /** Nombre de la acción de movimiento de teletransporte de Foundry (v13+: "blink"). */
+  function teleportActionLabel() {
+    const acts = globalThis.CONFIG?.Token?.movement?.actions ?? {};
+    for (const k of ["blink", "teleport"]) {
+      const a = acts[k];
+      if (a) { const l = a.label ? game.i18n?.localize?.(a.label) ?? a.label : k; return l; }
+    }
+    return null;
+  }
+
+  /** Distancia en línea recta (pies, casillas 5-5-5) de un movimiento de token. null si no se puede calcular. */
+  function straightFt(doc, changes) {
+    const scene = doc.parent;
+    const size = scene?.grid?.size ?? 100, dist = scene?.grid?.distance ?? 5;
+    const x = changes.x ?? doc.x, y = changes.y ?? doc.y;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const cells = Math.max(Math.abs(x - doc.x), Math.abs(y - doc.y)) / size;
+    return Math.round(cells) * dist;
+  }
+
   /** Antes de mover (síncrono, en el cliente que mueve). null = sin control; { block, why } si no puede. */
   function movementCheck(doc, changes, options) {
     try {
@@ -537,6 +623,15 @@ export function initCombat(ctx) {
       const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: true });
       const { ft, free, action } = moveCostFt(doc, changes, options);
       if (free) return null;
+      // v1.0.2: tras un conjuro de teletransporte (Paso brumoso…), el siguiente movimiento en línea recta hasta su alcance
+      // no cuenta (antes había que saber elegir la acción de movimiento de teletransporte del token).
+      if ((Number(eco.teleportFt) || 0) > 0) {
+        const tp = straightFt(doc, changes);
+        if (tp !== null && tp <= eco.teleportFt + 0.01) {
+          pendingMove.set(doc.id, { cost: 0, teleport: true, ft: tp, at: Date.now() });
+          return null;
+        }
+      }
       const speed = speedFor(actor, action);
       const limit = speed * (1 + (eco.dash || 0));
       const prone = !!actor.statuses?.has?.("prone") && !eco.stood;
@@ -547,7 +642,13 @@ export function initCombat(ctx) {
       const why = `${Math.round(ft)} ft${stand ? ` + ${stand} ft por levantarse` : ""}; llevas ${used} de ${limit} ft${eco.dash ? " (corriendo)" : ""}`;
       // v1.0.1: mensaje claro (antes "No te quedan pies de movimiento: 30 ft; llevas 0 de 20 ft").
       const left = Math.max(0, limit - used);
-      if (over && mode === "strict") return { block: true, why: `Ese movimiento es de ${Math.round(ft + stand)} ft${stand ? ` (${stand} ft por levantarse)` : ""} y solo te quedan ${left} ft (llevas ${used} de ${limit} ft${eco.dash ? ", corriendo" : ""}).` };
+      if (over && mode === "strict") {
+        // v1.0.2: el porqué de la velocidad (carga, armadura, estados) y cómo correr o teletransportarse.
+        const sb = speedBreakdown(actor, action);
+        const reason = P.speedExplain(sb);
+        const help = P.moveHelpText({ dashed: !!eco.dash, teleportLabel: teleportActionLabel() });
+        return { block: true, speed: sb, why: `Ese movimiento es de ${Math.round(ft + stand)} ft${stand ? ` (${stand} ft por levantarse)` : ""} y solo te quedan ${left} ft (llevas ${used} de ${limit} ft${eco.dash ? ", corriendo" : ""}).${reason ? ` ${reason}` : ""} ${help}` };
+      }
       pendingMove.set(doc.id, { cost: ft + stand, stood: prone, over, limit, used, why, at: Date.now() });
       return null;
     } catch (err) {
@@ -566,6 +667,11 @@ export function initCombat(ctx) {
     const ec = economyContext(actor);
     if (!ec?.isTurn) return;
     const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: true });
+    if (p.teleport) {
+      try { await ec.cbt.setFlag(MOD, "economy", { ...eco, teleportFt: 0 }); } catch (err) { console.warn(`${MOD} | teletransporte: no se pudo anotar`, err); }
+      ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: `<p><i>${esc(doc.name)} se teletransporta ${p.ft} ft (no gasta movimiento).</i></p>` });
+      return;
+    }
     const next = { ...eco, moveFt: Math.round(((Number(eco.moveFt) || 0) + p.cost) * 100) / 100, stood: eco.stood || p.stood };
     try { await ec.cbt.setFlag(MOD, "economy", next); } catch (err) { console.warn(`${MOD} | movimiento: no se pudo anotar`, err); }
     if (p.stood) {
@@ -659,6 +765,13 @@ export function initCombat(ctx) {
     try {
       const activity = config?.subject;
       if (activity?.type !== "attack") return;
+      // v1.0.2: ataque de la IA en curso (en el ejecutor): el modo que decidió la IA y sin diálogo.
+      const ai = aiRollOf(activity);
+      if (ai) {
+        if (ai.mode) config.attackMode = ai.mode;
+        if (dialog && typeof dialog === "object") dialog.configure = false;
+        return;
+      }
       const d = attackModeFor(activity, { current: config.attackMode ?? null });
       if (!d) return;
       if (d.mode) config.attackMode = d.mode;
@@ -673,6 +786,9 @@ export function initCombat(ctx) {
     // v1.0.0: registrados aquí (en "ready"), después de los de Midi-QOL: se ejecutan los últimos.
     Hooks.on("dnd5e.preUseActivity", (activity) => onPreUseMode(activity));
     Hooks.on("dnd5e.preRollAttack", (config, dialog) => onPreRollMode(config, dialog));
+    // v1.0.2: daño de un ataque de la IA en curso: sin diálogo.
+    Hooks.on("dnd5e.preRollDamage", (config, dialog) => { try { if (aiRollOf(config?.subject) && dialog && typeof dialog === "object") dialog.configure = false; } catch (err) { /* nada */ } });
+    registerAiRollGuard(MOD);
     Hooks.on("dnd5e.preUseActivity", (activity) => onPreUse(activity));
     Hooks.on("dnd5e.postUseActivity", (activity) => { onPostUse(activity); });
     Hooks.on("createChatMessage", (msg) => { try { rememberAttack(msg); } catch (err) { /* nada */ } });
@@ -828,7 +944,10 @@ export function initCombat(ctx) {
       if (!ec) { ui.notifications.info("No estás en un combate de la mazmorra."); return null; }
       const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
       const speed = speedFor(actor);
-      const txt = `${ec.isTurn ? "Tu turno" : "No es tu turno"} · ${P.economyText(eco, { attacksPerAction: P.attacksPerAction(actorFeatureIds(actor)) })} · movimiento ${eco.moveFt || 0}/${speed * (1 + (eco.dash || 0))} ft`;
+      // v1.0.2: por qué la velocidad es menor que la de la ficha, y teletransporte pendiente.
+      const why = P.speedExplain(speedBreakdown(actor));
+      const txt = `${ec.isTurn ? "Tu turno" : "No es tu turno"} · ${P.economyText(eco, { attacksPerAction: P.attacksPerAction(actorFeatureIds(actor)) })} · movimiento ${eco.moveFt || 0}/${speed * (1 + (eco.dash || 0))} ft`
+        + `${eco.teleportFt > 0 ? ` · teletransporte pendiente: ${eco.teleportFt} ft` : ""}${why ? ` · ${why}` : ""}`;
       ui.notifications.info(txt);
       return txt;
     },
@@ -836,7 +955,7 @@ export function initCombat(ctx) {
   };
 
   return {
-    useMidi: () => useMidi(MOD), npcAttack, npcRiders, pcAttackResolved, applyMastery, turnStart, activityEffects, handleRequest,
+    useMidi: () => useMidi(MOD), npcAttack, npcAttackMode, npcPlanBRoll, npcRiders, pcAttackResolved, applyMastery, turnStart, activityEffects, handleRequest,
     clientInit, ensureArt, masteryOf, isWeaponAttack, itemOf, api, P, attackModesOf, movementCheck, movementRecord, moveCostFt
   };
 }

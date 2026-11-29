@@ -615,5 +615,159 @@ await t("V101-8 registro por lotes: addEvent no escribe al momento; flushLog lo 
   assert.deepEqual(game.settings.get(MOD, "events").map((e) => e.type).filter((x) => /^prueba-/.test(x)), ["prueba-1", "prueba-2"]);
 });
 
+// ---------- v1.0.2 ----------
+function daggerScene({ gapCells = 0 } = {}) {
+  const f = fightScene();
+  const { activity, npc } = f;
+  activity.name = "Daga";
+  activity.item.name = "Daga";
+  activity.item.type = "weapon";
+  activity.item.system.properties = new Set(["thr", "fin", "lgt"]);
+  activity.item.system.range = { value: 20, long: 60, reach: 5 };
+  if (gapCells) { npc.x += gapCells * 100; npc._source = { x: npc.x, y: npc.y }; }
+  return f;
+}
+const okWf = (pc, act) => ({ id: "wf", hitTargets: new Set(), isCritical: false, attackTotal: 9, damageTotal: 0, damageList: [], damageRolls: [], saves: new Set(), failedSaves: new Set(), activity: act });
+
+await t("V102-1 Midi: la IA indica el modo de ataque (Daga pegada → oneHanded; a 15 ft → thrown)", async () => {
+  const { s, pc, npc, activity } = daggerScene();
+  let usage = null;
+  midiSetup(async (act, u) => { usage = u; Hooks.callAll("midi-qol.preItemRoll", { activity: act }); return okWf(pc, act); });
+  await M.doAttack(s, npc, pc, { activity, label: "Daga", name: "Daga", mode: "melee" });
+  assert.equal(usage.midiOptions.workflowOptions.attackMode, "oneHanded");
+  assert.equal(usage.attackMode, "oneHanded");
+  const far = daggerScene({ gapCells: 2 });
+  await M.doAttack(far.s, far.npc, far.pc, { activity: far.activity, label: "Daga", name: "Daga", mode: "ranged" });
+  assert.equal(usage.midiOptions.workflowOptions.attackMode, "thrown");
+  const ev = M.allEvents().filter((e) => e.type === "ai-attack" && e.attackMode).at(-1);
+  assert.equal(ev.attackMode, "thrown");
+});
+
+await t("V102-2 durante un ataque de la IA: preRollAttack fija el modo y quita el diálogo", async () => {
+  const { s, pc, npc, activity } = daggerScene();
+  let seen = null;
+  midiSetup(async (act) => {
+    Hooks.callAll("midi-qol.preItemRoll", { activity: act });
+    const config = { subject: act }, dialog = { configure: true };
+    Hooks.callAll("dnd5e.preRollAttack", config, dialog);
+    seen = { mode: config.attackMode, configure: dialog.configure };
+    return okWf(pc, act);
+  });
+  await M.doAttack(s, npc, pc, { activity, label: "Daga", name: "Daga", mode: "melee" });
+  assert.deepEqual(seen, { mode: "oneHanded", configure: false });
+  // Fuera de un ataque de la IA (p. ej. el GM a mano), no se toca.
+  const config = { subject: activity }, dialog = { configure: true };
+  Hooks.callAll("dnd5e.preRollAttack", config, dialog);
+  assert.equal(dialog.configure, true);
+});
+
+await t("V102-3 si aun así se abre el diálogo de tirada de la IA, se pulsa el botón propuesto (ai-roll-dialog)", async () => {
+  const { s, pc, npc, activity } = daggerScene();
+  const clicked = [];
+  const btn = (action, def) => ({ dataset: { action }, hasAttribute: (k) => k === "autofocus" && def, click: () => clicked.push(action) });
+  midiSetup(async (act) => {
+    Hooks.callAll("midi-qol.preItemRoll", { activity: act });
+    const app = { config: { subject: act }, constructor: { name: "AttackRollConfigurationDialog" } };
+    const element = { querySelectorAll: () => [btn("advantage"), btn("normal", true), btn("disadvantage")] };
+    Hooks.callAll("renderRollConfigurationDialog", app, element);
+    await new Promise((r) => setTimeout(r, 80));
+    return okWf(pc, act);
+  });
+  await M.doAttack(s, npc, pc, { activity, label: "Daga", name: "Daga", mode: "melee" });
+  assert.deepEqual(clicked, ["normal"]);
+  const ev = M.allEvents().filter((e) => e.type === "ai-roll-dialog").at(-1);
+  assert.equal(ev.clicked, "normal");
+  assert.equal(ev.dialog, "AttackRollConfigurationDialog");
+});
+
+await t("V102-4 al agotarse el plazo se cierra el diálogo que quedó abierto; un workflow tardío se anota", async () => {
+  const MQ = await import(`${root}/scripts/combat/midi.mjs`);
+  const act = { uuid: "Item.x.Activity.late" };
+  const events = [];
+  const e = MQ.beginAiRoll(act, { npc: "Pirata A", target: "Aren", addEvent: (x) => events.push(x) });
+  let closed = 0;
+  e.dialogs.add({ rendered: true, close: async () => { closed++; } });
+  assert.equal(await MQ.endAiRoll(act, { closeDialogs: true, lost: true }), 1);
+  assert.equal(closed, 1);
+  assert.equal(MQ.aiRollOf(act), null);
+  Hooks.callAll("midi-qol.RollComplete", { activity: act, hitTargets: new Set([1]), damageTotal: 4 });
+  assert.equal(events.at(-1)?.type, "ai-late-workflow");
+  assert.equal(events.at(-1)?.damage, 4);
+});
+
+await t("V102-5 plan B con Midi activo (pestaña oculta): también indica el modo de ataque", async () => {
+  const { s, pc, npc, activity } = daggerScene();
+  midiSetup(async () => undefined);
+  let cfgSeen = null;
+  activity.rollAttack = async (cfg) => { cfgSeen = cfg; return [{ total: 3, isCritical: false, isFumble: false, formula: "1d20", d20: { total: 1 } }]; };
+  globalThis.document.visibilityState = "hidden";
+  try {
+    const res = await M.doAttack(s, npc, pc, { activity, label: "Daga", name: "Daga", mode: "melee" });
+    assert.equal(res, "falla");
+    assert.equal(cfgSeen.attackMode, "oneHanded");
+    assert.equal(cfgSeen.midiOptions.workflowOptions.attackMode, "oneHanded");
+  } finally { globalThis.document.visibilityState = "visible"; }
+});
+
+await t("V102-6 combate cerrándose: no empieza ningún turno de la IA", async () => {
+  delete globalThis.MidiQOL; game.modules.delete("midi-qol");
+  const s = F.mkScene({ global: true });
+  const pc = F.mkToken(s, F.mkActor({ name: "Aren", type: "character", owner: true, hp: 20, max: 20 }), { c: 5, r: 5, disposition: 1 });
+  const npc = F.mkToken(s, meleeNpc("Pirata"), { c: 6, r: 5 });
+  const combat = combatOf(s, pc, npc);
+  M.state.closingCombats.add(combat.id);
+  const before = M.allEvents().filter((e) => e.type === "ai-turn-start").length;
+  await M.driveTurn(combat, "prueba");
+  assert.equal(M.allEvents().filter((e) => e.type === "ai-turn-start").length, before);
+  M.state.closingCombats.delete(combat.id);
+  game.combats.delete(combat.id);
+});
+
+await t("V102-7 empate PJ–NPC: se desempata antes de empezar (empieza el PJ)", async () => {
+  const s = F.mkScene({ global: true });
+  const pcT = F.mkToken(s, F.mkActor({ name: "Xandor", type: "character", owner: true, hp: 30, max: 30 }), { c: 5, r: 5, disposition: 1 });
+  const lionT = F.mkToken(s, F.mkActor({ name: "León B" }), { c: 7, r: 5 });
+  const cbs = [{ id: "l", tokenId: lionT.id, token: lionT, actor: lionT.actor, actorId: lionT.actor.id, name: "León B", initiative: 5 },
+    { id: "x", tokenId: pcT.id, token: pcT, actor: pcT.actor, actorId: pcT.actor.id, name: "Xandor", initiative: 5, hasPlayerOwner: true }];
+  const combat = { id: F.nid("c"), started: false, round: 0, combatants: new F.Coll(cbs), flags: { [MOD]: { encounter: true } }, _source: { scene: s.id }, scene: s,
+    getFlag(m, k) { return this.flags?.[m]?.[k]; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; },
+    get turns() { return [...this.combatants.contents ?? this.combatants.values()].sort((a, b) => b.initiative - a.initiative); },
+    async updateEmbeddedDocuments(type, ups) { for (const u of ups) Object.assign(this.combatants.get(u._id), u); },
+    async startCombat() { this.started = true; this.round = 1; this.combatant = this.turns[0]; } };
+  game.combats.set(combat.id, combat);
+  await M.checkStart(combat, "prueba");
+  assert.equal(combat.combatant?.name, "Xandor");
+  assert.equal(combat.combatants.get("l").initiative, 4.995);
+  const ev = M.allEvents().filter((e) => e.type === "combat-start" && e.combat === combat.id).at(-1);
+  assert.ok(ev.pcsHp?.[0]?.startsWith("Xandor 30/30"), JSON.stringify(ev.pcsHp));
+  game.combats.delete(combat.id);
+});
+
+await t("V102-8 PG de un PJ en la mazmorra: evento pc-hp con antes, después y quién", async () => {
+  const actor = F.mkActor({ name: "Xandor", type: "character", owner: true, hp: 42, max: 42 });
+  const ext = M.core.ext ?? {};
+  const orig = ext.instanceSceneOf;
+  ext.instanceSceneOf = () => ({ tokens: [] });
+  try {
+    M.pcHpChanged(actor, {}, "gm1"); // primera vez: solo guarda
+    actor.system.attributes.hp.value = 19;
+    M.pcHpChanged(actor, { dnd5e: {} }, "gm1");
+    const ev = M.allEvents().filter((e) => e.type === "pc-hp").at(-1);
+    assert.equal(ev.before, "42");
+    assert.equal(ev.after, "19");
+    assert.equal(ev.delta, -23);
+    assert.deepEqual(ev.hints, ["dnd5e"]);
+  } finally { ext.instanceSceneOf = orig; }
+});
+
+await t("V102-9 informe: versiones del módulo y de Midi", async () => {
+  midiSetup(async () => undefined);
+  const v = M.moduleVersions();
+  assert.equal(v[MOD], "1.0.2");
+  assert.equal(v["midi-qol"], "14.7.1");
+  assert.equal(M.report().modulos["midi-qol"], "14.7.1");
+  delete globalThis.MidiQOL; game.modules.delete("midi-qol");
+});
+
 console.log(`\n${n - fail}/${n} pruebas de integración`);
 process.exit(fail ? 1 : 0);

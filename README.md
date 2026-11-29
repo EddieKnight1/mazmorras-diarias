@@ -69,6 +69,11 @@ Las actualizaciones aparecen en Foundry como cualquier otro módulo.
 | Rules | Check weapon range | Fail beyond long range |
 | Mechanics | Mark defeated in combat tracker (GM) | Como quieras: el módulo evita que se agrupen criaturas iguales |
 
+Ataques de las criaturas con armas arrojadizas (Daga, Lanza, Jabalina…): Midi abre siempre el diálogo de tirada para
+elegir el modo si nadie se lo indica. Desde la 1.0.2 el módulo indica el modo (hace falta **Midi-QOL 14.0.12 o
+posterior**), y si aun así se abre un diálogo de un ataque de la IA, lo pulsa solo. Si al agotarse el plazo queda alguno
+abierto, lo cierra: no hace falta pulsar nada en la pestaña de GM-Servidor.
+
 Armas con daño extra contra un tipo de criatura (por ejemplo, la *espada matadragones*): si el daño extra está como una
 parte más del daño, sin condición, se suma contra cualquier objetivo. Ponle una condición (daño condicional de Midi o una
 macro) para que solo cuente contra ese tipo.
@@ -97,8 +102,14 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
 - El jugador abre la ventana con la macro **Mazmorra: abrir**. Ahí crea una sala (solo o con amigos) o se une a una, y pulsa **INICIAR**.
 - Dentro de la mazmorra:
   - cada PJ tiene, por turno, una acción (con los ataques de Ataque adicional), una acción adicional, una reacción y su velocidad;
-  - **Mazmorra: mis acciones** muestra lo que le queda;
-  - **Mazmorra: correr** duplica el movimiento.
+  - **Mazmorra: mis acciones** muestra lo que le queda (y, si su velocidad es menor que la de la ficha, por qué: carga,
+    armadura pesada sin la Fuerza mínima, estados);
+  - **Mazmorra: correr** duplica el movimiento (también las actividades llamadas Correr, Dash o Esprintar);
+  - **teletransporte** (Paso brumoso, Puerta dimensional, Paso feérico…): al lanzar el conjuro, el siguiente movimiento
+    del token en línea recta, hasta su alcance, no gasta pies. También vale elegir la acción de movimiento de
+    teletransporte del token.
+- La velocidad es la que calcula dnd5e. Si el mundo usa la regla de **carga**, un PJ sobrecargado pierde 10 ft (muy
+  sobrecargado, 20 ft; por encima de su capacidad de carga, se queda en 5 ft). El mensaje de movimiento bloqueado lo dice.
 - Los ataques con arma no abren ninguna ventana. El módulo elige el modo:
   - **cuerpo a cuerpo** si el objetivo está al alcance;
   - **lanzada** si está más lejos y el arma es arrojadiza;

@@ -2,6 +2,46 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.0.2] - 2026-11-29
+
+Arreglos de las partidas del 28 y 29/11 (registros de la 1.0.0 y la 1.0.1 y comentarios de los jugadores).
+
+### Fixed
+- **Las criaturas con armas arrojadizas no atacaban** (Piratas con Daga, Guardias con Lanza). Midi abre siempre el
+  diálogo de tirada para elegir el modo (cuerpo a cuerpo o lanzar) si quien ataca no lo indica, y el ejecutor se quedaba
+  esperando a que alguien lo pulsara: 32 de 32 ataques de los Piratas acabaron "sin resolver" (55 s cada uno, casi
+  2 minutos por turno) y en la ventana de GM-Servidor se acumulaban los diálogos. Ahora:
+  - la IA indica el modo según la distancia al objetivo (cuerpo a cuerpo, a dos manos si el arma es versátil y no lleva
+    escudo, lanzada, a distancia), también en el plan B;
+  - durante un ataque de la IA, la tirada de ataque y la de daño van sin diálogo;
+  - si aun así se abre un diálogo de un ataque de la IA, se pulsa el botón que toca (la ventaja o desventaja que decidió
+    la IA o, si no, la que propone el sistema) y queda en el registro (`ai-roll-dialog`);
+  - si se agota el plazo, se cierra el diálogo que quede abierto (pulsado tarde, reanudaba el ataque fuera de turno).
+    Si un ataque dado por perdido termina después, queda en el registro (`ai-late-workflow`).
+  - Probablemente era también la causa de los timeouts de la 1.0.1 que se atribuyeron a la pestaña oculta.
+- **Empate de iniciativa entre un PJ y un NPC:** el desempate llegaba después de empezar el combate y el NPC ya estaba
+  actuando (León B y Xandor a 5). Ahora se desempata antes de empezar.
+- **Error al cerrar una mazmorra con criaturas vivas** (`Cannot read properties of undefined (reading '_id')`): el turno
+  pasaba al siguiente NPC mientras se borraba el combate. Los combates que se están borrando ya no empiezan turnos.
+- **Planes del LLM con "multiataque" para criaturas que no lo tienen** (Guardias, Enjambres de ratas): se corrigen al
+  validar el plan.
+
+### Added
+- **Velocidad explicada.** Si el movimiento se bloquea y la velocidad es menor que la de la ficha, el mensaje dice por qué
+  (sobrecarga, armadura pesada sin la Fuerza mínima, más peso que la capacidad de carga, estados) y cómo correr o
+  teletransportarse. *Mazmorra: mis acciones* también lo muestra.
+- **Teletransporte:** tras lanzar Paso brumoso, Puerta dimensional u otro conjuro o actividad de teletransporte, el
+  siguiente movimiento en línea recta hasta su alcance no gasta movimiento.
+- **Correr:** también se reconocen las actividades llamadas Esprintar o Sprint.
+- **Diagnóstico en el registro:**
+  - `pc-hp`: cada cambio de PG de un PJ dentro de una mazmorra (antes, después, quién, pistas del origen y regiones del
+    token); PG de los PJ al llegar (`dg-arrived`) y al empezar cada combate (`combat-start`);
+  - versiones del módulo y de Midi-QOL, DAE, Times Up, libWrapper y socketlib en el informe, en el registro exportado,
+    al arrancar el ejecutor y en `dg-start`;
+  - `version-mismatch`: un jugador con otra versión del módulo (con aviso al GM en el chat: que recargue la página);
+  - `move-blocked` con los datos de la velocidad; `ai-attack` con el modo de ataque y la ventaja de la tirada de Midi;
+    `ai-turn-dropped` (turno cortado porque el combate se borró).
+
 ## [1.0.1] - 2026-11-28
 
 Arreglos de las primeras partidas con la 1.0.0 (registro del 27–28/11 y comentarios de los jugadores).

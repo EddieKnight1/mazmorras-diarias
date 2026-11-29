@@ -310,6 +310,20 @@ export function attackModeDecision({ modes = [], current = null, distFt = null, 
   return { mode, thrown: false, long: false, why: far ? "fuera de alcance cuerpo a cuerpo" : "cuerpo a cuerpo" };
 }
 
+/**
+ * v1.0.2: modo de ataque de un NPC de la IA. Como attackModeDecision, pero cuerpo a cuerpo con un arma versátil usa las
+ * dos manos si no lleva escudo (con escudo, Midi aborta el ataque a dos manos). Arcos y ballestas: "ranged" si existe.
+ * Fuera del alcance de lanzamiento: el modo lanzado igualmente (la IA ya eligió el arma; desventaja a larga distancia).
+ */
+export function npcAttackModeDecision({ modes = [], distFt = null, reachFt = 5, rangeFt = null, longFt = null, shield = false } = {}) {
+  if (!modes.length) return null;
+  const d = attackModeDecision({ modes, distFt, reachFt, rangeFt, longFt });
+  if (d.block) return { mode: modes.includes("thrown") ? "thrown" : modes.find((m) => THROWN_MODES.includes(m)) ?? null, thrown: true, long: true, why: d.why };
+  if (!d.mode) return { ...d, mode: modes.includes("ranged") ? "ranged" : modes[0] };
+  if (!d.thrown && d.mode === "oneHanded" && modes.includes("twoHanded") && !shield) return { ...d, mode: "twoHanded", why: "cuerpo a cuerpo a dos manos" };
+  return d;
+}
+
 /** Distancia en pies entre dos fichas (borde a borde, en casillas; 5-5-5 en diagonal). Pura. */
 export function tokenGapFt(a, b, gridSize, gridDistance) {
   const ax2 = a.x + a.w, ay2 = a.y + a.h, bx2 = b.x + b.w, by2 = b.y + b.h;
@@ -433,4 +447,54 @@ export function llmErrorHint(message, { url = "", pageHttps = false } = {}) {
 export function looksLikeXpAward({ title = "", className = "", id = "" } = {}) {
   const s = `${title} ${className} ${id}`;
   return /\baward\b|award\s*xp|experiencia|experience|\bxp\b|\bpx\b/i.test(s);
+}
+
+/* ======================= v1.0.2: velocidad, correr y teletransporte ======================= */
+
+/**
+ * Por qué la velocidad es menor que la de la ficha. sb = { base, now, encumbered, heavilyEncumbered, exceeding, armor,
+ * armorStr, str, ignoreArmor, statuses }. Devuelve un texto ("Velocidad 20 ft: 30 − 10 por sobrecarga.") o null si no
+ * hay reducción. Reglas de dnd5e: armadura sin la Fuerza mínima −10; sobrecargado −10; muy sobrecargado −20; por encima de
+ * la capacidad de carga, como mucho 5 ft.
+ */
+export function speedExplain(sb = {}) {
+  const now = Number(sb.now) || 0, base = Number(sb.base) || null;
+  const parts = [];
+  if (sb.armor && sb.armorStr > 0 && sb.str !== null && sb.str < sb.armorStr && !sb.ignoreArmor) parts.push(`−10 por ${sb.armor} (Fuerza ${sb.str}, pide ${sb.armorStr})`);
+  if (sb.exceeding) parts.push("máximo 5 ft por llevar más peso que tu capacidad de carga");
+  else if (sb.heavilyEncumbered) parts.push("−20 por ir muy sobrecargado");
+  else if (sb.encumbered) parts.push("−10 por ir sobrecargado");
+  const st = (sb.statuses ?? []).filter((x) => ["grappled", "restrained", "slowed", "exhaustion", "paralyzed", "petrified", "stunned", "unconscious"].includes(x));
+  if (st.length) parts.push(`estados: ${st.join(", ")}`);
+  if (base && now < base) return `Tu velocidad es ${now} ft (ficha: ${base} ft${parts.length ? `; ${parts.join("; ")}` : ""}).`;
+  if (parts.length) return `Tu velocidad es ${now} ft (${parts.join("; ")}).`;
+  return null;
+}
+
+/** Ayuda del mensaje de movimiento bloqueado. */
+export function moveHelpText({ dashed = false, teleportLabel = null } = {}) {
+  const tp = teleportLabel ? `elige «${teleportLabel}» en las acciones de movimiento del token` : "usa la acción de movimiento de teletransporte del token";
+  return `${dashed ? "" : "Para correr: macro «Mazmorra: correr» (gasta la acción). "}Paso brumoso y otros teletransportes: lanza el conjuro y mueve el token (o ${tp}); no gasta movimiento.`;
+}
+
+/** ¿Es un uso de Correr (Dash)? */
+export function isDashUse({ name = "", itemName = "", identifier = "" } = {}) {
+  return /\b(dash|correr|carrera|esprint(?:ar)?|sprint)\b/i.test(`${name ?? ""} ${itemName ?? ""} ${identifier ?? ""}`);
+}
+
+const TELEPORT_RE = /\b(paso brumoso|misty step|puerta dimensional|dimension door|zancada nebulosa|paso feérico|fey step|paso de sombra|shadow step|teleport(?:e|ación|ar|arse)?|teletransporte?)\b/i;
+
+/**
+ * Alcance (ft) de un teletransporte para no contarlo como movimiento, o 0. Actividades de tipo "teleport" de dnd5e o
+ * nombres conocidos (Paso brumoso 30 ft). Sin alcance numérico: 30 ft.
+ */
+export function teleportRangeFt({ type = null, name = "", itemName = "", identifier = "", rangeFt = null, units = null } = {}) {
+  const byType = type === "teleport";
+  const byName = TELEPORT_RE.test(`${name ?? ""} ${itemName ?? ""} ${String(identifier ?? "").replace(/-/g, " ")}`);
+  if (!byType && !byName) return 0;
+  let ft = Number(rangeFt) || 0;
+  if (ft > 0 && units === "m") ft = Math.round(ft / 0.3);
+  if (ft > 0 && units === "mi") ft = ft * 5280;
+  if (!(ft > 0) || units === "self" || units === "touch") ft = 30;
+  return Math.min(ft, 500);
 }

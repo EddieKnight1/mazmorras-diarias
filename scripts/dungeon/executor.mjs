@@ -453,7 +453,7 @@ export class Executor {
       summary = { members: run.members.map((m) => this.userName(m.userId)), template: templates.find((t) => t.id === templateId)?.name };
     });
     for (const r of removed) this.notice([r.userId], `No has podido entrar en la mazmorra: ${new DgError(r.code).message} No has gastado la partida.`, "warn");
-    this.event({ type: "start", run: runId, ...summary, removed: removed.map((r) => `${this.userName(r.userId)} (${r.code})`) });
+    this.event({ type: "start", run: runId, version: this.core.VERSION ?? null, ...summary, removed: removed.map((r) => `${this.userName(r.userId)} (${r.code})`) });
     this.advance(runId, "INICIAR");
     return { runId };
   }
@@ -471,7 +471,10 @@ export class Executor {
       if (!m.dailySpent) { spendDaily(s, dailyKey(userId, m.actorId), run.dayUtc); m.dailySpent = true; }
     });
     if (!late) {
-      this.event({ type: "arrived", run: runId, user: this.userName(userId) });
+      // v1.0.2: PG con los que entra el PJ.
+      const am = this.store.run(runId)?.members?.find((x) => x.userId === userId);
+      const hp = am && this.core.pcHpSnapshot ? this.core.pcHpSnapshot([this.g.actors.get(am.actorId)])[0] ?? null : null;
+      this.event({ type: "arrived", run: runId, user: this.userName(userId), hp });
       this.advance(runId, "llegada");
     }
     return { late };

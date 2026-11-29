@@ -25,6 +25,7 @@ jobs:
           node tests/pure.test.mjs "$PWD"
           node tests/v100.test.mjs "$PWD"
           node tests/v101.test.mjs "$PWD"
+          node tests/v102.test.mjs "$PWD"
           node tests/integration.test.mjs "$PWD" > integration.log 2>&1 || { tail -50 integration.log; exit 1; }
           tail -1 integration.log
 

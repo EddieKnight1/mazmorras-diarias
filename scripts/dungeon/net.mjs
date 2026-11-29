@@ -100,7 +100,7 @@ export class Net {
         reject(new DgError("timeout"));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      g.socket.emit(this.channel, { type, reqId: id, userId: g.user.id, data });
+      g.socket.emit(this.channel, { type, reqId: id, userId: g.user.id, data, v: this.core.VERSION ?? null });
     });
   }
 
@@ -110,6 +110,26 @@ export class Net {
     const msg = { type, ...payload };
     g.socket.emit(this.channel, msg);
     if ((payload.userIds ?? []).includes(g.user.id)) this.clientHandlers[type]?.(msg);
+  }
+
+  /**
+   * v1.0.2: el registro del 28/11 se jugó con la 1.0.0 aunque la 1.0.1 ya estaba publicada. Si un cliente pide algo con
+   * otra versión del módulo, se avisa al GM una vez por usuario y versión (evento version-mismatch).
+   */
+  #checkVersion(userId, v) {
+    const mine = this.core.VERSION ?? null;
+    if (!mine || (v ?? null) === mine) return;
+    this.versionSeen ??= new Set();
+    const key = `${userId}:${v ?? "?"}`;
+    if (this.versionSeen.has(key)) return;
+    this.versionSeen.add(key);
+    const g = this.core.game();
+    const name = g.users.get(userId)?.name ?? userId;
+    this.core.addEvent({ type: "version-mismatch", user: name, client: v ?? "antigua (sin versión)", executor: mine });
+    try {
+      globalThis.ChatMessage?.implementation?.create({ speaker: { alias: "Mazmorra" }, whisper: g.users.filter((u) => u.isGM).map((u) => u.id),
+        content: `<p><b>Mazmorras diarias:</b> ${name} usa la versión ${v ?? "antigua"} del módulo y el ejecutor la ${mine}. Que recargue la página (F5).</p>` });
+    } catch (err) { /* sin chat */ }
   }
 
   async #handle(type, senderId, data, via) {
@@ -128,6 +148,7 @@ export class Net {
       try {
         if (senderId && msg.userId && senderId !== msg.userId) throw new DgError("spoof");
         if (!sender || !g.users.get(sender)) throw new DgError("no-user");
+        this.#checkVersion(sender, msg.v);
         const data = await this.#handle(msg.type, sender, msg.data, via);
         reply = { ok: true, data: data ?? null };
       } catch (err) {

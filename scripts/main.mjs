@@ -91,7 +91,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.0.1";
+const VERSION = "1.0.2";
 
 const state = {
   startedAt: Date.now(),
@@ -100,6 +100,7 @@ const state = {
   queues: new Map(),            // sceneId → { busy, pending }
   lastPos: new Map(),           // tokenId → { x, y } último destino conocido (de updateToken.changes)
   aiBusy: new Map(),            // combatId → clave del turno en curso
+  closingCombats: new Set(),    // v1.0.2: combates que se están borrando (cierre de la mazmorra)
   aiDone: new Set(),            // claves de turno ya jugadas
   aiAbort: new Set(),           // claves de turno abortadas por el vigilante
   aiDeadline: new Map(),        // combatId → { key, deadline }
@@ -158,7 +159,7 @@ function refreshExecutor(initial = false) {
   const now = isExecutor();
   if (game.user.isGM && (initial || now !== state.executor)) {
     log(`ejecutor: ${now ? "SÍ" : "no"} (designado = ${configuredExecutorName() ?? "auto"})`);
-    if (now) addEvent({ type: initial ? "executor-start" : "executor-acquired", user: game.user.name });
+    if (now) addEvent({ type: initial ? "executor-start" : "executor-acquired", user: game.user.name, versions: moduleVersions() });
     else if (state.executor) addEvent({ type: "executor-lost", user: game.user.name, newExecutor: designatedExecutor()?.name ?? null });
   }
   const became = now && !state.executor;
@@ -1643,11 +1644,16 @@ async function checkStart(combat, via = "event") {
   }
   state.starting.add(combat.id);
   try {
+    // v1.0.2: desempate ANTES de empezar (registro del 29/11: León B 5 y Xandor 5; el combate empezó con el León y el
+    // desempate llegó 150 ms después, con el León ya actuando). El desempate retardado de updateCombatant queda sin efecto.
+    clearTimeout(state.untie?.get(combat.id));
+    await untieSameActor(combat, "antes de empezar");
     await combat.startCombat();
     clearTimeout(pendingTimers.get(combat.id));
     pendingTimers.delete(combat.id);
     const order = combat.turns.map((c) => `${c.name} (${c.initiative})`).join(", ");
-    await addEvent({ type: "combat-start", combat: combat.id, via, order, firstTurn: combat.combatant?.name ?? null });
+    await addEvent({ type: "combat-start", combat: combat.id, via, order, firstTurn: combat.combatant?.name ?? null,
+      pcsHp: pcHpSnapshot(combat.combatants.filter((c) => c.hasPlayerOwner).map((c) => c.actor)) });
     const scene = combat.scene ?? game.scenes.get(combat._source?.scene);
     if (scene) await say(scene, `<p><b>Empieza el combate.</b> Orden: ${order}.</p><p>Turno de <b>${combat.combatant?.name ?? "?"}</b>.</p>`);
   } catch (err) {
@@ -2048,6 +2054,9 @@ function pullPlayers(scene, combat, why) {
 // Punto de entrada: cada cambio de turno/ronda, inicio de combate, recarga del ejecutor.
 async function driveTurn(combat, via) {
   if (!state.executor || !combat?.getFlag(MOD, "encounter") || !combat.started) return;
+  // v1.0.2: combate que se está borrando (cierre de la mazmorra): ningún turno nuevo (registros del 28 y 29/11: el turno
+  // del siguiente NPC fallaba en el servidor con "reading '_id'").
+  if (combatClosing(combat)) return;
   if (await checkCombatEnd(combat, `turno:${via}`)) return;
   const cbt = combat.combatant;
   if (!cbt) return;
@@ -2108,11 +2117,16 @@ async function driveTurn(combat, via) {
       }
     }
   } catch (err) {
+    if (combatClosing(combat)) {
+      result = "combate-cerrado";
+      await addEvent({ type: "ai-turn-dropped", combat: combat.id, key, npc: cbt.name, msg: err.message, note: "el combate se borró durante el turno" });
+    } else {
     state.counters.errors += 1;
     result = `error: ${err.message}`;
     console.error(`${MOD} | error en el turno de ${cbt.name}`, err);
     await addEvent({ type: "ai-error", combat: combat.id, key, npc: cbt.name, msg: err.message, stack: String(err.stack ?? "").split("\n").slice(0, 4).join(" | ") });
     await say(sceneOfCombat(combat), `<p><i>${cbt.name} no pudo actuar (error registrado). Se pasa su turno.</i></p>`).catch(() => {});
+    }
   } finally {
     state.aiDone.add(key);
     if (state.aiBusy.get(combat.id) === key) state.aiBusy.delete(combat.id);
@@ -2148,6 +2162,11 @@ async function driveTurn(combat, via) {
   }
 }
 
+/** v1.0.2: ¿se está borrando este combate (o ya no existe)? */
+function combatClosing(combat) {
+  return !!combat && (state.closingCombats.has(combat.id) || !game.combats?.has?.(combat.id));
+}
+
 // v0.7.0: alarga el plazo del turno de la IA en curso (p. ej. mientras Midi-QOL espera la reacción de un jugador).
 function extendAiDeadline(combatId, ms) {
   const d = state.aiDeadline.get(combatId);
@@ -2158,7 +2177,7 @@ function extendAiDeadline(combatId, ms) {
 // Pasa el turno solo si sigue siendo el mismo (evita pasar dos veces si llegan dos eventos).
 async function passTurnIf(combat, key, why) {
   state.passing ??= new Set();
-  if (state.passing.has(key)) return;
+  if (state.passing.has(key) || combatClosing(combat)) return;
   const c = game.combats.get(combat.id);
   if (!c || turnKey(c) !== key) return;
   state.passing.add(key);
@@ -2907,7 +2926,7 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
     // (el uso de Midi colgado se aborta antes); si no, el ataque queda "sin resolver" y se avisa en el chat.
     if (r && r.timeout && r.total === null && !r.hit) {
       const nowHidden = globalThis.document?.visibilityState === "hidden";
-      await addEvent({ type: "ai-attack", via: "midi", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, unresolved: true, timeout: true,
+      await addEvent({ type: "ai-attack", via: "midi", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, attackMode: r.attackMode ?? null, unresolved: true, timeout: true,
         aborted: r.abortedWorkflow ?? null, tabHidden: nowHidden, fallback: nowHidden && midiHidden === "planB" && r.abortedWorkflow ? "plan B" : null });
       if (!(nowHidden && midiHidden === "planB" && r.abortedWorkflow)) {
         await say(scene, `<p><i>El ataque de ${token.name} contra ${targetToken.name} con ${pick.name} no se ha podido resolver (Midi-QOL no terminó a tiempo). No cuenta como fallo.</i></p>`);
@@ -2920,8 +2939,9 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
       state.counters.aiAttacks += 1;
       if (r.hit) state.counters.aiHits += 1;
       const advMode = adv ? "ventaja" : dis ? "desventaja" : "normal";
-      await addEvent({ type: "ai-attack", via: "midi", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, total: r.total, ac, hit: r.hit, crit: r.crit, fumble: r.fumble,
-        advMode, invisible: inv.why, conditions: cond.why, why, raw: r.raw, applied: r.applied, appliedBy: r.appliedBy, hpBefore: r.before, hpAfter: r.after, timeout: r.timeout, error: r.error, workflow: r.workflowId });
+      // v1.0.2: advMode = la que decidió el módulo; rollAdv = la de la tirada de Midi (pueden diferir por reglas de Midi).
+      await addEvent({ type: "ai-attack", via: "midi", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, attackMode: r.attackMode ?? null, dialogs: r.dialogsClicked || 0, total: r.total, ac, hit: r.hit, crit: r.crit, fumble: r.fumble,
+        advMode, rollAdv: r.advMode ?? null, invisible: inv.why, conditions: cond.why, why, raw: r.raw, applied: r.applied, appliedBy: r.appliedBy, hpBefore: r.before, hpAfter: r.after, timeout: r.timeout, error: r.error, workflow: r.workflowId });
       const dis2 = (advMode === "ventaja" ? " con ventaja" : advMode === "desventaja" ? " con desventaja" : "")
         + (cond.why.length || inv.why.length ? ` (${[...inv.why, ...cond.why].join(", ")})` : "");
       if (!r.hit) {
@@ -2935,9 +2955,16 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
       return r.crit ? "critico" : "impacta";
     }
   }
-  const rolls = await activity.rollAttack(cfg, { configure: false }, foundry.utils.deepClone(msgFlags));
+  // v1.0.2: con Midi activo, Midi también envuelve rollAttack y abría el diálogo con las armas arrojadizas: se indica el
+  // modo y el ataque queda marcado como de la IA (sin diálogos) hasta tirar el daño.
+  const planB = combatApi?.useMidi?.() && combatApi?.npcPlanBRoll
+    ? combatApi.npcPlanBRoll(activity, token, targetToken, cfg, cfg.advantage && !cfg.disadvantage ? "ventaja" : cfg.disadvantage && !cfg.advantage ? "desventaja" : "normal")
+    : null;
+  let rolls;
+  try { rolls = await activity.rollAttack(cfg, { configure: false }, foundry.utils.deepClone(msgFlags)); }
+  catch (err) { await planB?.done(); throw err; }
   const roll = rolls?.[0];
-  if (!roll) { await addEvent({ type: "ai-attack", npc: token.name, target: targetToken.name, note: "sin tirada (cancelada)" }); return "ataque-cancelado"; }
+  if (!roll) { await planB?.done(); await addEvent({ type: "ai-attack", npc: token.name, target: targetToken.name, note: "sin tirada (cancelada)" }); return "ataque-cancelado"; }
   const fumble = !!roll.isFumble;
   const hit = !fumble && (!!roll.isCritical || roll.total >= ac);
   const autoCrit = hit && !roll.isCritical && cond.autoCrit;
@@ -2950,10 +2977,13 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   const dis = (advMode === "ventaja" ? " con ventaja" : advMode === "desventaja" ? " con desventaja" : "")
     + (cond.why.length || inv.why.length ? ` (${[...inv.why, ...cond.why].join(", ")})` : "");
   if (!hit) {
+    await planB?.done();
     await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis} (${roll.total} vs CA ${ac}): <b>falla</b>.</p>`);
     return "falla";
   }
-  const dmg = await activity.rollDamage({ isCritical: crit }, { configure: false }, foundry.utils.deepClone(msgFlags));
+  let dmg;
+  try { dmg = await activity.rollDamage({ isCritical: crit }, { configure: false }, foundry.utils.deepClone(msgFlags)); }
+  finally { await planB?.done(); }
   const damages = (dmg ?? []).map((r) => ({ value: r.total, type: r.options?.type, properties: new Set(r.options?.properties ?? []) }));
   const raw = damages.reduce((s, d) => s + (d.value || 0), 0);
   const before = hpOf(targetToken).value;
@@ -3767,16 +3797,21 @@ async function planRegion(scene, regionName, tokens) {
       for (const t of tokens) {
         const got = list.find((c) => String(c.id) === t.id) ?? list.find((c) => String(c.nombre ?? "") === t.name);
         if (!got || !Array.isArray(got.rotacion) || !got.rotacion.length) { summary.push({ criatura: t.name, ok: false }); continue; }
-        const known = new Set(["MULTI", ...t.actor.items.map((i) => i.id)]);
+        // v1.0.2: "MULTI" solo si la criatura tiene multiataque (registro del 28/11: Guard y Swarm of Rats con MULTI);
+        // si no, el paso queda sin acción fija (la IA elige su mejor ataque) y se anota en el plan.
+        const hasMulti = !!parseMultiattack(t.actor);
+        const known = new Set([...(hasMulti ? ["MULTI"] : []), ...t.actor.items.map((i) => i.id)]);
         const steps = got.rotacion.slice(0, 10).map((s, i) => ({
           turno: Number(s.turno) || i + 1,
           accion: known.has(String(s.accion)) ? String(s.accion) : null,
+          ...(String(s.accion) === "MULTI" && !hasMulti ? { corregido: "sin multiataque" } : {}),
           accionPedida: String(s.accion ?? ""),
           objetivo: TARGET_PREFS.includes(s.objetivo) ? s.objetivo : "cercano",
           nota: String(s.nota ?? "").slice(0, 80)
         })).sort((x, y) => x.turno - y.turno);
         updates.push({ _id: t.id, [`flags.${MOD}.rotation`]: { steps, backend: b.name, model: b.model, at: new Date().toISOString() } });
-        summary.push({ criatura: t.name, ok: true, pasos: steps.map((s) => `${s.turno}:${s.accion === "MULTI" ? "MULTI" : t.actor.items.get(s.accion)?.name ?? `?${s.accionPedida}`}→${s.objetivo}`).join(" | ") });
+        summary.push({ criatura: t.name, ok: true, pasos: steps.map((s) => `${s.turno}:${s.accion === "MULTI" ? "MULTI" : t.actor.items.get(s.accion)?.name ?? `?${s.accionPedida}`}→${s.objetivo}`).join(" | "),
+          ...(steps.some((s) => s.corregido) ? { corregidos: steps.filter((s) => s.corregido).length } : {}) });
       }
       if (!updates.length) throw new Error("ninguna criatura con rotación válida");
       state.setupInProgress = true;
@@ -4354,13 +4389,50 @@ const WALL_KEYS = ["ds", "door", "sight", "light", "move", "c", "dir", "threshol
 const isSetup = (options) => !!options?.[MOD]?.setup;
 const hasAny = (changes, keys) => keys.some((k) => k in (changes ?? {}));
 
+/**
+ * v1.0.2: evento pc-hp cuando cambian los PG de un PJ que está en una mazmorra (registro del 29/11: "el León me hizo 13 y
+ * perdí 36": Xandor ya empezó el combate con 19 PG y no se sabía por qué). Antes/después, temporales, quién y una pista
+ * del origen (opciones de la actualización: dnd5e, Midi, restauración del módulo…).
+ */
+function pcHpChanged(actor, options, userId) {
+  try {
+    if (actor?.type !== "character" || !actor.hasPlayerOwner) return;
+    const inDungeon = !!ext.instanceSceneOf?.(actor.id);
+    const hp = actor.system?.attributes?.hp ?? {};
+    const now = { value: Number(hp.value) || 0, temp: Number(hp.temp) || 0, max: Number(hp.max) || 0 };
+    state.pcHp ??= new Map();
+    const prev = state.pcHp.get(actor.id) ?? null;
+    state.pcHp.set(actor.id, now);
+    if (!inDungeon || !prev || (prev.value === now.value && prev.temp === now.temp)) return;
+    const hints = Object.keys(options ?? {}).filter((k) => !["diff", "render", "modifiedTime", "recursive", "action", "noHook", "_socket"].includes(k)).slice(0, 8);
+    const scene = ext.instanceSceneOf?.(actor.id);
+    const tok = scene?.tokens?.find?.((t) => t.actorLink && t.actorId === actor.id);
+    addEvent({ type: "pc-hp", actor: actor.name, before: `${prev.value}${prev.temp ? `+${prev.temp}` : ""}`, after: `${now.value}${now.temp ? `+${now.temp}` : ""}`, max: now.max,
+      delta: (now.value + now.temp) - (prev.value + prev.temp), user: game.users.get(userId)?.name ?? null, hints,
+      combat: game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.actorId === actor.id))?.id ?? null,
+      regions: tok ? [...(tok.regions ?? [])].map((r) => r.name).slice(0, 4) : [] });
+  } catch (err) { /* diagnóstico: nunca rompe el juego */ }
+}
+
+/** v1.0.2: PG actuales de los PJ (para las líneas de llegada y de empezar combate). */
+function pcHpSnapshot(actors) {
+  state.pcHp ??= new Map();
+  return actors.filter(Boolean).map((a) => {
+    const hp = a.system?.attributes?.hp ?? {};
+    state.pcHp.set(a.id, { value: Number(hp.value) || 0, temp: Number(hp.temp) || 0, max: Number(hp.max) || 0 });
+    return `${a.name} ${Number(hp.value) || 0}${Number(hp.temp) ? `+${hp.temp}` : ""}/${Number(hp.max) || 0}`;
+  });
+}
+
 function registerHooks() {
   Hooks.on("preUpdateToken", (doc, changes, options) => {
     // v1.0.0: además del bloqueo fuera de turno, el límite de movimiento del turno (combat/index.mjs).
-    const why = movementBlock(doc, changes) ?? (combatApi?.movementCheck?.(doc, changes, options)?.why || null);
+    const out = movementBlock(doc, changes) ? null : combatApi?.movementCheck?.(doc, changes, options) ?? null;
+    const why = movementBlock(doc, changes) ?? (out?.why || null);
     if (!why) return;
     ui.notifications.warn(why);
-    game.socket.emit(`module.${MOD}`, { type: "move-blocked", token: doc.name, user: game.user.name, why });
+    // v1.0.2: con los datos de la velocidad (carga, armadura, estados) para entender los límites en el registro.
+    game.socket.emit(`module.${MOD}`, { type: "move-blocked", token: doc.name, user: game.user.name, why, speed: out?.speed ?? null });
     return false;
   });
   Hooks.on("deleteToken", (doc) => state.lastPos.delete(doc.id));
@@ -4387,7 +4459,7 @@ function registerHooks() {
   });
   game.socket.on(`module.${MOD}`, (msg) => {
     if (msg?.type === "move-blocked" && state.executor) {
-      addEvent({ type: "move-blocked", token: msg.token, user: msg.user, why: msg.why });
+      addEvent({ type: "move-blocked", token: msg.token, user: msg.user, why: msg.why, speed: msg.speed ?? null });
     } else if (msg?.type === "pull" && (msg.userIds ?? []).includes(game.user.id)) {
       const sc = game.scenes.get(msg.sceneId);
       if (sc && canvas?.scene?.id !== sc.id) sc.view();
@@ -4457,6 +4529,11 @@ function registerHooks() {
     if (!state.executor || isSetup(options)) return;
     if (!("environment" in changes) && !("flags" in changes)) return;
     schedule(scene, { kind: "updateScene", user: game.users.get(userId)?.name });
+  });
+  // v1.0.2: PG de los PJ antes de cada cambio (preUpdateActor solo corre en el cliente que actualiza: se guarda aquí).
+  Hooks.on("updateActor", (actor, changes, options, userId) => {
+    if (!state.executor) return;
+    if (foundry.utils.hasProperty(changes, "system.attributes.hp")) pcHpChanged(actor, options, userId);
   });
   Hooks.on("updateActor", (actor, changes, options, userId) => {
     if (!state.executor || isSetup(options)) return;
@@ -5262,6 +5339,8 @@ function report() {
   for (const e of by("ai-turn-end")) results[e.result] = (results[e.result] ?? 0) + 1;
   const r = {
     version: game.modules.get(MOD)?.version,
+    codigo: VERSION,
+    modulos: moduleVersions(),
     executor: designatedExecutor()?.name ?? null,
     soyEjecutor: state.executor,
     sesion: state.counters,
@@ -5325,10 +5404,16 @@ function report() {
   return r;
 }
 
+/** v1.0.2: versiones del módulo y de los módulos que más influyen en el combate (para leer los registros). */
+function moduleVersions() {
+  const v = (id) => { const m = game.modules.get(id); return m ? `${m.version}${m.active ? "" : " (inactivo)"}` : null; };
+  return { [MOD]: VERSION, "midi-qol": v("midi-qol"), dae: v("dae"), "times-up": v("times-up"), libWrapper: v("lib-wrapper"), socketlib: v("socketlib") };
+}
+
 function exportLog() {
   const data = {
     module: MOD, version: game.modules.get(MOD)?.version, foundry: game.version,
-    system: `${game.system.id} ${game.system.version}`, exportedBy: game.user.name, exportedAt: new Date().toISOString(),
+    system: `${game.system.id} ${game.system.version}`, modules: moduleVersions(), exportedBy: game.user.name, exportedAt: new Date().toISOString(),
     report: report(), events: allEvents()
   };
   const json = JSON.stringify(data, null, 2);
@@ -5467,7 +5552,7 @@ async function startInstanceEncounters(scene, { level, size, difficultyOffset = 
 }
 
 const core = {
-  MOD, VERSION, state, ext, C, log,
+  MOD, VERSION, state, ext, C, log, pcHpSnapshot,
   addEvent, say, isPC, hpOf, isAlive, isExecutor, designatedExecutor, configuredExecutorName,
   encounterRegions, parseEncounterRegion, pointInRegion, tokenInRegion, styleKey, freeCellsInRegion, occupiedCells, gridOf,
   MAP_TYPES, MAP_STYLES, resetLog: reset, exportLog, populateScene, onPcDamaged,
@@ -5477,7 +5562,7 @@ const core = {
 
 // Pruebas en Node (sin Foundry): expone el core y algunas funciones internas.
 if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, addEvent, allEvents, flushEvents, untieSameActor, ensureCombat, evaluate, pcDownedTurn, onPcDamaged, castsSpell, messageKind, state, syncUnconscious, movementBlock, computeSightings, canSee, combinedMods, targetForAttack, gridInfo, locates, npcTurn,
-  isLit, approachPath, doorsOnPath, closedDoors, moveWallsNoDoors, mapWarnings, doAttack, onPcRollMessage, onPcSaveUsage, applyAllyHealing, driveTurn, extendAiDeadline, getCombatApi: () => combatApi };
+  isLit, approachPath, doorsOnPath, closedDoors, moveWallsNoDoors, mapWarnings, doAttack, onPcRollMessage, onPcSaveUsage, applyAllyHealing, driveTurn, extendAiDeadline, checkStart, pcHpChanged, moduleVersions, report, getCombatApi: () => combatApi };
 
 /* ======================= Init ======================= */
 

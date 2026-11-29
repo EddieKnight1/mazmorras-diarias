@@ -55,12 +55,96 @@ function docsOf(set) {
   return list.map((t) => t?.document ?? t).filter(Boolean);
 }
 
+/* ======================= v1.0.2: ataques de la IA sin diálogos ======================= */
+// Registro de 27–29/11: con un arma arrojadiza (Daga, Lanza…) Midi abre SIEMPRE el diálogo de tirada para elegir el
+// modo (cuerpo a cuerpo o lanzar) si quien llama no lo indica, aunque se pida fastForward; también con munición que
+// confirmar. El ejecutor se quedaba esperando a que alguien lo pulsara (55 s y "sin resolver"; 32 de 32 ataques de los
+// Piratas). Ahora: (1) el modo va en workflowOptions.attackMode (Midi ≥ 14.0.12); (2) en dnd5e.preRollAttack, si es un
+// ataque de la IA en curso, se fija config.attackMode y dialog.configure = false; (3) si aun así se abre un diálogo de
+// tirada de ese ataque, se pulsa el botón que toca; (4) al agotarse el plazo se cierra el diálogo que quede abierto.
+const aiRolls = new Map(); // activity.uuid → { npc, target, mode, adv, addEvent, dialogs:Set, clicked, at }
+const lateWatch = new Map(); // activity.uuid → { npc, target, at } (ataques dados por perdidos)
+
+/** Ataque de la IA en curso con esta actividad (o null). */
+export function aiRollOf(activity) {
+  const id = activity?.uuid;
+  return id ? aiRolls.get(id) ?? null : null;
+}
+
+/** Marca el principio de un ataque de la IA (en el ejecutor). adv: "ventaja" | "desventaja" | "normal". */
+export function beginAiRoll(activity, info = {}) {
+  if (!activity?.uuid) return null;
+  const e = { ...info, dialogs: new Set(), clicked: 0, at: Date.now() };
+  aiRolls.set(activity.uuid, e);
+  lateWatch.delete(activity.uuid);
+  return e;
+}
+
+/** Fin del ataque de la IA. closeDialogs: cierra los diálogos de tirada que sigan abiertos (plazo agotado). */
+export async function endAiRoll(activity, { closeDialogs = false, lost = false } = {}) {
+  const id = activity?.uuid;
+  const e = id ? aiRolls.get(id) : null;
+  if (!e) return 0;
+  aiRolls.delete(id);
+  if (lost) lateWatch.set(id, { npc: e.npc, target: e.target, at: Date.now(), addEvent: e.addEvent });
+  let closed = 0;
+  if (closeDialogs) {
+    const apps = new Set(e.dialogs);
+    for (const app of globalThis.foundry?.applications?.instances?.values?.() ?? []) if (app?.config?.subject?.uuid === id) apps.add(app);
+    for (const app of apps) {
+      try { if (app.rendered !== false) { await app.close(); closed++; } } catch (err) { /* ya cerrado */ }
+    }
+  }
+  return closed;
+}
+
+/** Botón que hay que pulsar en un diálogo de tirada: el de la ventaja que decidió la IA o, si no, el propuesto. */
+export function rollDialogButton(buttons = [], adv = "normal") {
+  const by = (a) => buttons.find((b) => b.action === a) ?? null;
+  if (adv === "ventaja" && by("advantage")) return by("advantage");
+  if (adv === "desventaja" && by("disadvantage")) return by("disadvantage");
+  return buttons.find((b) => b.default) ?? by("normal") ?? buttons[0] ?? null;
+}
+
+/** Hooks del ejecutor para los diálogos de los ataques de la IA (se registran una vez). */
+let guardOn = false;
+export function registerAiRollGuard(MOD) {
+  if (guardOn) return;
+  guardOn = true;
+  Hooks.on("renderRollConfigurationDialog", (app, element) => {
+    try {
+      const e = aiRollOf(app?.config?.subject);
+      if (!e || e.dialogs.has(app)) return;
+      e.dialogs.add(app);
+      const el = typeof element?.querySelectorAll === "function" ? element : (element?.[0] ?? app.element);
+      const btns = [...(el?.querySelectorAll?.("button[type=submit][data-action]") ?? [])]
+        .map((b) => ({ el: b, action: b.dataset.action, default: b.hasAttribute("autofocus") }));
+      const pick = rollDialogButton(btns, e.adv);
+      e.addEvent?.({ type: "ai-roll-dialog", npc: e.npc, target: e.target, dialog: app.constructor?.name ?? null, mode: e.mode ?? null,
+        buttons: btns.map((b) => `${b.action}${b.default ? "*" : ""}`), clicked: pick?.action ?? null });
+      if (pick?.el) { e.clicked += 1; setTimeout(() => { try { pick.el.click(); } catch (err) { /* nada */ } }, 50); }
+    } catch (err) { console.warn(`${MOD} | diálogo de tirada de la IA`, err); }
+  });
+  // Un ataque dado por perdido que Midi termina después (alguien pulsó un diálogo viejo): se anota.
+  Hooks.on("midi-qol.RollComplete", (wf) => {
+    try {
+      const id = wf?.activity?.uuid;
+      const w = id ? lateWatch.get(id) : null;
+      if (!w) return;
+      lateWatch.delete(id);
+      if (Date.now() - w.at > 30 * 60000) return;
+      w.addEvent?.({ type: "ai-late-workflow", npc: w.npc, target: w.target, afterSec: Math.round((Date.now() - w.at) / 1000),
+        hit: !!(wf.hitTargets?.size ?? wf.hitTargets?.length), damage: Number(wf.damageTotal) || 0 });
+    } catch (err) { /* nada */ }
+  });
+}
+
 /**
  * Ataque de la IA con Midi. Devuelve null si Midi no llegó a arrancar el uso (el llamador usa el plan B) o
  * { hit, crit, fumble, total, raw, applied, appliedBy, before, after, saves, workflowId, timeout }.
  * ctx: { MOD, addEvent, extendAiDeadline(ms), hpOf, applyFallback(damages) }
  */
-export async function npcAttackMidi(ctx, { token, targetToken, activity, advantage, disadvantage }) {
+export async function npcAttackMidi(ctx, { token, targetToken, activity, advantage, disadvantage, attackMode = null }) {
   const MidiQOL = globalThis.MidiQOL;
   if (!MidiQOL?.completeActivityUse) return null;
   const tActor = targetToken.actor;
@@ -83,9 +167,12 @@ export async function npcAttackMidi(ctx, { token, targetToken, activity, advanta
       midiOptions: {
         targetUuids: [targetToken.uuid], ignoreUserTargets: true, fastForward: true,
         ...(advantage ? { advantage: true } : {}), ...(disadvantage ? { disadvantage: true } : {}),
-        workflowOptions: { autoRollAttack: true, autoFastAttack: true, autoRollDamage: "onHit", fastForwardDamage: true, targetConfirmation: "none" }
-      }
+        workflowOptions: { autoRollAttack: true, autoFastAttack: true, autoRollDamage: "onHit", fastForwardDamage: true, targetConfirmation: "none",
+          ...(attackMode ? { attackMode } : {}) }
+      },
+      ...(attackMode ? { attackMode } : {})
     };
+    beginAiRoll(activity, { npc: token.name, target: targetToken.name, mode: attackMode, adv: advantage ? "ventaja" : disadvantage ? "desventaja" : "normal", addEvent: ctx.addEvent });
     let timer;
     wf = await Promise.race([
       MidiQOL.completeActivityUse(activity, usage, { configure: false }, { create: true }),
@@ -98,6 +185,11 @@ export async function npcAttackMidi(ctx, { token, targetToken, activity, advanta
     Hooks.off("midi-qol.preItemRoll", h1);
     Hooks.off("midi-qol.preTargeting", h2);
   }
+  // v1.0.2: si se agotó el plazo, se cierra el diálogo que quede abierto (antes se acumulaban en la pestaña del ejecutor
+  // y, pulsados tarde, reanudaban el ataque fuera de turno).
+  const aiEntry = aiRollOf(activity);
+  const dialogsClicked = aiEntry?.clicked ?? 0;
+  const dialogsClosed = await endAiRoll(activity, { closeDialogs: timeout && !wf, lost: timeout && !wf });
   if (!wf && !started && Date.now() - t0 < 5000) {
     await ctx.addEvent({ type: "midi-fallback", npc: token.name, activity: activity.name, why: error ?? "Midi no arrancó el uso", ms: Date.now() - t0 });
     return null;
@@ -108,7 +200,7 @@ export async function npcAttackMidi(ctx, { token, targetToken, activity, advanta
   if (timeout && !wf) abortedWorkflow = await abortHungWorkflow(MidiQOL, activity).catch(() => false);
   if (!wf || wf.aborted) {
     await ctx.addEvent({ type: "midi-attack-incomplete", npc: token.name, target: targetToken.name, timeout, error, aborted: !!wf?.aborted, abortedWorkflow,
-      tabHidden: globalThis.document?.visibilityState === "hidden", ms: Date.now() - t0 });
+      tabHidden: globalThis.document?.visibilityState === "hidden", attackMode, dialogsClicked, dialogsClosed, ms: Date.now() - t0 });
   }
   const hitDocs = docsOf(wf?.hitTargets);
   const hit = hitDocs.some((d) => d.id === targetToken.id);
@@ -137,7 +229,7 @@ export async function npcAttackMidi(ctx, { token, targetToken, activity, advanta
   }
   return {
     hit, crit, fumble, total, raw, applied, appliedBy, before: before.value, after: after.value,
-    saves: docsOf(wf?.saves).length + docsOf(wf?.failedSaves).length, workflowId: wf?.id ?? null, timeout, error, abortedWorkflow,
+    saves: docsOf(wf?.saves).length + docsOf(wf?.failedSaves).length, workflowId: wf?.id ?? null, timeout, error, abortedWorkflow, attackMode, dialogsClicked,
     advMode: wf?.attackRoll?.hasAdvantage ? "ventaja" : wf?.attackRoll?.hasDisadvantage ? "desventaja" : "normal"
   };
 }

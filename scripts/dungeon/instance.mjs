@@ -182,6 +182,8 @@ export async function deleteCombats(core, sceneId) {
   for (const c of sceneCombats(core, sceneId)) {
     const key = core.state?.aiBusy?.get?.(c.id) ?? null;
     if (key) core.state.aiAbort?.add?.(key);
+    // v1.0.2: marcado antes de borrar: el turno que pasa en ese momento al siguiente NPC ya no empieza.
+    core.state?.closingCombats?.add?.(c.id);
     if (g.combats.has(c.id)) await c.delete();
     out.push({ combat: c.id, aiAborted: key });
   }
