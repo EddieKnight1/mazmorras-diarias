@@ -17,9 +17,11 @@ import { templateScenes } from "./instance.mjs";
 import { SETTING_REWARDS, mergeConfig, weightTable, shareOf, coinsText, TOTAL_WEIGHT } from "./rewards.mjs";
 import { ensureLootTables, simulateLevel, drawLoot } from "./loot.mjs";
 import { fleeFlow, onPreUseActivity } from "./flee-item.mjs";
+import { initLootVoteClient, openSceneLoot } from "./ui/loot-ui.mjs"; // v1.1.0
 
 export function initDungeon(baseCore) {
   let clientSync = null; // v0.6.1.1: se define en "ready"
+  let lootClient = null; // v1.1.0: ventana del reparto
   const core = { ...baseCore, game: () => game };
   const MOD = core.MOD;
   // v0.6.1: main.mjs no cambia en esta versión; la versión real es la de module.json.
@@ -97,6 +99,8 @@ export function initDungeon(baseCore) {
     choices: { "": "La escena desde la que entró", none: "No mover (Foundry decide al borrar la instancia)", ...sceneChoices }
   });
   reg("dgSpendOnNoArrival", { name: "Gastar la partida a quien no llega a INICIO", type: Boolean, default: false });
+  // v1.1.0 (punto 19): reparto Necesidad / Codicia / Paso.
+  reg("dgRollWindowSec", { name: "Plazo del reparto de objetos (s)", hint: "Fuera de SOLO, los PJ con derecho votan Necesidad, Codicia o Paso por cada objeto. Al vencer (o cuando votan todos) se resuelve; sin voto cuenta como Paso.", type: Number, default: 300, range: { min: 30, max: 900, step: 30 } });
   // v0.6.2: gracias por desconexión.
   reg("dgGraceRunSec", {
     name: "Gracia por desconexión con la mazmorra en marcha (s)",
@@ -160,6 +164,8 @@ export function initDungeon(baseCore) {
     setTimeout(() => clientSync("arranque"), 1000);
     net.on("dg.notice", (msg) => ui.notifications?.[msg.level === "warn" ? "warn" : msg.level === "error" ? "error" : "info"](msg.text, { permanent: msg.level !== "info" }));
     net.on("dg.open-ui", () => DungeonSelectApp.open());
+    // v1.1.0 (punto 19): ventana del reparto del botín.
+    lootClient = initLootVoteClient(net, MOD);
 
     // v0.6.2: buzón (salidas mientras estaba desconectado): escena de retorno y aviso. Se pide una vez al cargar.
     if (!core.isExecutor()) {
@@ -460,6 +466,22 @@ export function initDungeon(baseCore) {
 
     /* ---------- v0.6.1: recompensas y loot ---------- */
 
+    /** v1.1.0: loot de la plantilla y de sus regiones (GM). */
+    openSceneLoot: (scene) => openSceneLoot(core, scene ?? globalThis.canvas?.scene),
+    /** v1.1.0: loot por criatura (tramos de VD): ver o cambiar. Ej.: dg.creatureLoot({ tiers: { "0-4": { coins: "2d6", itemPct: 5 } } }) */
+    async creatureLoot(patch = null) {
+      const { mergeCreatureLoot } = await import("./loot-plan.mjs");
+      const saved = game.settings.get(MOD, SETTING_REWARDS) ?? {};
+      if (patch) {
+        if (!game.user.isGM) throw new Error("Solo un GM.");
+        const next = mergeCreatureLoot({ ...(saved.creatureLoot ?? {}), ...patch, tiers: { ...(saved.creatureLoot?.tiers ?? {}), ...(patch.tiers ?? {}) } });
+        await game.settings.set(MOD, SETTING_REWARDS, { ...saved, creatureLoot: next });
+        return next;
+      }
+      return mergeCreatureLoot(saved.creatureLoot ?? {});
+    },
+    /** v1.1.0: vuelve a abrir la ventana del reparto (jugador). */
+    lootVote: () => lootClient?.reopen() ?? false,
     /** Ventana de ajustes de recompensas. */
     openRewards() { if (!game.user.isGM) throw new Error("Solo un GM."); return new RewardsConfigApp().render({ force: true }); },
     /** Configuración efectiva (reglas + ajuste). */
@@ -487,7 +509,7 @@ export function initDungeon(baseCore) {
       const rows = run.members.filter((m) => !!m.arrivedAt).sort((a, b) => a.order - b.order).map((m) => {
         const sh = shareOf(plan, m.userId);
         return { orden: m.order, jugador: game.users.get(m.userId)?.name, pj: game.actors.get(m.actorId)?.name, derecho: sh.right,
-          xp: sh.xp, monedas: sh.cp ? `${sh.cp} pc = ${coinsText(sh.coins)}` : "—", objeto: plan.itemTo === m.userId ? "sí (se sortea al completar)" : "—" };
+          xp: sh.xp, monedas: sh.cp ? `${sh.cp} pc = ${coinsText(sh.coins)}` : "—", objeto: (plan.itemEligible ?? []).includes(m.userId) ? (plan.itemEligible.length > 1 ? "vota en el reparto" : "todos los objetos") : "—" };
       });
       rows.push({ orden: "Σ", jugador: `nivel ${plan.level}, ${plan.entered} entrados`, pj: `${plan.xp.creatures.length} derrotadas`, derecho: "",
         xp: `${plan.xp.total} (combates: ${plan.xp.combats})`, monedas: `bolsa ${plan.coins.purseGp} po`, objeto: plan.item?.none ?? "" });

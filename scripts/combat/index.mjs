@@ -15,6 +15,8 @@
 import * as P from "./pure.mjs";
 import { midiStatus, useMidi, midiConfig, npcAttackMidi, registerMidiClientHooks, registerAiRollGuard, aiRollOf, beginAiRoll, endAiRoll } from "./midi.mjs";
 import RIDERS from "../rules/rider-rules.js";
+import { Prompts, ownerUserOf } from "./prompt.mjs";
+import * as G from "../rules/generic.mjs";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -25,6 +27,9 @@ const DAMAGE_ES = { acid: "ácido", bludgeoning: "contundente", cold: "frío", f
 export function initCombat(ctx) {
   const MOD = ctx.MOD;
   const S = (k, d = null) => { try { return game.settings.get(MOD, k); } catch (err) { return d; } };
+
+  // v1.1.0: preguntas a los jugadores con plazo (salvaciones, ataques de oportunidad, reparto del loot).
+  const prompts = new Prompts({ MOD, game: () => game, net: () => ctx.net?.(), addEvent: (e) => ctx.addEvent(e) });
 
   /* ======================= Ajustes ======================= */
   const reg = (key, data) => game.settings.register(MOD, key, { scope: "world", config: true, ...data });
@@ -41,6 +46,11 @@ export function initCombat(ctx) {
     type: String, default: "smart", choices: { smart: "Solo los inteligentes", all: "Todos", none: "Ninguno" }
   });
   reg("masteryAuto", { name: "Maestrías de arma automáticas (PJ)", hint: "Derribar, Debilitar, Hostigar, Ralentizar, Empujar y Rozar se aplican solas; Hender y Mella dan el ataque extra en la economía de acciones.", type: Boolean, default: true });
+  // v1.1.0 (decisión del usuario, 29/11): las salvaciones de los PJ las tira el jugador en su navegador; si no responde a
+  // tiempo, las tira el ejecutor.
+  reg("pcSavesInBrowser", { name: "Salvaciones de los PJ en el navegador del jugador", hint: "Contra los efectos y conjuros de los hostiles, se le pide la tirada al jugador. Si no responde en el plazo, se tira sola.", type: Boolean, default: true });
+  reg("pcSaveTimeoutSec", { name: "Plazo para tirar una salvación (s)", type: Number, default: 30, range: { min: 5, max: 120, step: 5 } });
+  reg("keepConcentration", { name: "Mantener la concentración al volver a usar un conjuro", hint: "Si el PJ ya se concentra en ese conjuro, sus otras actividades (daño de Hex, mover la marca de Marca del cazador…) no empiezan una concentración nueva y no se pierden sus efectos. Vale para cualquier conjuro con varias actividades.", type: Boolean, default: true });
   reg("npcRiders", { name: "Efectos secundarios de los ataques de los hostiles (plan B)", hint: "Sin Midi-QOL: efectos de la actividad y salvaciones del mismo ataque. Con o sin Midi: drenajes que solo están en el texto (scripts/rules/rider-rules.js).", type: Boolean, default: true });
   reg("pcSaveEffects", { name: "Efectos de los conjuros de salvación de los PJ (plan B)", hint: "Sin Midi-QOL: el ejecutor tira la salvación de los hostiles marcados y aplica los efectos de la actividad (p. ej. Expulsar muertos vivientes, Inmovilizar persona).", type: Boolean, default: true });
   reg("pcHealAllies", { name: "Curar a aliados (plan B)", hint: "Sin Midi-QOL: la curación de un PJ a otro PJ marcado (poción administrada, Curar heridas…) la aplica el ejecutor. La propia la aplica cada uno con la tarjeta.", type: Boolean, default: true });
@@ -73,17 +83,28 @@ export function initCombat(ctx) {
     return { ability: ab, mod: Number(actor?.system?.abilities?.[ab]?.mod) || 0 };
   };
   /** Maestría que usa el actor con esta arma (la elegida en el diálogo, si la hay; si no, la del arma si la domina). */
-  const masteryOf = (item, actor, rollOptions = null) => {
+  const masteryOf = (item, actor, rollOptions = null) => masteryInfo(item, actor, rollOptions).mastery;
+  /**
+   * v1.1.0 (comentario de los jugadores, 30/11: "la maestría del Estoque no se aplica"): maestría y motivo si no la hay.
+   * Por la característica: si el arma no trae la maestría en sus datos (importada de DDB), se usa la de su arma base de
+   * las reglas 2024 (Estoque → Hostigar…). La maestría debe estar elegida en la ficha del PJ.
+   */
+  function masteryInfo(item, actor, rollOptions = null) {
     const chosen = rollOptions?.mastery ?? rollOptions?.options?.mastery ?? null;
-    if (chosen && P.MASTERIES.includes(chosen)) return chosen;
-    const m = item?.system?.mastery;
-    if (!m || !P.MASTERIES.includes(m)) return null;
+    if (chosen && P.MASTERIES.includes(chosen)) return { mastery: chosen, by: "diálogo" };
+    const base = item?.system?.type?.baseItem ?? null;
+    const own = item?.system?.mastery;
+    const fromBase = G.baseWeaponMastery(base);
+    const m = own && P.MASTERIES.includes(own) ? own : fromBase;
+    const by = own && P.MASTERIES.includes(own) ? "arma" : fromBase ? "arma base (2024)" : null;
+    if (!m) return { mastery: null, why: base ? `el arma base (${base}) no tiene maestría` : "el arma no tiene maestría ni arma base" };
     const known = actor?.system?.traits?.weaponProf?.mastery?.value;
-    const base = item?.system?.type?.baseItem;
-    if (!known || !base) return null;
-    const has = known.has?.(base) ?? (Array.isArray(known) ? known.includes(base) : false);
-    return has ? m : null;
-  };
+    const list0 = known ? [...(known.values?.() ?? known)] : [];
+    if (!base) return { mastery: null, why: "el arma no tiene arma base (system.type.baseItem)" };
+    if (!list0.length) return { mastery: null, why: "el PJ no tiene maestrías elegidas en su ficha" };
+    if (!list0.includes(base)) return { mastery: null, why: `el PJ no domina el arma base ${base} (domina: ${list0.join(", ")})` };
+    return { mastery: m, by };
+  }
   const actorFeatureIds = (actor) => list(actor?.items).filter((i) => i.type === "feat").map((i) => identifierOf(i)).filter(Boolean);
   const whisperGMs = () => game.users.filter((u) => u.isGM).map((u) => u.id);
 
@@ -167,15 +188,17 @@ export function initCombat(ctx) {
    * Tras un impacto de la IA: efectos de la actividad y salvaciones del mismo objeto (plan B) y drenajes del texto
    * (siempre). damageTaken = PG perdidos por el objetivo en este ataque. midi = { used, saves }.
    */
-  async function npcRiders({ scene, token, targetToken, activity, damageTaken = 0, midi = null }) {
+  async function npcRiders({ scene, token, targetToken, activity, damageTaken = 0, midi = null, guard = null }) {
     if (!S("npcRiders", true)) return [];
     const tActor = targetToken?.actor;
     const item = itemOf(activity);
     if (!tActor || !item) return [];
     const notes = [];
     const t0 = Date.now();
+    // v1.1.0 (punto 21): guarda contra resultados tardíos (log del 30/11: Envenenado aplicado 8 h después).
+    const ok = () => !guard || guard.ok();
     try {
-      if (!midi?.used) {
+      if (!midi?.used && ok()) {
         const made = await activityEffects(activity, tActor, { why: `${token.name}: ${item.name}` });
         if (made.length) notes.push(`efectos: ${made.join(", ")}`);
       }
@@ -183,8 +206,8 @@ export function initCombat(ctx) {
       if (!midi?.used || !midi.saves) {
         for (const act of list(item.system?.activities)) {
           if (act.id === activity.id || act.type !== "save") continue;
-          if (ctx.isDead(tActor)) break;
-          const r = await pcSaveAgainst(act, tActor, targetToken, token);
+          if (ctx.isDead(tActor) || !ok()) break;
+          const r = await pcSaveAgainst(act, tActor, targetToken, token, guard);
           if (r) notes.push(r);
         }
       }
@@ -193,6 +216,7 @@ export function initCombat(ctx) {
       const desc = descriptionOf(item);
       for (const rule of RIDERS) {
         if (!rule.match.some((re) => re.test(desc))) continue;
+        if (!ok()) break;
         if (recent && midi?.used) { notes.push(`${rule.label}: ya aplicado por Midi`); continue; }
         const r = await textRider(rule, { tActor, targetToken, item, damageTaken, token });
         if (r) notes.push(r);
@@ -208,18 +232,19 @@ export function initCombat(ctx) {
   }
 
   /** Salvación de un PJ contra una actividad de salvación de un hostil: tira el módulo, daño y efectos. */
-  async function pcSaveAgainst(act, tActor, tToken, source) {
+  async function pcSaveAgainst(act, tActor, tToken, source, guard = null) {
     const abilities = [...(act.save?.ability ?? [])].filter(Boolean);
     const ability = abilities[0] ?? "con";
     const dc = Number(act.save?.dc?.value) || null;
     const auto = ["str", "dex"].includes(ability) ? ctx.SAVE_AUTOFAIL.find((s) => ctx.hasStatus(tToken, s)) : null;
-    let success = false, total = null;
+    let success = false, total = null, by = null;
     if (!auto) {
-      const res = await tActor.rollSavingThrow({ ability, target: dc ?? undefined }, { configure: false }, { create: true });
-      const roll = Array.isArray(res) ? res[0] : res;
-      total = roll?.total ?? null;
+      const r = await rollPcSave(tActor, tToken, { ability, dc, what: `${act.item?.name ?? act.name ?? "efecto"}`, source });
+      total = r.total; by = r.by;
       success = dc !== null && total !== null && total >= dc;
     }
+    // v1.1.0 (punto 21): si el resultado llega tarde (combate cerrado, PJ fuera de la mazmorra), no se aplica nada.
+    if (guard && !guard.ok()) { await guard.late?.(`salvación de ${ability} ${total ?? "?"} (${by ?? "auto"})`); return null; }
     const parts = [];
     const hasDamage = (act.damage?.parts?.length ?? 0) > 0;
     if (hasDamage) {
@@ -239,8 +264,33 @@ export function initCombat(ctx) {
     const effs = await activityEffects(act, tActor, { success, why: `${source?.name}: ${act.item?.name}` });
     if (effs.length) parts.push(effs.join(", "));
     const abil = CONFIG.DND5E?.abilities?.[ability]?.abbreviation ?? ability;
-    const txt = auto ? `falla sola la salvación de ${abil}` : `salvación de ${abil} ${total ?? "?"} vs CD ${dc ?? "?"}: ${success ? "salva" : "falla"}`;
+    const txt = auto ? `falla sola la salvación de ${abil}` : `salvación de ${abil} ${total ?? "?"} vs CD ${dc ?? "?"}${by === "jugador" ? "" : by === "plazo" ? " (tirada sola: no respondió a tiempo)" : ""}: ${success ? "salva" : "falla"}`;
     return `${act.name ?? "salvación"}: ${txt}${parts.length ? ` → ${parts.join(", ")}` : ""}`;
+  }
+
+  /**
+   * v1.1.0 (decisión del usuario, 29/11): salvación de un PJ. La tira el jugador en su navegador (pregunta con plazo); si
+   * no responde, no está conectado o el ajuste está desactivado, la tira el ejecutor sin diálogo.
+   * Devuelve { total, by: "jugador" | "plazo" | "ejecutor", ms }.
+   */
+  async function rollPcSave(tActor, tToken, { ability, dc = null, what = "", source = null } = {}) {
+    const timeoutMs = Math.max(5, Number(S("pcSaveTimeoutSec", 30)) || 30) * 1000;
+    const user = S("pcSavesInBrowser", true) ? ownerUserOf(tActor, game.users) : null;
+    let asked = null;
+    if (user) {
+      const combat = combatOfToken(tToken);
+      if (combat) ctx.extendAiDeadline(combat.id, timeoutMs + 5000);
+      const abil = CONFIG.DND5E?.abilities?.[ability]?.label ?? ability;
+      asked = await prompts.ask({ userId: user.id, kind: "save", title: `Salvación de ${abil}`, timeoutMs,
+        html: `<p><b>${esc(source?.name ?? "Un enemigo")}</b> → <b>${esc(tActor.name)}</b>: ${esc(what)}.</p><p>Tira una salvación de <b>${esc(abil)}</b>${dc ? ` (CD ${dc})` : ""}.</p><p><i>Si no tiras a tiempo, se tira sola.</i></p>`,
+        buttons: [{ id: "roll", label: "Tirar la salvación" }], data: { actorUuid: tActor.uuid, ability, dc } });
+      const t = Number(asked?.payload?.total);
+      await ctx.addEvent({ type: "pc-save-ask", pc: tActor.name, user: user.name, ability, dc, what, answered: !!asked.answered, total: Number.isFinite(t) ? t : null, ms: asked.ms, timedOut: !!asked.timedOut, lateMs: asked.lateMs ?? null });
+      if (asked.answered && Number.isFinite(t)) return { total: t, by: "jugador", ms: asked.ms };
+    }
+    const res = await tActor.rollSavingThrow({ ability, target: dc ?? undefined }, { configure: false }, { create: true });
+    const roll = Array.isArray(res) ? res[0] : res;
+    return { total: roll?.total ?? null, by: asked?.timedOut ? "plazo" : "ejecutor", ms: asked?.ms ?? 0 };
   }
 
   async function textRider(rule, { tActor, targetToken, item, damageTaken, token }) {
@@ -340,9 +390,19 @@ export function initCombat(ctx) {
     if (useMidi(MOD)) return; // con Midi, las maestrías las manda el cliente al terminar el uso
     const item = itemOf(activity);
     if (!isWeaponAttack(activity, item)) return;
-    const mastery = masteryOf(item, actor, roll?.options ?? null);
-    if (!mastery) return;
+    const mi = masteryInfo(item, actor, roll?.options ?? null);
+    if (!mi.mastery) { await noteMasterySkip(actor, item, mi.why); return; }
+    const mastery = mi.mastery;
     await applyMastery({ scene, attackerToken, actor, item, activity, mastery, targets: results, combat: combatOfToken(attackerToken) });
+  }
+
+  /** v1.1.0 (punto 30): por qué un arma no aplica maestría, una vez por PJ y arma en la sesión. */
+  const masterySkips = new Set();
+  async function noteMasterySkip(actor, item, why) {
+    const k = `${actor?.id}|${item?.id ?? item}`;
+    if (!why || masterySkips.has(k)) return;
+    masterySkips.add(k);
+    await ctx.addEvent({ type: "pc-mastery-skip", pc: actor?.name ?? null, item: item?.name ?? item ?? null, why });
   }
 
   /** Al empezar el turno de un PJ: caducan Debilitar y Ralentizar que puso él, y su Hostigar de hace más de un turno. */
@@ -396,6 +456,12 @@ export function initCombat(ctx) {
       await ctx.addEvent({ type: "pc-direct-damage", user: user.name, pc: pc.name, formula, total: roll.total, damageType: type, label, targets: out });
       return { total: roll.total, targets: out };
     }
+    if (data.op === "answer") return prompts.answer(userId, data);
+    if (data.op === "mastery-skip") {
+      const actor = await fromUuid(data.actorUuid).catch(() => null);
+      if (actor?.testUserPermission?.(user, "OWNER")) await noteMasterySkip(actor, String(data.item ?? "?"), String(data.why ?? "").slice(0, 200));
+      return { ok: true };
+    }
     if (data.op === "mastery") {
       const actor = await fromUuid(data.actorUuid).catch(() => null);
       if (!actor || !actor.testUserPermission?.(user, "OWNER")) err("not-allowed");
@@ -442,6 +508,18 @@ export function initCombat(ctx) {
       if (bypass.has(activity.uuid)) { bypass.delete(activity.uuid); return undefined; }
       const ec = economyContext(actor);
       if (!ec) return undefined;
+      // v1.1.0 (punto 13): alcance, objetivo aliado y número de objetivos (mismo ajuste que la economía).
+      const vc = useCheck(activity, item, actor);
+      if (vc && !vc.ok) {
+        if (mode === "strict") { ui.notifications.warn(`${item?.name ?? "Acción"}: ${vc.why}.`); return false; }
+        if (!bypass.has(`v:${activity.uuid}`)) {
+          foundry.applications.api.DialogV2.confirm({ window: { title: "Comprobación de la acción" }, rejectClose: false,
+            content: `<p><b>${esc(item?.name ?? "Esta acción")}</b>: ${esc(vc.why)}.</p><p>¿Usarla igualmente?</p>` })
+            .then((yes) => { if (yes) { bypass.add(`v:${activity.uuid}`); activity.use(); } }).catch(() => {});
+          return false;
+        }
+        bypass.delete(`v:${activity.uuid}`);
+      }
       const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
       const use = { activation: activity.activation?.type, isWeaponAttack: isWeaponAttack(activity, item), isLight: isLight(item), identifier: identifierOf(item) };
       const apa = P.attacksPerAction(actorFeatureIds(actor));
@@ -470,6 +548,29 @@ export function initCombat(ctx) {
     }
   }
 
+  /** v1.1.0 (punto 13): datos para validar una acción con los objetivos marcados. null si no aplica. */
+  function useCheck(activity, item, actor) {
+    if (!["attack", "save", "damage", "heal"].includes(activity?.type)) return null;
+    const token = tokenOfActor(actor);
+    const scene = token?.parent;
+    if (!scene?.getFlag?.(MOD, "watch")) return null;
+    const targets = [...(game.user?.targets ?? [])].map((t) => t.document).filter((t) => t?.parent?.id === scene.id);
+    if (!targets.length) return null;
+    const size = scene.grid?.size ?? 100, dist = scene.grid?.distance ?? 5;
+    const distFt = Math.max(...targets.map((tt) => P.tokenGapFt(boxOf(token, size), boxOf(tt, size), size, dist)));
+    const r = activity.range?.override ? activity.range : item?.system?.range ?? {};
+    const units = r?.units ?? "ft";
+    if (["self", "touch", "spec", "any"].includes(units) && activity.type !== "attack") return null;
+    const props = item?.system?.properties;
+    const has = (k) => !!(props?.has?.(k) || (Array.isArray(props) && props.includes(k)));
+    const melee = activity.type === "attack" && (activity.attack?.type?.value ?? "melee") === "melee" && !(item?.system?.attackModes ?? []).length && !has("thr");
+    const friendly = targets.some((tt) => tt.disposition === CONST.TOKEN_DISPOSITIONS.FRIENDLY || tt.actor?.type === "character");
+    const maxTargets = Number(activity.target?.affects?.count) || null;
+    return G.validateUseProxy({ kind: activity.type, melee, reachFt: Number(item?.system?.range?.reach) || (has("rch") ? 10 : 5),
+      rangeFt: Number(r?.value) || null, longFt: Number(r?.long) || null, distFt, targets: targets.length, maxTargets: activity.target?.template?.type ? null : maxTargets,
+      friendlyTarget: friendly, heals: activity.type === "heal" });
+  }
+
   async function onPostUse(activity) {
     const p = pending.get(activity?.uuid);
     if (!p) return;
@@ -483,6 +584,8 @@ export function initCombat(ctx) {
     // v1.0.0: una actividad de Correr (Dash, p. ej. en Acción astuta) duplica el movimiento del turno.
     // v1.0.2: también "esprintar"/"sprint".
     if (P.isDashUse({ name: activity?.name, itemName: itemOf(activity)?.name, identifier: activity?.identifier })) p.next = { ...p.next, dash: (p.next.dash || 0) + 1 };
+    // v1.1.0 (punto 8): Retirarse: este turno no provoca ataques de oportunidad.
+    if (G.isDisengageUse({ name: activity?.name, itemName: itemOf(activity)?.name, identifier: itemOf(activity)?.system?.identifier })) p.next = { ...p.next, disengaged: true };
     // v1.0.2: conjuro o actividad de teletransporte (Paso brumoso, Puerta dimensional…): el siguiente movimiento no cuenta.
     {
       const tpFt = P.teleportRangeFt({ type: activity?.type, name: activity?.name, itemName: itemOf(activity)?.name, identifier: itemOf(activity)?.system?.identifier,
@@ -537,6 +640,18 @@ export function initCombat(ctx) {
     }
   }
 
+  /** v1.1.0 (punto 8): ¿se ha retirado (Disengage) este PJ en su turno actual? */
+  function pcDisengaged(tokenDoc) {
+    for (const c of game.combats) {
+      if (!c.getFlag(MOD, "encounter") || !c.started) continue;
+      const cbt = c.combatants.find((x) => x.tokenId === tokenDoc?.id);
+      if (!cbt) continue;
+      const eco = P.currentEconomy(cbt.getFlag(MOD, "economy"), { turnKey: ctx.turnKey(c), isTurn: c.combatant?.id === cbt.id });
+      return !!eco.disengaged;
+    }
+    return false;
+  }
+
   /* ======================= Movimiento en el turno (v1.0.0) ======================= */
   const FREE_MOVES = new Set(["teleport", "displace", "blink"]);
   const pendingMove = new Map(); // tokenId → { cost, stood, over, limit, used, why }
@@ -586,7 +701,9 @@ export function initCombat(ctx) {
       encumbered: has("encumbered"), heavilyEncumbered: has("heavilyEncumbered"), exceeding: has("exceedingCarryingCapacity"),
       armor: armor?.name ?? null, armorStr: Number(armor?.system?.strength) || 0, str: Number(actor?.system?.abilities?.str?.value) || null,
       ignoreArmor: !!actor?.flags?.dnd5e?.ignoreArmorSpeedReduction,
-      statuses: [...st].filter((x) => !["encumbered", "heavilyEncumbered", "exceedingCarryingCapacity"].includes(x))
+      statuses: [...st].filter((x) => !["encumbered", "heavilyEncumbered", "exceedingCarryingCapacity"].includes(x)),
+      // v1.1.0 (log del 30/11: Pulga con velocidad 0 y solo Envenenado): efectos activos que cambian la velocidad.
+      effects: G.movementEffects(list(actor?.appliedEffects ?? actor?.effects).filter((e) => e.active !== false && !e.disabled), action)
     };
   }
 
@@ -793,7 +910,64 @@ export function initCombat(ctx) {
     Hooks.on("dnd5e.postUseActivity", (activity) => { onPostUse(activity); });
     Hooks.on("createChatMessage", (msg) => { try { rememberAttack(msg); } catch (err) { /* nada */ } });
     Hooks.on("dnd5e.preRollDamage", (config, dialog) => bonusCritDefault(config, dialog));
-    registerMidiClientHooks({ MOD, send: (data) => net.request("dg.combat", data, 20000), masteryOf, isWeaponAttack });
+    registerMidiClientHooks({ MOD, send: (data) => net.request("dg.combat", data, 20000), masteryOf, isWeaponAttack, masteryInfo });
+    // v1.1.0: preguntas del ejecutor (salvaciones en este navegador).
+    if (net) {
+      prompts.clientListen(net);
+      // v1.1.0 (punto 8): ataque de oportunidad: marca al hostil como objetivo; el jugador ataca con su arma.
+      prompts.onKind("oa", async (ask, button) => {
+        if (button !== "atacar") return { attack: false };
+        const tok = await fromUuid(ask.data?.targetUuid).catch(() => null);
+        try { game.user.updateTokenTargets?.([tok?.id].filter(Boolean)); } catch (err) { /* nada */ }
+        ui.notifications.info(`Ataque de oportunidad: ${tok?.name ?? "el hostil"} está marcado. Usa tu arma cuerpo a cuerpo ahora.`);
+        return { attack: true };
+      });
+      prompts.onKind("save", async (ask) => {
+        const actor = await fromUuid(ask.data?.actorUuid).catch(() => null);
+        if (!actor?.isOwner) return null;
+        const res = await actor.rollSavingThrow({ ability: ask.data.ability, target: ask.data.dc ?? undefined }, {}, { create: true });
+        const roll = Array.isArray(res) ? res[0] : res;
+        return roll ? { total: roll.total, d20: roll.d20?.total ?? null } : null;
+      });
+    }
+    // v1.1.0 (punto 32, Espada matadragones): el daño extra que la descripción condiciona a un tipo de criatura ("contra
+    // dragones", "when you hit an undead"…) solo se tira si el objetivo marcado es de ese tipo. Vale para cualquier objeto.
+    Hooks.on("dnd5e.preRollDamage", (config) => {
+      try {
+        const act = config?.subject;
+        const item = itemOf(act);
+        const actor = act?.actor ?? item?.actor;
+        if (!actor?.isOwner || actor.type !== "character" || !Array.isArray(config?.rolls)) return;
+        const rule = G.typeConditionalRule(`${item?.flags?.babele?.originalPayload?.system?.description?.value ?? ""} ${item?.system?.description?.value ?? ""}`);
+        if (!rule) return;
+        const targets = [...(game.user.targets ?? [])].map((t) => t.document?.actor ?? t.actor).filter(Boolean);
+        if (targets.length !== 1) return;
+        const type = targets[0].system?.details?.type?.value ?? null;
+        const parts = config.rolls.map((r, i) => ({ formula: (r.parts ?? []).join("+"), index: i }));
+        const drop = G.partsToDrop(parts, rule, type);
+        if (!drop.length) return;
+        config.rolls = config.rolls.filter((r, i) => !drop.includes(i));
+        ui.notifications.info(`${item.name}: el daño extra es solo contra ${rule.types.join(", ")}; ${targets[0].name} no lo es.`);
+      } catch (err) { console.warn(`${MOD} | daño contra un tipo de criatura`, err); }
+    });
+    // v1.1.0 (comentario de los jugadores, 30/11): volver a usar Hex o Marca del cazador abría otra concentración y dnd5e
+    // borraba la marca. Por la característica: si el actor ya se concentra en ESE objeto y esta actividad no gasta un
+    // espacio de conjuro, no empieza una concentración nueva.
+    Hooks.on("dnd5e.preUseActivity", (activity, usage) => {
+      try {
+        if (!S("keepConcentration", true)) return;
+        const item = itemOf(activity);
+        const actor = activity?.actor ?? item?.actor;
+        if (!actor?.isOwner || !usage) return;
+        const conc = actor.concentration ?? {};
+        const on = [...(conc.items ?? [])].some((i) => i?.id === item?.id || i === item?.id)
+          || list(conc.effects).some((e) => e?.origin === item?.uuid || String(e?.origin ?? "").startsWith(`${item?.uuid}.`));
+        const d = G.keepConcentrationDecision({ alreadyOnItem: on, activityConcentration: !!activity?.duration?.concentration, consumesSlot: G.consumesSpellSlot(activity, usage), isSpell: item?.type === "spell" });
+        if (!d.keep) return;
+        usage.concentration = { ...(usage.concentration ?? {}), begin: false, end: null };
+        net?.request?.("dg.trace", { step: "concentration-kept", actor: actor.name, item: item?.name, activity: activity?.name ?? activity?.type }).catch(() => {});
+      } catch (err) { console.warn(`${MOD} | mantener la concentración`, err); }
+    });
   }
 
   /* ======================= Auditorías (GM) ======================= */
@@ -956,6 +1130,7 @@ export function initCombat(ctx) {
 
   return {
     useMidi: () => useMidi(MOD), npcAttack, npcAttackMode, npcPlanBRoll, npcRiders, pcAttackResolved, applyMastery, turnStart, activityEffects, handleRequest,
+    prompts, rollPcSave, masteryInfo, speedBreakdown, // v1.1.0
     clientInit, ensureArt, masteryOf, isWeaponAttack, itemOf, api, P, attackModesOf, movementCheck, movementRecord, moveCostFt
   };
 }

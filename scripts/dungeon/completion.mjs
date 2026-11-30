@@ -11,7 +11,7 @@ import { sceneCombats } from "./instance.mjs";
 export function aliveHostiles(core, scene) {
   const K = core.C();
   return scene.tokens.filter((t) => !core.isPC(t) && t.disposition === K.HOSTILE && !t.hidden
-    && !t.getFlag(core.MOD, "ignore") && t.actor && core.isAlive(t));
+    && !t.getFlag(core.MOD, "ignore") && !t.getFlag(core.MOD, "fled") && t.actor && core.isAlive(t)); // v1.1.0: los que huyeron no cuentan
 }
 
 /**

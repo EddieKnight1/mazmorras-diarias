@@ -1,0 +1,284 @@
+// v1.1.0 – Bloque A: conjuros y rasgos de los hostiles (opciones y ejecución). Necesita Foundry; las decisiones puras
+// están en ./tactics.mjs.
+//
+// Por la característica (principio del usuario, 30/11): las opciones salen de las ACTIVIDADES de los objetos (ataque,
+// salvación, daño, curación), de su área (target.template), de su alcance y de su coste (espacios, usos, recarga,
+// cantidad de un consumible), nunca del nombre del conjuro.
+//
+// Los conjuros y rasgos de los hostiles los resuelve siempre el módulo (plan B), también con Midi-QOL activo: las
+// salvaciones de los PJ se piden a los jugadores en su navegador (30 s) y el daño y los efectos los aplica el ejecutor.
+
+import { optionValue, castLevel, saveDamage, acReactionBonus } from "./tactics.mjs";
+
+const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const AREA_TYPES = new Set(["sphere", "radius", "cylinder", "cube", "square", "cone", "line", "emanation"]);
+const SKIP_ACTIVATION = new Set(["reaction", "legendary", "lair", "mythic", "crew", "minute", "hour", "day"]);
+
+/** ctx: { MOD, addEvent, say, hpOf, isPC, isAlive, markDefeated, onPcDamaged, combatApi(), avgDamage, checkEndFor(token) } */
+export function initAiActions(ctx) {
+  const toFt = (v, units) => {
+    const n = Number(v) || 0;
+    if (units === "m") return Math.round(n / 0.3);
+    if (units === "mi") return n * 5280;
+    return n;
+  };
+
+  /** Espacios libres por nivel { 1: n, … } (y el de pacto como su nivel). */
+  function freeSlots(actor) {
+    const sp = actor?.system?.spells ?? {};
+    const out = {};
+    for (let lv = 1; lv <= 9; lv++) {
+      const s = sp[`spell${lv}`];
+      if (s && Number(s.value) > 0) out[lv] = Number(s.value);
+    }
+    if (sp.pact && Number(sp.pact.value) > 0 && Number(sp.pact.level) > 0) out[sp.pact.level] = (out[sp.pact.level] ?? 0) + Number(sp.pact.value);
+    return out;
+  }
+
+  const usesLeft = (u) => (Number(u?.max) > 0 ? Math.max(0, Number(u.max) - (Number(u.spent) || 0)) : null);
+
+  /**
+   * Coste de usar la actividad: null = gratis; { type, … }; o { unavailable: motivo }.
+   * Orden: usos de la actividad (recarga incluida) → usos del objeto (X/día) → cantidad (consumible) → espacio de conjuro.
+   */
+  function costOf(actor, item, activity) {
+    // Conjuros de un rasgo de lanzamiento (Spellcasting del MM 2024: actividad "cast" con usos, p. ej. 1/día): el
+    // coste es el de la actividad de origen (flags.dnd5e.cachedFor), no un espacio.
+    const cached = item?.flags?.dnd5e?.cachedFor;
+    if (cached) {
+      const m = String(cached).match(/Item\.([^.]+)\.Activity\.([^.]+)/);
+      const srcItem = m ? actor?.items?.get?.(m[1]) : null;
+      const srcAct = srcItem ? (srcItem.system?.activities?.get?.(m[2]) ?? list(srcItem.system?.activities).find((x) => x.id === m[2])) : null;
+      if (srcAct) {
+        const su = usesLeft(srcAct.uses);
+        if (su !== null) return su > 0 ? { type: "activityUses", item: srcItem, activity: srcAct } : { unavailable: "sin usos del rasgo de lanzamiento" };
+        const siu = usesLeft(srcItem.system?.uses);
+        if (siu !== null) return siu > 0 ? { type: "itemUses", item: srcItem } : { unavailable: "sin usos del rasgo de lanzamiento" };
+        return null; // a voluntad
+      }
+    }
+    const au = usesLeft(activity?.uses);
+    if (au !== null) return au > 0 ? { type: "activityUses" } : { unavailable: "sin usos de la actividad (o sin recargar)" };
+    const iu = usesLeft(item?.system?.uses);
+    if (iu !== null) return iu > 0 ? { type: "itemUses" } : { unavailable: "sin usos del objeto" };
+    if (item?.type === "consumable") return Number(item.system?.quantity) > 0 ? { type: "quantity" } : { unavailable: "sin cantidad" };
+    if (item?.type === "spell") {
+      const level = Number(item.system?.level) || 0;
+      const mode = item.system?.preparation?.mode ?? item.system?.method ?? "prepared";
+      if (!level || ["atwill", "innate", "ritual"].includes(mode) || activity?.consumption?.spellSlot === false) return null;
+      const slots = freeSlots(actor);
+      if (!Object.keys(slots).some((k) => Number(k) >= level)) return { unavailable: "sin espacios de conjuro" };
+      return { type: "slot", base: level, slots };
+    }
+    return null;
+  }
+
+  function areaOf(activity, item) {
+    const tpl = activity?.target?.template ?? item?.system?.target?.template ?? {};
+    const type = String(tpl.type ?? "");
+    if (!AREA_TYPES.has(type)) return null;
+    const sizeFt = toFt(tpl.size, tpl.units) || 0;
+    if (!sizeFt) return null;
+    return { shape: type, sizeFt, widthFt: toFt(tpl.width, tpl.units) || 5 };
+  }
+
+  function rangeOf(activity, item) {
+    const r = activity?.range?.override ? activity.range : (activity?.range?.units ? activity.range : item?.system?.range ?? {});
+    const units = r?.units ?? "ft";
+    if (units === "self") return { self: true, rangeFt: 0 };
+    if (units === "touch") return { touch: true, rangeFt: 5 };
+    return { rangeFt: toFt(r?.value, units) || 0 };
+  }
+
+  /** Daño medio con un nivel de escalado (0 = base). */
+  function avgAt(activity, scaling = 0) {
+    try { return ctx.avgDamage(activity, { scaling }); } catch (err) { return 0; }
+  }
+
+  /**
+   * Opciones de conjuros y rasgos (no las de arma: esas siguen en attackOptions de main.mjs). Incluye los conjuros de
+   * ataque con espacio, las salvaciones (con o sin área), el daño automático (Proyectil mágico) y las curaciones
+   * (conjuros, rasgos y pociones). Las no disponibles quedan con `unavailable` (para el registro).
+   */
+  function castOptions(actor) {
+    const out = [];
+    const concentrating = list(actor?.effects).some((e) => e.statuses?.has?.("concentrating"));
+    for (const item of list(actor?.items)) {
+      if (!["spell", "feat", "consumable", "weapon", "equipment"].includes(item.type)) continue;
+      const level = item.type === "spell" ? Number(item.system?.level) || 0 : 0;
+      for (const a of list(item.system?.activities)) {
+        if (!["attack", "save", "damage", "heal"].includes(a.type)) continue;
+        if (SKIP_ACTIVATION.has(a.activation?.type)) continue;
+        // Los ataques de arma y los trucos de ataque ya los da attackOptions; aquí solo los conjuros de ataque con nivel.
+        if (a.type === "attack" && !(item.type === "spell" && level > 0)) continue;
+        if (item.type === "consumable" && a.type !== "heal") continue; // de los consumibles, solo pociones de curación
+        if (item.type === "weapon" && a.type !== "save") continue;
+        const cost = costOf(actor, item, a);
+        const conc = !!(a.duration?.concentration ?? item.system?.duration?.concentration ?? item.system?.properties?.has?.("concentration"));
+        const area = areaOf(a, item);
+        const rg = rangeOf(a, item);
+        const kind = a.type;
+        const base = {
+          activity: a, item, itemId: item.id, name: item.name, label: `${item.name}${list(item.system?.activities).length > 1 ? ` / ${a.name}` : ""}`,
+          kind, spellLevel: level, area, concentration: conc, cost: cost?.unavailable ? null : cost,
+          unavailable: cost?.unavailable ?? (conc && concentrating ? "ya se concentra en otro conjuro" : null),
+          mode: rg.touch || (rg.rangeFt || 0) <= 5 ? (rg.self && area ? "ranged" : "melee") : "ranged", reachFt: rg.touch ? 5 : 5,
+          rangeFt: rg.self ? 0 : rg.rangeFt || 5, longFt: rg.self ? 0 : rg.rangeFt || 5, self: !!rg.self,
+          onSave: a.damage?.onSave ?? "half", recharge: !!a.uses?.recovery?.some?.((r) => r?.period === "recharge"),
+          noDisadvantage: kind !== "attack", forcePlanB: true
+        };
+        base.avg = avgAt(a);
+        base.value = optionValue({ avg: base.avg, kind: kind === "attack" ? "attack" : "save", slotLevel: cost?.type === "slot" ? level : 0, slotsLeft: cost?.type === "slot" ? (cost.slots?.[level] ?? 0) : 0 });
+        out.push(base);
+      }
+    }
+    return out;
+  }
+
+  /** Nivel al que se lanza (espacio) y escalado; null si no hay espacio. */
+  function prepareCast(actor, pick, { targetHp = null } = {}) {
+    if (pick.cost?.type !== "slot") return { slotLevel: pick.spellLevel || 0, scaling: 0 };
+    const scales = !!(pick.activity?.damage?.parts ?? []).some?.((p) => p?.scaling?.mode || p?.scaling?.formula) || (pick.activity?.healing?.scaling?.mode ?? "") !== "";
+    const lv = castLevel({ base: pick.spellLevel, slots: freeSlots(actor), scales, targetHp, avgAt: (L) => avgAt(pick.activity, L - pick.spellLevel) });
+    if (!lv) return null;
+    return { slotLevel: lv, scaling: Math.max(0, lv - pick.spellLevel) };
+  }
+
+  /** Gasta el coste (espacio, usos, recarga o cantidad). */
+  async function payCost(actor, pick, slotLevel) {
+    const c = pick.cost;
+    if (!c) return null;
+    const item = c.item ?? pick.item, a = c.activity ?? pick.activity;
+    if (c.type === "slot" && slotLevel > 0) {
+      const sp = actor.system?.spells ?? {};
+      const key = Number(sp[`spell${slotLevel}`]?.value) > 0 ? `spell${slotLevel}` : (sp.pact?.level === slotLevel && Number(sp.pact?.value) > 0 ? "pact" : null);
+      if (key) await actor.update({ [`system.spells.${key}.value`]: Number(sp[key].value) - 1 });
+      return key;
+    }
+    if (c.type === "activityUses") { await item.update({ [`system.activities.${a.id}.uses.spent`]: (Number(a.uses?.spent) || 0) + 1 }); return "activityUses"; }
+    if (c.type === "itemUses") { await item.update({ "system.uses.spent": (Number(item.system?.uses?.spent) || 0) + 1 }); return "itemUses"; }
+    if (c.type === "quantity") {
+      const q = Number(item.system?.quantity) || 0;
+      if (q <= 1) await item.delete(); else await item.update({ "system.quantity": q - 1 });
+      return "quantity";
+    }
+    return null;
+  }
+
+  async function beginConcentration(actor, item) {
+    try {
+      if (typeof actor.beginConcentrating === "function") await actor.beginConcentrating(item);
+    } catch (err) { await ctx.addEvent({ type: "error", where: "ai-concentration", msg: err.message }); }
+  }
+
+  /** Tirada de salvación de un hostil (o aliado no PJ) contra el conjuro de otro hostil (raro, p. ej. área con aliados). */
+  async function npcSaveRoll(actor, ability, dc) {
+    const res = await actor.rollSavingThrow({ ability, target: dc ?? undefined }, { configure: false }, { create: true });
+    const roll = Array.isArray(res) ? res[0] : res;
+    return { total: roll?.total ?? null, by: "ejecutor" };
+  }
+
+  /**
+   * Lanza un conjuro o rasgo de salvación, daño automático o curación sobre uno o varios objetivos (tokens).
+   * Devuelve el resultado para el turno ("lanza", "cura", …).
+   */
+  async function cast(scene, token, targets, pick, { reason = null, areaInfo = null, guardOk = () => true } = {}) {
+    const actor = token.actor;
+    const combatApi = ctx.combatApi();
+    const prep = prepareCast(actor, pick, { targetHp: targets.length === 1 ? ctx.hpOf(targets[0]).value : null });
+    if (!prep) { await ctx.addEvent({ type: "ai-cast-skip", npc: token.name, spell: pick.label, why: "sin espacio" }); return "sin-espacio"; }
+    const paid = await payCost(actor, pick, prep.slotLevel);
+    if (pick.concentration) await beginConcentration(actor, pick.item);
+    const a = pick.activity;
+    const lvTxt = pick.spellLevel > 0 ? ` (nivel ${prep.slotLevel})` : "";
+    const names = targets.map((t) => t.name);
+    const results = [];
+    // Daño o curación: una tirada para todos.
+    let rolls = null, total = 0, types = [];
+    const hasDamage = pick.kind === "heal" ? true : (a.damage?.parts?.length ?? 0) > 0;
+    if (hasDamage) {
+      rolls = await a.rollDamage({ scaling: prep.scaling }, { configure: false }, { create: true });
+      total = (rolls ?? []).reduce((s, r) => s + (Number(r.total) || 0), 0);
+      types = (rolls ?? []).map((r) => r.options?.type).filter(Boolean);
+    }
+    if (pick.kind === "heal") {
+      for (const t of targets) {
+        if (!guardOk()) break;
+        const before = ctx.hpOf(t).value;
+        await t.actor.applyDamage([{ value: total, type: "healing", properties: new Set() }]);
+        results.push(`${t.name}: ${before} → ${ctx.hpOf(t).value} PG`);
+      }
+      await ctx.addEvent({ type: "ai-heal", npc: token.name, spell: pick.label, level: prep.slotLevel, paid, total, targets: results, reason });
+      await ctx.say(scene, `<p>${esc(token.name)} usa <b>${esc(pick.name)}</b>${lvTxt}: cura ${total} PG (${esc(results.join("; "))}).</p>`);
+      return "cura";
+    }
+    const abilities = [...(a.save?.ability ?? [])].filter(Boolean);
+    const ability = abilities[0] ?? "dex";
+    const dc = Number(a.save?.dc?.value) || null;
+    // Salvaciones a la vez (los jugadores tiran en su navegador con un solo plazo).
+    const saves = pick.kind === "save"
+      ? await Promise.all(targets.map((t) => (ctx.isPC(t) && combatApi?.rollPcSave
+        ? combatApi.rollPcSave(t.actor, t, { ability, dc, what: pick.name, source: token })
+        : npcSaveRoll(t.actor, ability, dc)).catch((err) => ({ total: null, by: `error: ${err.message}` }))))
+      : targets.map(() => null);
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
+      if (!guardOk()) { await ctx.addEvent({ type: "ai-late-cast", npc: token.name, spell: pick.label, target: t.name, note: "resultado tardío: no se aplica" }); break; }
+      const sv = saves[i];
+      const success = !!sv && dc !== null && sv.total !== null && sv.total >= dc;
+      let dmg = 0;
+      if (hasDamage) {
+        dmg = pick.kind === "save" ? saveDamage(total, success, pick.onSave) : total;
+        if (dmg > 0) {
+          const before = ctx.hpOf(t).value;
+          const parts = (rolls ?? []).map((r) => ({ value: Number(r.total) || 0, type: r.options?.type, properties: new Set(r.options?.properties ?? []) }));
+          await t.actor.applyDamage(parts, { multiplier: total ? dmg / total : 1 });
+          const after = ctx.hpOf(t).value;
+          if (ctx.isPC(t)) await ctx.onPcDamaged(t.actor, before, after, dmg, false).catch(() => {});
+          else if (!ctx.isAlive(t)) await ctx.markDefeated(t).catch(() => {});
+        }
+      }
+      let effs = [];
+      if (combatApi?.activityEffects && (pick.kind !== "save" || !success || list(a.effects).some((r) => r?.onSave))) {
+        effs = await combatApi.activityEffects(a, t.actor, { success: pick.kind === "save" && success, why: `${token.name}: ${pick.name}` }).catch(() => []);
+      }
+      const svTxt = sv ? `${ability} ${sv.total ?? "?"}${dc ? ` vs CD ${dc}` : ""}${sv.by === "plazo" ? " (sola)" : ""} → ${success ? "salva" : "falla"}` : "";
+      results.push(`${t.name}: ${[svTxt, hasDamage ? `${dmg} de daño` : "", effs.length ? effs.join(", ") : ""].filter(Boolean).join(", ")}`);
+    }
+    await ctx.addEvent({ type: "ai-cast", npc: token.name, spell: pick.label, kind: pick.kind, level: prep.slotLevel, scaling: prep.scaling, paid, area: areaInfo ?? null,
+      dc, ability: pick.kind === "save" ? ability : null, total, types, targets: results, reason, concentration: !!pick.concentration });
+    await ctx.say(scene, `<p>${esc(token.name)} usa <b>${esc(pick.name)}</b>${lvTxt}${areaInfo ? ` (área: ${names.length} objetivo${names.length > 1 ? "s" : ""})` : ""}${hasDamage ? `, ${total} de daño${types.length ? ` ${esc([...new Set(types)].join("/"))}` : ""}` : ""}: ${esc(results.join("; "))}.</p>`);
+    for (const t of targets) { try { await ctx.checkEndFor?.(t); } catch (err) { /* nada */ } }
+    return "lanza";
+  }
+
+  /**
+   * v1.1.0 (punto 9): reacciones defensivas del actor (Parada, Escudo…) por la característica: actividad de reacción con
+   * un efecto que suma a la CA o una descripción que lo dice. [{ id, name, item, activity, bonus, meleeOnly, cost, spellLevel }].
+   */
+  function defenseOptions(actor) {
+    const out = [];
+    for (const item of list(actor?.items)) {
+      for (const a of list(item.system?.activities)) {
+        if (a.activation?.type !== "reaction") continue;
+        const changes = list(a.effects).flatMap((ref) => list((ref?.effect ?? item.effects?.get?.(ref?._id ?? ref?.id))?.changes));
+        const text = `${item.flags?.babele?.originalPayload?.system?.description?.value ?? ""} ${item.system?.description?.value ?? ""}`;
+        const r = acReactionBonus({ changes, text });
+        if (!r) continue;
+        const cost = costOf(actor, item, a);
+        if (cost?.unavailable) continue;
+        out.push({ id: `${item.id}.${a.id}`, name: item.name, item, activity: a, bonus: r.bonus, meleeOnly: r.meleeOnly, cost, spellLevel: item.type === "spell" ? Number(item.system?.level) || 0 : 0 });
+      }
+    }
+    return out;
+  }
+
+  /** ¿Tiene el hostil Retirarse como acción adicional (Huida ágil…)? Por el nombre de la actividad o del rasgo. */
+  function hasBonusDisengage(actor) {
+    return list(actor?.items).some((it) => list(it.system?.activities).some((a) => a.activation?.type === "bonus"
+      && /\b(disengage|retirar(?:se)?|destrabarse)\b/i.test(`${a.name ?? ""} ${it.name ?? ""} ${it.system?.description?.value ?? ""}`)));
+  }
+
+  return { castOptions, prepareCast, payCost, beginConcentration, cast, freeSlots, areaOf, rangeOf, costOf, defenseOptions, hasBonusDisengage };
+}

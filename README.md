@@ -115,7 +115,29 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   - **lanzada** si está más lejos y el arma es arrojadiza;
   - **mano torpe** en el ataque extra de arma ligera.
 - **FLEE** (en la ficha) o **Mazmorra: huir** sacan al PJ de la mazmorra. Gasta la partida y no da recompensas.
-- Al completar la mazmorra: XP, monedas y un objeto de la tabla de loot de su nivel. El personaje se restaura al salir.
+- Al completar la mazmorra: XP, monedas (bolsa de la escena y loot de cada criatura derrotada, a partes iguales) y los
+  objetos. En SOLO, el objeto es tuyo; en grupo, cada objeto se reparte con una votación **Necesidad / Codicia / Paso**
+  (300 s; **Mazmorra: reparto del botín** la reabre). El personaje se restaura al salir.
+- Cuando un hostil lanza un conjuro de salvación contra tu PJ, la tirada se te pide en tu navegador (30 s). Si un hostil
+  sale de tu alcance, se te pregunta si haces un ataque de oportunidad (30 s).
+- Tu turno tiene un límite (por defecto 180 s, con aviso a los 120 s). Si se agota, pasa al siguiente.
+- Algunos encuentros tienen un **jefe**, que se anuncia al empezar. Derrotarlo no completa la mazmorra.
+
+### Jefes y loot de las plantillas (GM)
+
+- **Jefe:** una región llamada `Jefe-<ID>-<tipo>` (por ejemplo `Jefe-A-dragon`) hace de encuentro de dificultad 3 con un
+  jefe que sale siempre en esa región. Macro *Mazmorras GM · Jefe de la región* para elegir el actor.
+- **Loot de la escena y de cada región:** macro *Mazmorras GM · Loot de la plantilla* (monedas, tiradas en tablas y
+  objetos fijos).
+- **Loot por criatura:** según su tipo de tesoro y su CR. Se ajusta con `game.modules.get("mazmorras-diarias").api`
+  `.creatureLoot({...})`.
+- Si Looter u otro módulo de recompensas está activo, *Validar plantillas* lo avisa: daría el botín dos veces.
+
+### Chrome y la pestaña del ejecutor
+
+Chrome ralentiza las pestañas en segundo plano. El módulo ya no depende de sus temporizadores, pero va mejor si la
+ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si en `chrome://flags` se desactiva
+*Throttle Javascript timers in background* y, en *Rendimiento*, se excluye el servidor de Foundry del ahorro de memoria.
 
 ## Ajustes principales
 
@@ -137,10 +159,19 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   - *economía de acciones* (avisar, bloquear o sin control);
   - *movimiento de los PJ en su turno* (avisar, bloquear o sin control);
   - *modo de ataque automático*;
-  - *maestrías de arma automáticas*.
+  - *maestrías de arma automáticas*;
+  - *salvaciones de los PJ en el navegador del jugador* y su plazo (30 s);
+  - *mantener la concentración al volver a usar un conjuro*;
+  - *ataques de oportunidad* hostil → PJ y PJ → hostil, con el plazo para decidir (30 s);
+  - *turno de un PJ* (180 s) y *aviso al jugador* (120 s);
+  - *regla opcional de flanqueo* (desactivada).
 - **IA:**
   - *los hostiles abren puertas* (solo los inteligentes, todos o ninguno);
   - servidores del LLM (*Backends LLM → Configurar*), con plazo propio y *sin razonar* por servidor;
   - tiempo máximo del turno;
-  - *ataques de la IA con la pestaña del ejecutor oculta* (plan B del módulo o Midi-QOL igualmente).
-- **Recompensas y loot:** *Mazmorra diaria: recompensas y loot → Configurar*. Las tablas de loot se crean con la macro *Mazmorras GM · Tablas de loot*.
+  - *ataques de la IA con la pestaña del ejecutor oculta* (plan B del módulo o Midi-QOL igualmente);
+  - *los hostiles huyen con pocos PG* (25 %), *se curan y curan a sus aliados* (50 % / 35 %), *usan áreas contra
+    grupos*, *concentración automática*, *reacciones* y *acciones legendarias*;
+  - *dificultad máxima de las regiones en SOLO* (por defecto, sin tope);
+  - *prefijo de las regiones de jefe* (`Jefe-`).
+- **Recompensas y loot:** *Mazmorra diaria: recompensas y loot → Configurar*; *plazo del reparto de objetos* (300 s). Las tablas de loot se crean con la macro *Mazmorras GM · Tablas de loot*.

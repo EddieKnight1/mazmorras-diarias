@@ -2,6 +2,78 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.0] - 2026-11-30
+
+IA de los hostiles más táctica, reglas de combate que faltaban, jefe de final de mazmorra y botín por criatura con
+reparto *necesidad / codicia / paso*. Incluye los arreglos del registro del 30/11 (pestaña de GM-Auto en segundo
+plano) y parte de los comentarios de los jugadores. No hay 1.0.3.
+
+Principio de esta versión: cada regla se aplica por la **característica** del arma, conjuro, rasgo u objeto (datos de
+dnd5e, de Midi o de la descripción), nunca por su nombre.
+
+### Added
+- **IA de los hostiles** (bloque A):
+  - conjuros y rasgos de la ficha (ataque, salvación, daño, curación) elegidos por distancia y valor esperado, con
+    espacios de conjuro, usos, recargas y conjuros de un rasgo de lanzamiento (1/día…). Las salvaciones de los PJ las
+    tira **el jugador en su navegador** (30 s; si no responde, se tiran solas);
+  - **áreas** (cono, esfera, línea, cubo) colocadas para pillar al mayor número de PJ sin dar a sus aliados;
+  - **curación** propia y de aliados (umbrales configurables);
+  - **huida** con pocos PG: el hostil se aleja y sale del combate sin XP ni loot; vuelve si ataca o le atacan;
+  - **papeles de movimiento** según la ficha (cuerpo a cuerpo, a distancia, lanzador): mantener la distancia, flanquear,
+    quedarse en guardia;
+  - más criterios para elegir objetivo según la Inteligencia (el más herido, el lanzador concentrado, el de menor CA);
+  - **frustración**: si no alcanza a su objetivo varios turnos, cambia de objetivo;
+  - el plan del LLM lleva el papel de cada criatura.
+- **Reglas de combate** (bloque B):
+  - **ataques de oportunidad** hostil → PJ (automáticos) y PJ → hostil (se pregunta al jugador, 30 s). Retirada
+    (Disengage), también como acción adicional, los evita;
+  - **reacciones de los hostiles** (Parada, Escudo y cualquier reacción que sume CA) en el plan B;
+  - **acciones legendarias** al final del turno de un PJ y **resistencia legendaria** en las salvaciones;
+  - **concentración de los hostiles** (salvación al recibir daño, fin del efecto al perderla);
+  - **flanqueo** como regla opcional (desactivada por defecto);
+  - **validación de las acciones de los PJ** (fuera de alcance, objetivo aliado en un ataque, demasiados objetivos):
+    pregunta o bloquea, con el mismo ajuste que la economía de acciones.
+- **Jefe de final de mazmorra** (bloque C): región `Jefe-<ID>-<tipo>` (prefijo configurable). El jefe sale siempre en su
+  sitio, se anuncia al empezar el encuentro y tiene Inteligencia táctica mínima. Derrotarlo no completa la mazmorra.
+  Macro *Mazmorras GM · Jefe de la región*. *Validar plantillas* avisa si hay más de un jefe.
+- **Recompensas** (bloque D):
+  - **loot por criatura** según su tipo de tesoro y su CR (monedas e, idealmente, objetos que encajen con su tesoro);
+  - **loot de escena y de encuentro** (región): monedas, tiradas en tablas y objetos fijos. Macro *Mazmorras GM · Loot
+    de la plantilla*;
+  - **reparto de objetos** fuera de SOLO: votación *Necesidad / Codicia / Paso* de 300 s (macro *Mazmorra: reparto del
+    botín* para reabrirla). Necesidad solo tiene prioridad sobre Codicia; si todos pasan, se sortea entre todos. El
+    dinero se reparte siempre a partes iguales;
+  - la vista previa de recompensas muestra los objetos de cada PJ;
+  - API `creatureLoot(patch)`, `openSceneLoot(scene)` y `lootVote()`.
+- **Preguntas al jugador con plazo** (salvaciones, ataques de oportunidad) en un diálogo con cuenta atrás. Los plazos se
+  comprueban con cada evento, así que funcionan con la pestaña del ejecutor oculta.
+- **Turno de un PJ con límite** (180 s, aviso a los 120 s): al agotarse, se pasa el turno.
+- **Aviso al llegar** a la mazmorra si el PJ entra con la velocidad reducida, con el motivo (efecto, carga, armadura).
+- **Mantener la concentración** al volver a usar un conjuro en el que ya te concentras (Hex, Marca del cazador y
+  cualquier conjuro con actividades secundarias): ya no se pierde la marca.
+- **Daño contra un tipo de criatura** (Matadragones, Matagigantes, Maza de disrupción…): la parte condicionada solo se
+  aplica si el objetivo es de ese tipo.
+- **Maestrías de las armas base** (2024) cuando el objeto importado no trae la suya, y evento `pc-mastery-skip` con el
+  motivo cuando no se aplica.
+- Ajuste **Dificultad máxima de las regiones en SOLO** (por defecto sin tope).
+
+### Fixed
+- **Efectos secundarios colgados con la pestaña oculta** (Envenenado aplicado 8 h después): las salvaciones y efectos
+  posteriores al ataque tienen plazo; si llegan tarde, se registran (`ai-late-rider`, `ai-rider-timeout`).
+- **Vigilante del turno con la pestaña oculta:** los plazos se guardan y se comprueban con los eventos, sin depender de
+  temporizadores (que Chrome ralentiza en segundo plano).
+- **Velocidad 0 sin explicar:** el mensaje dice qué efecto la reduce.
+- **`error nextTurn` al acabar en derrota** durante un turno de la IA.
+- **Planes del LLM con JSON mal formado:** se reparan; si el servidor no acepta `response_format`, se reintenta sin él,
+  y un JSON roto ya no pausa el servidor.
+- `ai-attack.attackMode` vacío en el plan B.
+- La ventana de recompensas de Looter se trata como una de repartir XP.
+
+### Changed
+- Los ataques de oportunidad, las reacciones y las acciones legendarias, antes ajustes futuros, están activados por
+  defecto.
+- Las monedas de la bolsa de escena se suman a las del loot por criatura.
+
 ## [1.0.2] - 2026-11-29
 
 Arreglos de las partidas del 28 y 29/11 (registros de la 1.0.0 y la 1.0.1 y comentarios de los jugadores).

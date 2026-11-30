@@ -257,7 +257,8 @@ async function abortHungWorkflow(MidiQOL, activity) {
  * Cliente: al terminar un uso de Midi de un PJ con un arma con maestría, se avisa al ejecutor (dg.combat "mastery").
  * send(data) → Promise. mastery(item, actor, workflow) → id de maestría o null.
  */
-export function registerMidiClientHooks({ MOD, send, masteryOf, isWeaponAttack }) {
+export function registerMidiClientHooks({ MOD, send, masteryOf, isWeaponAttack, masteryInfo = null }) {
+  const skipped = new Set();
   Hooks.on("midi-qol.RollComplete", (wf) => {
     try {
       if (!useMidi(MOD) || !wf || wf.readOnly) return;
@@ -268,7 +269,13 @@ export function registerMidiClientHooks({ MOD, send, masteryOf, isWeaponAttack }
       const item = wf.item ?? activity?.item;
       if (!isWeaponAttack(activity, item)) return;
       const mastery = masteryOf(item, actor, wf);
-      if (!mastery) return;
+      if (!mastery) {
+        // v1.1.0 (punto 30): por qué no hay maestría, una vez por PJ y arma (para el registro del ejecutor).
+        const why = masteryInfo?.(item, actor, wf)?.why;
+        const k = `${actor.id}|${item?.id}`;
+        if (why && !skipped.has(k)) { skipped.add(k); send({ op: "mastery-skip", actorUuid: actor.uuid, item: item?.name ?? null, why }).catch(() => {}); }
+        return;
+      }
       const targets = docsOf(wf.targets).map((d) => ({ uuid: d.uuid, hit: docsOf(wf.hitTargets).some((h) => h.id === d.id) }));
       if (!targets.length) return;
       send({ op: "mastery", attackerUuid: (wf.token?.document ?? wf.token)?.uuid ?? null, actorUuid: actor.uuid, itemUuid: item?.uuid ?? null,

@@ -763,7 +763,7 @@ await t("V102-8 PG de un PJ en la mazmorra: evento pc-hp con antes, después y q
 await t("V102-9 informe: versiones del módulo y de Midi", async () => {
   midiSetup(async () => undefined);
   const v = M.moduleVersions();
-  assert.equal(v[MOD], "1.0.2");
+  assert.equal(v[MOD], "1.1.0");
   assert.equal(v["midi-qol"], "14.7.1");
   assert.equal(M.report().modulos["midi-qol"], "14.7.1");
   delete globalThis.MidiQOL; game.modules.delete("midi-qol");

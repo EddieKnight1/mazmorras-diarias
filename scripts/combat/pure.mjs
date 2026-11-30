@@ -408,10 +408,60 @@ export function pcTiePlan(combatants) {
  * Cuerpo de una petición `openai_compat` (v1.0.1). Con `noThink` (por defecto) se añade `reasoning_effort: "none"`: en
  * Ollama desactiva el razonamiento de Qwen3/3.5 (24 s y 2.051 tokens → 0,8 s y 13 tokens en la prueba del 28/11). Pura.
  */
-export function openAiBody(b, system, user, { noThink = b?.noThink !== false } = {}) {
+export function openAiBody(b, system, user, { noThink = b?.noThink !== false, jsonFormat = false } = {}) {
   const body = { model: b.model, messages: [{ role: "system", content: system }, { role: "user", content: user }] };
   if (noThink) body.reasoning_effort = "none";
+  // v1.1.0 (punto 26): salida JSON forzada (Ollama y la mayoría de servidores compatibles con OpenAI).
+  if (jsonFormat) body.response_format = { type: "json_object" };
   return body;
+}
+
+/** v1.1.0: ¿el error HTTP rechaza response_format? Pura. */
+export const rejectsJsonFormat = (status, text) => [400, 422].includes(Number(status)) && /response_format|json_object|json mode/i.test(String(text ?? ""));
+
+/**
+ * v1.1.0 (punto 26, log del 30/11: "Expected ',' or ']' after array element" en 3 de 19 planes): lee el JSON de la
+ * respuesta del LLM y lo repara si hace falta: bloques ```json, comas que faltan entre objetos, comas finales y respuestas
+ * cortadas (se cierran los corchetes y llaves abiertos tras el último elemento completo). Devuelve el objeto; si se
+ * reparó, con la propiedad no enumerable __repaired (lista de arreglos). Lanza si no hay JSON. Pura.
+ */
+export function repairJson(text) {
+  let s = String(text ?? "").replace(/```(?:json)?/gi, "");
+  const i = s.indexOf("{");
+  if (i < 0) throw new Error("la respuesta no contiene JSON");
+  s = s.slice(i);
+  const tryParse = (x) => { try { return { ok: true, v: JSON.parse(x) }; } catch (err) { return { ok: false, err }; } };
+  const mark = (v, fixes) => { if (fixes.length && v && typeof v === "object") Object.defineProperty(v, "__repaired", { value: fixes, enumerable: false }); return v; };
+  const j = s.lastIndexOf("}");
+  let first = j > 0 ? tryParse(s.slice(0, j + 1)) : { ok: false };
+  if (first.ok) return first.v;
+  const fixes = [];
+  let t = j > 0 ? s.slice(0, j + 1) : s;
+  const commas = t.replace(/}\s*{/g, "},{").replace(/]\s*\[/g, "],[").replace(/"\s*\n\s*"/g, "\",\n\"").replace(/(\d|true|false|null|")\s*\n\s*"/g, "$1,\n\"");
+  if (commas !== t) { fixes.push("comas que faltaban"); t = commas; }
+  const trailing = t.replace(/,\s*([}\]])/g, "$1");
+  if (trailing !== t) { fixes.push("comas finales"); t = trailing; }
+  let r = tryParse(t);
+  if (r.ok) return mark(r.v, fixes);
+  // Cortado: se recorta tras el último objeto completo y se cierran los abiertos.
+  const src = s;
+  const stack = [];
+  let inStr = false, esc = false, lastGood = -1, lastStack = [];
+  for (let k = 0; k < src.length; k++) {
+    const ch = src[k];
+    if (inStr) { if (esc) esc = false; else if (ch === "\\") esc = true; else if (ch === "\"") inStr = false; continue; }
+    if (ch === "\"") inStr = true;
+    else if (ch === "{" || ch === "[") stack.push(ch);
+    else if (ch === "}" || ch === "]") { stack.pop(); lastGood = k; lastStack = [...stack]; }
+  }
+  if (lastGood > 0) {
+    let cut = src.slice(0, lastGood + 1).replace(/,\s*$/, "");
+    for (const open of [...lastStack].reverse()) cut += open === "{" ? "}" : "]";
+    cut = cut.replace(/,\s*([}\]])/g, "$1");
+    r = tryParse(cut);
+    if (r.ok) return mark(r.v, [...fixes, "respuesta cortada: cerrada tras el último elemento completo"]);
+  }
+  throw first.err ?? new Error("JSON no válido");
 }
 
 /** ¿El error HTTP del proveedor rechaza el parámetro de razonamiento? (para reintentar sin él). Pura. */
@@ -446,7 +496,8 @@ export function llmErrorHint(message, { url = "", pageHttps = false } = {}) {
 /** ¿Es una ventana de "repartir experiencia" de otro módulo o del sistema? (por título o nombre de clase). Pura. */
 export function looksLikeXpAward({ title = "", className = "", id = "" } = {}) {
   const s = `${title} ${className} ${id}`;
-  return /\baward\b|award\s*xp|experiencia|experience|\bxp\b|\bpx\b/i.test(s);
+  // v1.1.0 (punto 20): también la ventana de recompensas de Looter ("Looter Rewards", looter-encounter-rewards).
+  return /\baward\b|award\s*xp|experiencia|experience|\bxp\b|\bpx\b|looter[-\s]*(encounter[-\s]*)?rewards|LooterEncounterApp/i.test(s);
 }
 
 /* ======================= v1.0.2: velocidad, correr y teletransporte ======================= */
@@ -466,6 +517,8 @@ export function speedExplain(sb = {}) {
   else if (sb.encumbered) parts.push("−10 por ir sobrecargado");
   const st = (sb.statuses ?? []).filter((x) => ["grappled", "restrained", "slowed", "exhaustion", "paralyzed", "petrified", "stunned", "unconscious"].includes(x));
   if (st.length) parts.push(`estados: ${st.join(", ")}`);
+  // v1.1.0 (log del 30/11: Pulga con 0 ft y solo Envenenado): efectos activos que cambian la velocidad.
+  for (const e of sb.effects ?? []) parts.push(`efecto «${e.name}»${e.text ? ` (${e.text})` : ""}`);
   if (base && now < base) return `Tu velocidad es ${now} ft (ficha: ${base} ft${parts.length ? `; ${parts.join("; ")}` : ""}).`;
   if (parts.length) return `Tu velocidad es ${now} ft (${parts.join("; ")}).`;
   return null;

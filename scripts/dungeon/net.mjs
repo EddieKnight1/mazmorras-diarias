@@ -13,7 +13,7 @@
 // se usa el userId del mensaje (se registra cuál se usó en `dg-request`). Si ambos existen y no coinciden, se rechaza.
 
 export const REQUESTS = new Set(["dg.check", "dg.create", "dg.join", "dg.leave", "dg.cancel", "dg.start", "dg.arrived", "dg.trace",
-  "dg.flee", "dg.kick", "dg.mailbox", "dg.combat"]);
+  "dg.flee", "dg.kick", "dg.mailbox", "dg.combat", "dg.loot"]); // v1.1.0: dg.loot (voto del reparto)
 export const REPLY_TIMEOUT_MS = 8000;
 
 export const CODES = {

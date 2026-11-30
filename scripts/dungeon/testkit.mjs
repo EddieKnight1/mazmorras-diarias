@@ -108,6 +108,9 @@ export const MACROS = [
   // v0.7.0: mi economía de acciones en este turno
   { name: "Mazmorra: mis acciones", who: "jugador", img: "icons/svg/clockwork.svg",
     command: `${API}.combat.myEconomy();` },
+  // v1.1.0: volver a abrir la ventana del reparto del botín
+  { name: "Mazmorra: reparto del botín", who: "jugador", img: "icons/svg/chest.svg",
+    command: `${API}.dungeon.lootVote();` },
   // v1.0.0: correr (duplica el movimiento del turno)
   { name: "Mazmorra: correr (acción)", who: "jugador", img: "icons/svg/wingfoot.svg",
     command: `await ${API}.combat.dash("action");` },
@@ -174,7 +177,13 @@ export const MACROS = [
   { name: "Mazmorras GM · Usos: arreglar", who: "gm", img: "icons/svg/upgrade.svg",
     command: `const c = ${API}.combat; const n = await ${API}.dungeon.ask("Arreglar usos", "Nombre del actor (vacío = PJ de los jugadores)", ""); ${API}.dungeon.show("Usos arreglados", await c.usesFix(n || null));` },
   { name: "Mazmorras GM · Criaturas sin imagen", who: "gm", img: "icons/svg/mystery-man.svg",
-    command: `const c = ${API}.combat; ${API}.dungeon.show("Criaturas sin imagen", await c.artAudit());` }
+    command: `const c = ${API}.combat; ${API}.dungeon.show("Criaturas sin imagen", await c.artAudit());` },
+  // v1.1.0 (bloque C): jefe fijo de una región Jefe-<ID>-<tipo> (vacío = lo elige el módulo)
+  { name: "Mazmorras GM · Jefe de la región", who: "gm", img: "icons/svg/crown.svg",
+    command: `const d = ${API}.dungeon; const sc = await d.ask("Jefe de la región", "Plantilla (escena)", canvas.scene?.name ?? ""); if (sc) { const rg = await d.ask("Jefe de la región", "Región (Jefe-<ID>-<tipo>)", "Jefe-1-1"); if (rg) { const ac = await d.ask("Jefe de la región", "Actor del mundo (nombre o UUID; vacío = automático)", ""); ui.notifications.info(await ${API}.enc.boss(sc, rg, ac || null)); } }` },
+  // v1.1.0 (bloque D): loot de la plantilla y de sus regiones
+  { name: "Mazmorras GM · Loot de la plantilla", who: "gm", img: "icons/svg/chest.svg",
+    command: `${API}.dungeon.openSceneLoot(canvas.scene);` }
 ];
 
 export async function installMacros() {

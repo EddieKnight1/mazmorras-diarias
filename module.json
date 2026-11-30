@@ -2,7 +2,7 @@
   "id": "mazmorras-diarias",
   "title": "Mazmorras diarias",
   "description": "Mazmorras diarias automáticas para D&D 5e: los jugadores entran solos o en grupo y el módulo hace de DM básico. Encuentros por línea de visión, iniciativas, IA de las criaturas (movimiento, ataques, puertas, LLM opcional), fin del combate con XP y loot por tablas. Se integra con Midi-QOL (reacciones, críticos, daño y efectos) y tiene su propio plan B sin él.",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "authors": [
     { "name": "__OWNER__", "url": "https://github.com/__OWNER__" }
   ],

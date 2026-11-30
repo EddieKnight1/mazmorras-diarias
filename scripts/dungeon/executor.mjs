@@ -21,8 +21,9 @@ import { EXIT, canFlee, scanPresence, purgeMailbox, exitText, graceKind, graceLe
 import { ensureFleeItem } from "./flee-item.mjs";
 import { completionStatus, defeatedHostiles } from "./completion.mjs";
 import { snapshotActor, planRestore, applyRestore } from "./restore.mjs";
-import { SETTING_REWARDS, mergeConfig, planRewards, shareOf, creatureXp, deliverToActor, coinsText, RIGHT_LABEL } from "./rewards.mjs";
+import { SETTING_REWARDS, mergeConfig, planRewards, shareOf, creatureXp, deliverToActor, coinsText, RIGHT_LABEL, splitEven, toCoins } from "./rewards.mjs";
 import { ensureLootTables, drawLoot } from "./loot.mjs";
+import { treasureTypesOf, crTier, creatureLootPlan, mergeCreatureLoot, itemMatchesTreasure, normalizeLoot, SCENE_LOOT_DEFAULT, REGION_LOOT_DEFAULT, resolveLootVotes, allVoted, VOTES, VOTE_ES } from "./loot-plan.mjs"; // v1.1.0
 import RESTORE_RULES from "../rules/restore-rules.js";
 
 const TICK_MS = 15000;
@@ -326,6 +327,7 @@ export class Executor {
       case "dg.flee": return this.reqFlee(userId, data);
       case "dg.kick": return this.reqKick(userId, data);
       case "dg.mailbox": return this.reqMailbox(userId);
+      case "dg.loot": return this.reqLootVote(userId, data); // v1.1.0
       // v0.7.0: combate (daño directo, maestrías, economía de acciones): lo atiende scripts/combat/.
       case "dg.combat": {
         const fn = this.core.ext?.combatRequest;
@@ -475,6 +477,14 @@ export class Executor {
       const am = this.store.run(runId)?.members?.find((x) => x.userId === userId);
       const hp = am && this.core.pcHpSnapshot ? this.core.pcHpSnapshot([this.g.actors.get(am.actorId)])[0] ?? null : null;
       this.event({ type: "arrived", run: runId, user: this.userName(userId), hp });
+      // v1.1.0 (punto 23, log del 30/11: Pulga entró con velocidad 0 por un efecto de su ficha): aviso al llegar.
+      try {
+        const warn = am ? this.core.arrivalWarning?.(this.g.actors.get(am.actorId)) : null;
+        if (warn) {
+          this.notice([userId], warn, "warn");
+          this.event({ type: "arrival-warning", run: runId, user: this.userName(userId), text: warn });
+        }
+      } catch (err) { /* sin aviso */ }
       this.advance(runId, "llegada");
     }
     return { late };
@@ -790,14 +800,141 @@ export class Executor {
     plan.xp.creatures = creatures;
     plan.xp.combats = Number(run.xp) || 0;
     plan.xp.source = scene ? "criaturas derrotadas" : "combates (sin escena)";
-    if (!plan.itemTo) plan.item = { none: plan.entered ? "nadie con derecho" : "nadie entró" };
-    else if (!roll) plan.item = { to: plan.itemTo, none: "se sortea al completar" };
-    else {
-      const r = await drawLoot(this.core, cfg, plan.level).catch((err) => ({ level: plan.level, none: `error: ${err.message}` }));
-      plan.item = { ...r, to: plan.itemTo };
-    }
+    await this.addLoot(plan, run, scene, defeated, cfg, { roll });
     plan.at = Date.now();
     return plan;
+  }
+
+  /**
+   * v1.1.0 – Bloque D (puntos 16–18): monedas y objetos de la escena (plantilla), de los encuentros resueltos y de las
+   * criaturas derrotadas. Las monedas se reparten a partes iguales entre los PJ con derecho; los objetos van al único PJ
+   * con derecho o, si hay varios, a votación (punto 19). Sin flags en la plantilla: como en la 1.0.2 (bolsa por nivel y
+   * una tirada en la tabla del nivel del grupo).
+   */
+  async addLoot(plan, run, scene, defeated, cfg, { roll = true } = {}) {
+    const MOD = this.core.MOD;
+    const rollGp = async (f) => { try { return Math.max(0, Math.floor((await new globalThis.Roll(f).evaluate()).total)); } catch (err) { return 0; } };
+    const coinParts = [];
+    const items = [];
+    const sceneLoot = normalizeLoot(scene?.getFlag?.(MOD, "loot"), SCENE_LOOT_DEFAULT);
+    if (sceneLoot.coins.mode === "purse") coinParts.push({ source: "escena (bolsa por nivel)", gp: plan.coins.purseGp });
+    else if (sceneLoot.coins.mode === "formula" && roll) coinParts.push({ source: `escena (${sceneLoot.coins.formula})`, gp: await rollGp(sceneLoot.coins.formula) });
+    const fixed = (lt, source) => { for (const it of lt.items) for (let q = 0; q < it.qty; q++) items.push({ uuid: it.uuid, name: it.name ?? null, source }); };
+    const draws = async (n, source, type = null) => {
+      for (let i = 0; i < n; i++) {
+        let got = null;
+        for (let k = 0; k < (type ? 6 : 1) && !got; k++) {
+          const r = await drawLoot(this.core, cfg, plan.level).catch((err) => ({ none: `error: ${err.message}` }));
+          if (!r?.uuid) { if (!type) break; continue; }
+          if (type) { const doc = await globalThis.fromUuid?.(r.uuid).catch(() => null); if (doc && !itemMatchesTreasure(doc, type)) continue; }
+          got = r;
+        }
+        if (got) items.push({ uuid: got.uuid, name: got.name, source, category: got.category ?? null, categoryTable: got.categoryTable ?? null });
+      }
+    };
+    fixed(sceneLoot, "escena");
+    if (roll) await draws(sceneLoot.rolls, "escena");
+    // Encuentros resueltos (regiones Encuentro-… y Jefe-…).
+    if (scene) {
+      const st = completionStatus(this.core, scene);
+      for (const r of this.core.encounterRegions(scene)) {
+        if (!st.regions.find((x) => x.region === r.region.name)?.resuelto) continue;
+        const rl = normalizeLoot(r.region.getFlag?.(MOD, "loot") ?? r.region.flags?.[MOD]?.loot, REGION_LOOT_DEFAULT);
+        if (rl.coins.mode === "formula" && roll) coinParts.push({ source: `${r.region.name} (${rl.coins.formula})`, gp: await rollGp(rl.coins.formula) });
+        fixed(rl, r.region.name);
+        if (roll) await draws(rl.rolls, r.region.name);
+      }
+    }
+    // Criaturas derrotadas (tipo de tesoro de su ficha 2024 y VD).
+    const lootCfg = mergeCreatureLoot(cfg.creatureLoot);
+    if (roll && defeated.length) {
+      const list = defeated.map((t) => ({ name: t.name, cr: Number(t.actor?.system?.details?.cr) || 0, types: treasureTypesOf(t.actor) }));
+      const gps = new Map();
+      for (const c of list) if (c.types.includes("individual") || c.types.includes("any")) gps.set(c, await rollGp(lootCfg.tiers[crTier(c.cr)].coins));
+      const cl = creatureLootPlan(list, lootCfg, { roll: (f, c) => gps.get(c) ?? 0 });
+      if (cl.coinsGp) coinParts.push({ source: `criaturas (${cl.coinRolls.map((x) => `${x.name} ${x.gp}`).join(", ")})`, gp: cl.coinsGp });
+      for (const ir of cl.itemRolls) await draws(1, `${ir.name} (${ir.type})`, ir.type);
+    }
+    // Nombre de los objetos fijos (la plantilla guarda el UUID).
+    for (const it of items) if (!it.name) { const d = await globalThis.fromUuid?.(it.uuid).catch(() => null); it.name = d?.name ?? it.uuid; }
+    // Monedas: siempre a partes iguales (decisión del usuario).
+    const gp = coinParts.reduce((a, x) => a + x.gp, 0);
+    const shares = splitEven(Math.round(gp * 100), plan.coins.to);
+    plan.coins = { ...plan.coins, purseGp: gp, totalCp: Math.round(gp * 100), parts: coinParts,
+      shares: Object.fromEntries(Object.entries(shares).map(([u, cp]) => [u, { cp, coins: toCoins(cp, cfg.denominations) }])) };
+    // Objetos.
+    const eligible = plan.entered ? Object.keys(plan.rights).filter((u) => cfg.rights[plan.rights[u]]?.item) : [];
+    const order = (run.members ?? []).filter((m) => eligible.includes(m.userId)).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map((m) => m.userId);
+    plan.itemEligible = order;
+    plan.items = items.map((x, i) => ({ ...x, idx: i, to: order.length === 1 ? order[0] : null }));
+    plan.vote = { needed: roll && order.length > 1 && plan.items.length > 0, done: false };
+    // Compatibilidad (1.0.2): el primer objeto como "objeto" del plan.
+    plan.item = plan.items[0] ? { ...plan.items[0], to: plan.items[0].to } : { none: !plan.entered ? "nadie entró" : !order.length ? "nadie con derecho" : roll ? "ninguno" : "se sortea al completar" };
+  }
+
+  /**
+   * v1.1.0 (punto 19): reparto Necesidad / Codicia / Paso (fuera de SOLO). Abre la votación (300 s), espera a que voten
+   * todos o al plazo, y la resuelve. Devuelve true mientras hay que esperar.
+   */
+  async lootVoteStep(runId) {
+    const r = this.store.run(runId);
+    const plan = r?.rewards;
+    if (!plan?.vote?.needed || plan.vote.done) return false;
+    const voters = plan.itemEligible.filter((u) => r.members.find((m) => m.userId === u)?.status === MEMBER.ARRIVED && this.g.users.get(u)?.active);
+    const items = plan.items.map((x) => ({ idx: x.idx, name: x.name, source: x.source }));
+    if (!r.lootVote) {
+      let sec = 300;
+      try { sec = Math.max(30, Number(this.setting("dgRollWindowSec")) || 300); } catch (err) { /* sin ajuste */ }
+      const deadline = Date.now() + sec * 1000;
+      await this.store.mutate((s) => { if (s.runs[runId]) s.runs[runId].lootVote = { deadline, votes: {}, startedAt: Date.now() }; });
+      this.net.push("dg.loot-open", { userIds: voters, runId, items, deadline });
+      this.event({ type: "loot-vote-start", run: runId, items: items.map((x) => x.name), voters: voters.map((u) => this.userName(u)), sec });
+      await this.chat(r, `<h3>Reparto del botín</h3><p>${items.length} objeto(s): ${items.map((x) => `<b>${x.name ?? "?"}</b>`).join(", ")}. Tenéis ${Math.round(sec / 60 * 10) / 10} min para votar Necesidad, Codicia o Paso.</p>`);
+      setTimeout(() => this.advance(runId, "plazo del reparto"), sec * 1000 + 500);
+      return true;
+    }
+    if (Date.now() < r.lootVote.deadline && !allVoted(items, r.lootVote.votes, voters)) return true;
+    const res = resolveLootVotes(items, r.lootVote.votes, plan.itemEligible);
+    await this.store.mutate((s) => {
+      const run = s.runs[runId];
+      if (!run?.rewards) return;
+      for (const x of res) { const it = run.rewards.items.find((i) => i.idx === x.idx); if (it) { it.to = x.to; it.vote = { how: x.how, rolls: x.rolls }; } }
+      run.rewards.vote.done = true;
+      run.rewards.item = run.rewards.items[0] ? { ...run.rewards.items[0] } : run.rewards.item;
+    });
+    this.net.push("dg.loot-close", { userIds: plan.itemEligible, runId });
+    const fresh = this.store.run(runId);
+    this.event({ type: "loot-vote-result", run: runId, late: Date.now() >= r.lootVote.deadline,
+      results: fresh.rewards.items.map((x) => ({ item: x.name, to: x.to ? this.userName(x.to) : null, how: x.vote?.how ?? null, rolls: (x.vote?.rolls ?? []).map((y) => `${this.userName(y.userId)} ${VOTE_ES[y.vote] ?? y.vote} ${y.roll}`) })) });
+    const HOW = { need: "Necesidad", greed: "Codicia", sorteo: "sorteo (todos pasaron)", solo: "único con derecho", nadie: "nadie" };
+    await this.chat(fresh, `<h3>Reparto del botín</h3><ul>${fresh.rewards.items.map((x) => `<li><b>${x.name ?? "?"}</b> → ${x.to ? this.actorNameOf(fresh, x.to) : "nadie"} (${HOW[x.vote?.how] ?? "—"}${(x.vote?.rolls ?? []).length ? `: ${(x.vote.rolls).map((y) => `${this.actorNameOf(fresh, y.userId)} ${y.roll}`).join(", ")}` : ""})</li>`).join("")}</ul>`);
+    return false;
+  }
+
+  actorNameOf(run, userId) {
+    const m = run.members.find((x) => x.userId === userId);
+    return this.g.actors.get(m?.actorId)?.name ?? this.userName(userId);
+  }
+
+  /** Mensaje de chat susurrado a los que entraron y a los GM. */
+  async chat(run, content) {
+    const whisper = [...new Set([...run.members.filter((m) => !!m.arrivedAt).map((m) => m.userId), ...this.g.users.filter((u) => u.isGM).map((u) => u.id)])];
+    try { await globalThis.ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content, whisper }); } catch (err) { /* sin chat */ }
+  }
+
+  /** v1.1.0 (punto 19): voto de un jugador. votes: { idx: "need" | "greed" | "pass" }. */
+  async reqLootVote(userId, { runId, votes } = {}) {
+    const r = this.store.run(runId);
+    const plan = r?.rewards;
+    if (!r || r.phase !== PHASE.REWARDING || !plan?.vote?.needed || plan.vote.done || !r.lootVote) throw new DgError("not-allowed", "El reparto ya ha terminado.");
+    if (!plan.itemEligible.includes(userId)) throw new DgError("not-allowed", "No tienes derecho a objetos en este reparto.");
+    if (Date.now() > r.lootVote.deadline + 2000) throw new DgError("not-allowed", "Se acabó el plazo del reparto.");
+    const clean = {};
+    for (const it of plan.items) { const v = votes?.[it.idx]; if (VOTES.includes(v)) clean[it.idx] = v; }
+    await this.store.mutate((s) => { const lv = s.runs[runId]?.lootVote; if (lv) lv.votes[userId] = { ...(lv.votes[userId] ?? {}), ...clean }; });
+    this.event({ type: "loot-vote", run: runId, user: this.userName(userId), votes: Object.fromEntries(Object.entries(clean).map(([k, v]) => [plan.items[k]?.name ?? k, VOTE_ES[v]])) });
+    this.advance(runId, "voto del reparto");
+    return { ok: true };
   }
 
   /** Texto de lo que recibe un miembro. */
@@ -806,7 +943,7 @@ export class Executor {
     const parts = [];
     if (sh.xp) parts.push(`${sh.xp} XP`);
     if (sh.cp) parts.push(coinsText(sh.coins));
-    if (sh.item) parts.push(sh.item.name);
+    for (const it of sh.items ?? []) parts.push(it.name ?? "objeto");
     return { sh, text: parts.length ? parts.join(", ") : "nada" };
   }
 
@@ -825,6 +962,8 @@ export class Executor {
         coins: { purseGp: p.coins.purseGp, totalCp: p.coins.totalCp, shares: Object.fromEntries(Object.entries(p.coins.shares).map(([u, x]) => [this.userName(u), `${x.cp} pc = ${coinsText(x.coins)}`])) },
         item: { ...p.item, to: p.item.to ? this.userName(p.item.to) : null } });
     }
+    // v1.1.0 (punto 19): reparto de los objetos antes de sacar a nadie (los PJ siguen dentro mientras votan).
+    if (await this.lootVoteStep(run.id)) return;
     const plan = this.store.run(run.id).rewards;
     const inside = this.store.run(run.id).members.filter((m) => m.status === MEMBER.ARRIVED);
     for (const m of inside) await this.exitMember(run.id, m.userId, "completed", { spend: true });
@@ -839,7 +978,7 @@ export class Executor {
       const { sh, text } = this.shareText(plan, m.userId);
       let res = null, error = null;
       try {
-        if (actor && (sh.xp || sh.cp || sh.item)) res = await deliverToActor(actor, run.id, { xp: sh.xp, coins: sh.coins, item: sh.item }, { mod: this.core.MOD });
+        if (actor && (sh.xp || sh.cp || sh.items?.length)) res = await deliverToActor(actor, run.id, { xp: sh.xp, coins: sh.coins, items: sh.items }, { mod: this.core.MOD });
       } catch (err) {
         error = err.message;
       }
@@ -848,10 +987,10 @@ export class Executor {
         const r = s.runs[run.id];
         if (!r) return;
         r.delivered ??= {};
-        r.delivered[m.userId] = { done: !error || giveUp, attempts: attempt, xp: sh.xp, cp: sh.cp, item: sh.item?.name ?? null, error, at: Date.now() };
+        r.delivered[m.userId] = { done: !error || giveUp, attempts: attempt, xp: sh.xp, cp: sh.cp, item: sh.items?.map((x) => x.name).join(", ") || null, error, at: Date.now() };
       });
       this.event({ type: "reward-delivered", run: run.id, user: this.userName(m.userId), actor: actor?.name ?? m.actorId, right: sh.right,
-        xp: sh.xp, coins: sh.cp ? coinsText(sh.coins) : null, item: sh.item?.name ?? null, applied: res, error, attempt,
+        xp: sh.xp, coins: sh.cp ? coinsText(sh.coins) : null, item: sh.items?.map((x) => x.name).join(", ") || null, applied: res, error, attempt,
         xpNow: actor?.system?.details?.xp?.value ?? null, currencyNow: actor?.system?.currency ? { ...actor.system.currency } : null });
       if (error && !giveUp) { retry = true; continue; }
       if (error) this.notice([m.userId], `No se pudo entregar parte de tus recompensas (${error}). Avisa a un GM.`, "error");
@@ -877,9 +1016,9 @@ export class Executor {
       const name = this.g.actors.get(m.actorId)?.name ?? this.userName(m.userId);
       return `<li><b>${name}</b> (${RIGHT_LABEL[sh.right] ?? sh.right}): ${text}</li>`;
     }).join("");
-    const item = plan.item?.uuid ? `${plan.item.name}${plan.item.category ? ` (${plan.item.categoryTable ?? plan.item.category})` : ""}` : `ninguno (${plan.item?.none ?? "—"})`;
+    const items = (plan.items ?? []).length ? plan.items.map((x) => `${x.name ?? "?"} (${x.source ?? "—"})`).join(", ") : `ninguno (${plan.item?.none ?? "—"})`;
     const content = `<h3>¡Mazmorra completada!</h3><p>Nivel del grupo ${plan.level}. XP: <b>${plan.xp.total}</b> (${plan.xp.creatures.length} criaturas derrotadas). `
-      + `Bolsa: <b>${plan.coins.purseGp} po</b>. Objeto: <b>${item}</b>.</p><ul>${rows}</ul>`;
+      + `Monedas: <b>${plan.coins.purseGp} po</b>, a partes iguales. Objetos: <b>${items}</b>.</p><ul>${rows}</ul>`;
     const whisper = [...new Set([...entered.map((m) => m.userId), ...this.g.users.filter((u) => u.isGM).map((u) => u.id)])];
     try {
       await globalThis.ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content, whisper, flags: { [this.core.MOD]: { rewards: run.id } } });

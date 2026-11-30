@@ -41,6 +41,8 @@ export function mergeConfig(saved = {}, rules = RULES) {
       return { ...a, pct };
     });
   }
+  // v1.1.0 (punto 16): loot por criatura (tramos de VD); se fusiona con los valores por defecto en loot-plan.mjs.
+  cfg.creatureLoot = s.creatureLoot && typeof s.creatureLoot === "object" ? clone(s.creatureLoot) : null;
   return cfg;
 }
 
@@ -179,7 +181,10 @@ export function shareOf(plan, userId) {
     xp: plan.xp?.to?.includes(userId) ? plan.xp.perPc : 0,
     coins: plan.coins?.shares?.[userId]?.coins ?? null,
     cp: plan.coins?.shares?.[userId]?.cp ?? 0,
-    item: plan.item?.to === userId && plan.item?.uuid ? plan.item : null
+    item: plan.item?.to === userId && plan.item?.uuid ? plan.item : null,
+    // v1.1.0: varios objetos (escena, encuentros, criaturas), cada uno con su destinatario.
+    items: Array.isArray(plan.items) ? plan.items.filter((x) => x.to === userId && x.uuid)
+      : (plan.item?.to === userId && plan.item?.uuid ? [{ ...plan.item, idx: 0 }] : [])
   };
 }
 
@@ -219,20 +224,24 @@ export async function deliverToActor(actor, runId, share, { mod, fromUuid = glob
     update[`flags.${mod}.lastReward`] = { run: runId, xp: !!(done.xp || out.xp), coins: !!(done.coins || out.coins) };
     await actor.update(update);
   }
-  if (share.item?.uuid) {
-    const has = actor.items?.find?.((i) => i.getFlag?.(mod, "fromRun") === runId);
-    if (has) out.skipped.push("item");
-    else {
-      const doc = await fromUuid(share.item.uuid);
-      if (!doc) throw new Error(`no encuentro el objeto ${share.item.uuid}`);
-      const data = doc.toObject();
-      delete data._id;
-      data.flags = { ...(data.flags ?? {}), [mod]: { ...(data.flags?.[mod] ?? {}), fromRun: runId } };
-      data._stats = { ...(data._stats ?? {}), compendiumSource: share.item.uuid };
-      if (data.system && "identified" in data.system) data.system.identified = true;
-      const [created] = await actor.createEmbeddedDocuments("Item", [data]);
-      out.item = { name: created?.name ?? data.name, id: created?.id ?? null };
-    }
+  // v1.1.0: varios objetos; cada uno marcado con la partida y su índice (una recarga no lo repite).
+  const list = Array.isArray(share.items) ? share.items : share.item?.uuid ? [{ ...share.item, idx: 0 }] : [];
+  out.items = [];
+  for (const it of list) {
+    if (!it?.uuid) continue;
+    const idx = Number(it.idx) || 0;
+    const has = actor.items?.find?.((i) => i.getFlag?.(mod, "fromRun") === runId && (Number(i.getFlag?.(mod, "fromRunIdx")) || 0) === idx);
+    if (has) { out.skipped.push(`item ${idx}`); continue; }
+    const doc = await fromUuid(it.uuid);
+    if (!doc) throw new Error(`no encuentro el objeto ${it.uuid}`);
+    const data = doc.toObject();
+    delete data._id;
+    data.flags = { ...(data.flags ?? {}), [mod]: { ...(data.flags?.[mod] ?? {}), fromRun: runId, fromRunIdx: idx } };
+    data._stats = { ...(data._stats ?? {}), compendiumSource: it.uuid };
+    if (data.system && "identified" in data.system) data.system.identified = true;
+    const [created] = await actor.createEmbeddedDocuments("Item", [data]);
+    out.items.push({ name: created?.name ?? data.name, id: created?.id ?? null });
   }
+  out.item = out.items[0] ?? null;
   return out;
 }
