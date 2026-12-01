@@ -17,7 +17,11 @@ export function initLootVoteClient(net, MOD) {
     close();
     const DialogV2 = globalThis.foundry?.applications?.api?.DialogV2;
     if (!DialogV2) return;
-    const rows = msg.items.map((it) => `<tr><td><b>${esc(it.name)}</b><br><small>${esc(it.source ?? "")}</small></td>
+    // v1.1.1 (punto 26): valor en po y rareza de cada objeto ("sin valor" en gris si no tiene precio).
+    const RCOL = { common: "#5a5a5a", uncommon: "#1f8a3a", rare: "#1f5fb8", veryRare: "#7b2fb5", veryrare: "#7b2fb5", legendary: "#c26a00", artifact: "#a3261f" };
+    const value = (it) => (it.gp === null || it.gp === undefined ? `<span style="color:#888">sin valor</span>` : `<b>${esc(it.value ?? `${it.gp} po`)}</b>`);
+    const rarity = (it) => (it.rarity ? ` · <span style="color:${RCOL[it.rarityKey] ?? "inherit"}">${esc(it.rarity)}</span>` : "");
+    const rows = msg.items.map((it) => `<tr><td><b>${esc(it.name)}</b> · ${value(it)}${rarity(it)}<br><small>${esc(it.source ?? "")}</small></td>
       ${["need", "greed", "pass"].map((v) => `<td style="text-align:center"><input type="radio" name="v${it.idx}" value="${v}" ${v === "pass" ? "checked" : ""}></td>`).join("")}</tr>`).join("");
     dlg = new DialogV2({
       window: { title: "Reparto del botín" },

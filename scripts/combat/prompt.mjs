@@ -49,7 +49,7 @@ export class Prompts {
         clearTimeout(p.timer);
         this.open.delete(id);
         try { net.push("dg.ask-close", { userIds: [userId], id }); } catch (err) { /* sin red */ }
-        resolve({ ...r, ms: Date.now() - at, userId });
+        resolve({ ...r, ms: Date.now() - at, userId, id }); // v1.1.1: id (resultado del AO)
       };
       const timer = setTimeout(() => this.checkDeadlines("temporizador"), deadline - at + 50);
       this.open.set(id, { userId, kind, deadline, done, timer, at });

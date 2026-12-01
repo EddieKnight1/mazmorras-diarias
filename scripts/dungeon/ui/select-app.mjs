@@ -10,7 +10,8 @@ const { ApplicationV2 } = foundry.applications.api;
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 // v0.6.0.2: la dificultad de la sala desplaza la de cada región del mapa.
-const OFFSET_ES = ["un nivel menos que el mapa", "como el mapa", "un nivel más que el mapa", "dos niveles más que el mapa"];
+const NUM_ES = { 1: "un", 2: "dos", 3: "tres" };
+const offsetEs = (o) => (o === 0 ? "como el mapa" : `${NUM_ES[Math.abs(o)] ?? Math.abs(o)} nivel${Math.abs(o) > 1 ? "es" : ""} ${o > 0 ? "más" : "menos"} que el mapa${o <= -2 ? ", criaturas de CR bajo" : ""}`);
 
 const PHASE_ES = {
   [PHASE.LOBBY]: "sala abierta", [PHASE.CREATING]: "creando la mazmorra", [PHASE.STARTING]: "entrando",
@@ -180,7 +181,7 @@ export class DungeonSelectApp extends ApplicationV2 {
   }
 
   #diffName(run) {
-    return run.difficulty === "auto" ? "Automático" : this.ctx.core.DIFF_LABELS[run.difficulty] ?? run.difficulty;
+    return run.difficulty === "auto" ? "Automático" : this.ctx.core.selectorOf?.(run.difficulty)?.label ?? this.ctx.core.DIFF_LABELS[run.difficulty] ?? run.difficulty;
   }
 
   #roomHtml(run, s) {
@@ -226,7 +227,8 @@ export class DungeonSelectApp extends ApplicationV2 {
     if (!valid.length) return `<section><h3>B. Crear</h3><p>${esc(CODES["no-templates"])}</p></section>`;
     const max = Math.max(2, Number(core.game().settings.get(core.MOD, "dgMaxPlayers")) || 5);
     const diffs = [`<option value="auto">Automático (según el nivel del grupo)</option>`,
-      ...core.DIFF_LABELS.map((l, i) => `<option value="${i}">${esc(l)} (${OFFSET_ES[i]})</option>`)].join("");
+      // v1.1.1 (punto 25): 6 opciones (Aprendiz y Extremo nuevas); el desplazamiento ya no se recorta en 3.
+      ...(core.SELECTOR ?? core.DIFF_LABELS.map((label, i) => ({ value: i, label, offset: i - 1 }))).map((o) => `<option value="${o.value}">${esc(o.label)} (${offsetEs(o.offset)})</option>`)].join("");
     const maps = [`<option value="random">Aleatorio</option>`, ...valid.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`)].join("");
     return `<section><h3>B. Crear</h3>
       <div class="form-group"><label>Dificultad</label><select name="difficulty">${diffs}</select></div>

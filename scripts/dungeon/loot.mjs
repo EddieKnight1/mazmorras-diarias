@@ -215,3 +215,29 @@ export function simulateLevel(core, cfg, level, n = 10000, rnd = Math.random) {
   return [...counts.entries()].map(([k, c]) => ({ resultado: k, tiradas: c, "%": +((c / n) * 100).toFixed(3), "% tabla": +((weightOf(k) / TOTAL_WEIGHT) * 100).toFixed(3) }))
     .sort((a, b) => b.tiradas - a.tiradas);
 }
+
+/**
+ * v1.1.1 (punto 8c): objeto de respaldo cuando la tabla del nivel sigue dando "Nada": la categoría con más peso de la
+ * tabla del nivel y, dentro de ella, una fila con objeto. Devuelve { uuid, name, category } o { none }.
+ */
+export async function fallbackLoot(core, level, { rnd = Math.random, fromUuid = globalThis.fromUuid } = {}) {
+  const g = core.game(), MOD = core.MOD;
+  const lv = Math.min(20, Math.max(1, Math.round(Number(level) || 1)));
+  const table = levelTable(g, MOD, lv);
+  if (!table) return { none: "sin tablas" };
+  const rows = [...table.results].filter((r) => Array.isArray(r.range)).sort((a, b) => (b.range[1] - b.range[0]) - (a.range[1] - a.range[0]));
+  for (const r of rows) {
+    const u = resultUuid(r);
+    if (!u) continue;
+    const doc = await fromUuid(u).catch(() => null);
+    if (!doc) continue;
+    if (doc.documentName === "RollTable" || doc.results) {
+      const opts = [...doc.results].filter((x) => resultUuid(x));
+      if (!opts.length) continue;
+      const pick = opts[Math.floor(rnd() * opts.length)];
+      return { uuid: resultUuid(pick), name: pick.name ?? pick.text ?? null, category: lootFlag(MOD, doc)?.cat ?? null, categoryTable: doc.name, fallback: true };
+    }
+    return { uuid: u, name: r.name ?? r.text ?? doc.name, category: null, fallback: true };
+  }
+  return { none: "ninguna categoría con objetos" };
+}

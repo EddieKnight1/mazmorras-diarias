@@ -109,10 +109,11 @@ export function initCombat(ctx) {
   const whisperGMs = () => game.users.filter((u) => u.isGM).map((u) => u.id);
 
   /** Efectos de una actividad aplicados a un actor (copias con origen). onlyOnSave: solo los marcados para salvación superada. */
-  async function activityEffects(activity, targetActor, { success = false, why = "" } = {}) {
+  async function activityEffects(activity, targetActor, { success = false, why = "", extraFlags = null } = {}) {
     const item = itemOf(activity);
     const refs = list(activity?.effects);
     const out = [];
+    const v = ctx.v111?.();
     for (const ref of refs) {
       const eff = ref?.effect ?? item?.effects?.get?.(ref?._id ?? ref?.id);
       if (!eff || eff.transfer) continue;
@@ -122,9 +123,15 @@ export function initCombat(ctx) {
       data.origin = item?.uuid ?? data.origin;
       data.transfer = false;
       data.disabled = false;
-      data.flags = { ...(data.flags ?? {}), [MOD]: { ...(data.flags?.[MOD] ?? {}), applied: why || true, at: Date.now() } };
+      data.flags = { ...(data.flags ?? {}), [MOD]: { ...(data.flags?.[MOD] ?? {}), applied: why || true, at: Date.now(), ...(extraFlags ?? {}) } };
+      // v1.1.1 (punto 30.1): inmunidad del objetivo (el hook de creación también lo bloquea; aquí se dice en el resultado).
+      const statuses = [...(data.statuses ?? [])];
+      const imm = v ? v.V.immunityBlocks(v.immunitiesOf(targetActor), { statuses, name: data.name, sourceName: item?.name ?? "" }) : null;
+      if (imm) { out.push(`inmune a ${data.name}`); continue; }
+      // v1.1.1 (punto 23): ya tiene todos los estados que aplica el efecto (y no trae cambios): no se repite.
+      if (statuses.length && statuses.every((st) => targetActor.statuses?.has?.(st)) && !list(data.changes ?? data.system?.changes).length) { out.push(`ya ${data.name}`); continue; }
       const [made] = await targetActor.createEmbeddedDocuments("ActiveEffect", [data]);
-      out.push(made?.name ?? data.name);
+      if (made) out.push(made.name ?? data.name);
     }
     return out;
   }
@@ -273,8 +280,11 @@ export function initCombat(ctx) {
    * no responde, no está conectado o el ajuste está desactivado, la tira el ejecutor sin diálogo.
    * Devuelve { total, by: "jugador" | "plazo" | "ejecutor", ms }.
    */
-  async function rollPcSave(tActor, tToken, { ability, dc = null, what = "", source = null } = {}) {
+  async function rollPcSave(tActor, tToken, { ability, dc = null, what = "", source = null, conditions = [] } = {}) {
     const timeoutMs = Math.max(5, Number(S("pcSaveTimeoutSec", 30)) || 30) * 1000;
+    // v1.1.1 (punto 30.2): ventaja por un rasgo de la ficha leído de la descripción (Ascendencia feérica contra hechizado…).
+    const v = ctx.v111?.();
+    const edge = v ? v.V.saveAdvantageFor(v.saveRulesOf(tActor), conditions) : null;
     const user = S("pcSavesInBrowser", true) ? ownerUserOf(tActor, game.users) : null;
     let asked = null;
     if (user) {
@@ -282,15 +292,15 @@ export function initCombat(ctx) {
       if (combat) ctx.extendAiDeadline(combat.id, timeoutMs + 5000);
       const abil = CONFIG.DND5E?.abilities?.[ability]?.label ?? ability;
       asked = await prompts.ask({ userId: user.id, kind: "save", title: `Salvación de ${abil}`, timeoutMs,
-        html: `<p><b>${esc(source?.name ?? "Un enemigo")}</b> → <b>${esc(tActor.name)}</b>: ${esc(what)}.</p><p>Tira una salvación de <b>${esc(abil)}</b>${dc ? ` (CD ${dc})` : ""}.</p><p><i>Si no tiras a tiempo, se tira sola.</i></p>`,
-        buttons: [{ id: "roll", label: "Tirar la salvación" }], data: { actorUuid: tActor.uuid, ability, dc } });
+        html: `<p><b>${esc(source?.name ?? "Un enemigo")}</b> → <b>${esc(tActor.name)}</b>: ${esc(what)}.</p><p>Tira una salvación de <b>${esc(abil)}</b>${dc ? ` (CD ${dc})` : ""}${edge ? ` <b>con ventaja</b> (un rasgo tuyo: contra ${esc(edge.condition)})` : ""}.</p><p><i>Si no tiras a tiempo, se tira sola.</i></p>`,
+        buttons: [{ id: "roll", label: "Tirar la salvación" }], data: { actorUuid: tActor.uuid, ability, dc, advantage: !!edge } });
       const t = Number(asked?.payload?.total);
       await ctx.addEvent({ type: "pc-save-ask", pc: tActor.name, user: user.name, ability, dc, what, answered: !!asked.answered, total: Number.isFinite(t) ? t : null, ms: asked.ms, timedOut: !!asked.timedOut, lateMs: asked.lateMs ?? null });
       if (asked.answered && Number.isFinite(t)) return { total: t, by: "jugador", ms: asked.ms };
     }
-    const res = await tActor.rollSavingThrow({ ability, target: dc ?? undefined }, { configure: false }, { create: true });
+    const res = await tActor.rollSavingThrow({ ability, target: dc ?? undefined, ...(edge ? { advantage: true } : {}) }, { configure: false }, { create: true });
     const roll = Array.isArray(res) ? res[0] : res;
-    return { total: roll?.total ?? null, by: asked?.timedOut ? "plazo" : "ejecutor", ms: asked?.ms ?? 0 };
+    return { total: roll?.total ?? null, by: asked?.timedOut ? "plazo" : "ejecutor", ms: asked?.ms ?? 0, advantage: !!edge };
   }
 
   async function textRider(rule, { tActor, targetToken, item, damageTaken, token }) {
@@ -340,10 +350,16 @@ export function initCombat(ctx) {
           if (!ok && !ctx.hasStatus(tTok, "prone")) await tTok.actor.toggleStatusEffect("prone", { active: true });
           notes.push(`Derribar: ${tTok.name} salvación de Con ${roll?.total ?? "?"} vs CD ${dc} → ${ok ? "aguanta" : "derribado"}`);
         } else if (a.do === "sap") {
-          await tTok.setFlag(MOD, "sap", { by: attackerToken.id, round: combat?.round ?? 0 });
+          // v1.1.1 (punto 1): Debilitar es una marca visible en el objetivo (se gasta en su próximo ataque o al empezar tu turno).
+          const v = ctx.v111?.();
+          if (v) await v.addMark(tTok, attackerToken, { mode: "disadvantage", on: "attack", by: "any", uses: 1, until: { event: "turnStart", of: "source" } }, "Debilitar", "icons/svg/downgrade.svg");
+          else await tTok.setFlag(MOD, "sap", { by: attackerToken.id, round: combat?.round ?? 0 });
           notes.push(`Debilitar: ${tTok.name} tiene desventaja en su próximo ataque`);
         } else if (a.do === "vex") {
-          await attackerToken.setFlag(MOD, "vex", { target: tTok.id, round: combat?.round ?? 0 });
+          // v1.1.1: Hostigar también es una marca en el objetivo (solo para quien la puso, hasta el fin de tu próximo turno).
+          const v = ctx.v111?.();
+          if (v) await v.addMark(tTok, attackerToken, { mode: "advantage", on: "attacked", by: "source", uses: 1, until: { event: "turnEnd", of: "source" } }, "Hostigar", "icons/svg/target.svg");
+          else await attackerToken.setFlag(MOD, "vex", { target: tTok.id, round: combat?.round ?? 0 });
           notes.push(`Hostigar: ventaja en tu próximo ataque contra ${tTok.name}`);
         } else if (a.do === "slow") {
           const has = list(tTok.actor.effects).some((e) => e.flags?.[MOD]?.mastery === "slow");
@@ -358,7 +374,9 @@ export function initCombat(ctx) {
           notes.push(`Empujar: ${tTok.name} ${r.cells ? `retrocede ${r.cells * 5} ft` : `no se mueve (${r.why})`}`);
         } else if (a.do === "graze") {
           const type = [...(activity?.damage?.parts?.[0]?.types ?? item?.system?.damage?.base?.types ?? [])][0] ?? "slashing";
-          await tTok.actor.applyDamage([{ value: mod, type, properties: new Set() }]);
+          // v1.1.1 (punto 30.3): propiedades del arma (mágica, plata, adamantina) para las resistencias del objetivo.
+          const props = [...(item?.system?.properties ?? [])].filter((x) => ["mgc", "sil", "ada"].includes(x));
+          await tTok.actor.applyDamage([{ value: mod, type, properties: new Set(props) }]);
           notes.push(`Rozar: ${tTok.name} recibe ${mod} de daño ${DAMAGE_ES[type] ?? type} aunque fallas`);
           if (!ctx.isAlive(tTok)) await ctx.markDefeated(tTok);
         } else if (a.do === "cleave") {
@@ -376,7 +394,10 @@ export function initCombat(ctx) {
       }
     }
     if (notes.length) {
-      await ctx.addEvent({ type: "pc-mastery", pc: actor?.name, item: item?.name, mastery, notes });
+      // v1.1.1 (punto 18): de dónde sale la maestría (arma o arma base 2024) y las armas que domina el PJ.
+      const mi = masteryInfo(item, actor);
+      const known = actor?.system?.traits?.weaponProf?.mastery?.value;
+      await ctx.addEvent({ type: "pc-mastery", pc: actor?.name, item: item?.name, mastery, notes, by: mi.by ?? null, base: item?.system?.type?.baseItem ?? null, masteries: known ? [...(known.values?.() ?? known)] : [] });
       await ctx.say(scene, `<p><i>${esc(actor?.name)} (${esc(item?.name)}, ${esc(P.MASTERY_ES[mastery] ?? mastery)}): ${esc(notes.join("; "))}.</i></p>`);
     }
     return notes;
@@ -421,6 +442,18 @@ export function initCombat(ctx) {
   }
 
   /* ======================= Peticiones dg.combat (ejecutor) ======================= */
+  // v1.1.1 (punto 2): resultados de los ataques de oportunidad de los PJ, por id de la pregunta.
+  const oaWaiters = new Map();
+  const oaEarly = new Map();
+  function waitOaResult(id, ms = 20000) {
+    if (!id) return Promise.resolve({ timeout: true });
+    if (oaEarly.has(id)) { const r = oaEarly.get(id); oaEarly.delete(id); return Promise.resolve(r); }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { oaWaiters.delete(id); resolve({ timeout: true }); }, ms);
+      oaWaiters.set(id, (r) => { clearTimeout(timer); oaWaiters.delete(id); resolve(r); });
+    });
+  }
+
   async function handleRequest(userId, data) {
     const user = game.users.get(userId);
     const err = (code, text) => { const e = new Error(text ?? code); e.code = code; throw e; };
@@ -457,6 +490,71 @@ export function initCombat(ctx) {
       return { total: roll.total, targets: out };
     }
     if (data.op === "answer") return prompts.answer(userId, data);
+    // v1.1.1
+    if (data.op === "oa-result") {
+      const r = { hit: data.hit ?? null, total: data.total ?? null, item: data.item ?? null, error: data.error ?? null };
+      const w = oaWaiters.get(data.id);
+      if (w) w(r); else { oaEarly.set(data.id, r); setTimeout(() => oaEarly.delete(data.id), 60000); }
+      return { ok: true };
+    }
+    if (data.op === "pc-roll") return ctx.v111?.()?.handlePcRoll(user, data) ?? { ok: false };
+    // v1.1.1 (punto 5): opciones de un rasgo al impactar que mueven (Enjambre reunido).
+    if (data.op === "on-hit-move") {
+      const actor = await fromUuid(data.actorUuid).catch(() => null);
+      if (!actor?.testUserPermission?.(user, "OWNER")) err("not-allowed");
+      const t = data.targetUuid ? await fromUuid(data.targetUuid).catch(() => null) : null;
+      const tTok = t?.documentName === "Token" ? t : t?.token ?? null;
+      const scene = tTok?.parent ?? game.scenes.find((sc) => sc.tokens.some((x) => x.actor?.id === actor.id && sc.getFlag(MOD, "watch")));
+      const pcTok = tokenOfActorInScene(actor, scene);
+      if (!pcTok) err("bad-target", "Tu personaje no está en la mazmorra.");
+      if (data.kind === "step") {
+        const c = combatOfToken(pcTok);
+        const cbt = c?.combatants.find((x) => x.tokenId === pcTok.id);
+        if (cbt) {
+          const eco = P.currentEconomy(cbt.getFlag(MOD, "economy"), { turnKey: ctx.turnKey(c), isTurn: c.combatant?.id === cbt.id });
+          await cbt.setFlag(MOD, "economy", { ...eco, freeStepPending: true });
+        }
+        await ctx.addEvent({ type: "pc-on-hit", pc: actor.name, feature: String(data.feature ?? "").slice(0, 60), option: "moverse 5 ft" });
+        await ctx.say(scene, `<p><i>${esc(actor.name)} (${esc(data.feature ?? "rasgo")}): puede moverse 5 ft sin gastar movimiento ni provocar ataques de oportunidad.</i></p>`);
+        return { ok: true };
+      }
+      if (data.kind === "push" && tTok?.actor && !ctx.isPC(tTok)) {
+        const dc = Number(data.dc) || Number(actor.system?.attributes?.spell?.dc) || 13;
+        const res = await tTok.actor.rollSavingThrow({ ability: data.ability ?? "str", target: dc }, { configure: false }, { create: true });
+        const total = (Array.isArray(res) ? res[0] : res)?.total ?? null;
+        const saved = total !== null && total >= dc;
+        let moved = null;
+        if (!saved) moved = await ctx.pushToken(scene, pcTok, tTok, Math.max(1, Math.round((Number(data.feet) || 15) / 5)));
+        await ctx.addEvent({ type: "pc-on-hit", pc: actor.name, feature: String(data.feature ?? "").slice(0, 60), option: "mover al objetivo", target: tTok.name, dc, total, saved, cells: moved?.cells ?? 0 });
+        await ctx.say(scene, `<p><i>${esc(actor.name)} (${esc(data.feature ?? "rasgo")}): ${esc(tTok.name)} ${saved ? `resiste (${total} vs CD ${dc})` : `falla (${total} vs CD ${dc}) y ${moved?.cells ? `se desplaza ${moved.cells * 5} ft` : `no se puede mover (${moved?.why ?? "sin sitio"})`}`}.</i></p>`);
+        return { ok: true, saved };
+      }
+      return { ok: false };
+    }
+    if (data.op === "mark-move") {
+      const actor = await fromUuid(data.actorUuid).catch(() => null);
+      if (actor?.testUserPermission?.(user, "OWNER")) ctx.v111?.()?.noteMarkMove(actor);
+      return { ok: true };
+    }
+    if (data.op === "cover-note") {
+      await ctx.addEvent({ type: "pc-cover", user: user?.name ?? null, pc: String(data.pc ?? "").slice(0, 60), target: String(data.target ?? "").slice(0, 60), level: data.level, decision: data.decision });
+      return { ok: true };
+    }
+    if (data.op === "cover") {
+      const t = await fromUuid(data.targetUuid).catch(() => null);
+      const tok = t?.documentName === "Token" ? t : t?.token ?? null;
+      const ac = Number(data.ac);
+      if (!tok?.actor || ctx.isPC(tok) || ![2, 5].includes(ac)) return { ok: false };
+      // Si Midi ya calcula la cobertura, no se suma otra vez.
+      let midiCover = "none";
+      try { midiCover = game.settings.get("midi-qol", "ConfigSettings")?.optionalRules?.coverCalculation ?? "none"; } catch (err) { /* sin Midi */ }
+      if (useMidi(MOD) && midiCover && midiCover !== "none") return { ok: true, by: "midi" };
+      const ADD = CONST.ACTIVE_EFFECT_MODES?.ADD ?? 2;
+      await tok.actor.createEmbeddedDocuments("ActiveEffect", [{ name: `${ac === 2 ? "Cobertura media" : "Cobertura de tres cuartos"} (+${ac} CA)`, img: "icons/svg/shield.svg",
+        changes: [{ key: "system.attributes.ac.bonus", mode: ADD, value: `+${ac}` }, { key: "system.abilities.dex.bonuses.save", mode: ADD, value: `+${ac}` }],
+        flags: { dae: { specialDuration: ["isAttacked", "turnEndSource"] }, [MOD]: { cover: ac } } }]);
+      return { ok: true, by: "módulo" };
+    }
     if (data.op === "mastery-skip") {
       const actor = await fromUuid(data.actorUuid).catch(() => null);
       if (actor?.testUserPermission?.(user, "OWNER")) await noteMasterySkip(actor, String(data.item ?? "?"), String(data.why ?? "").slice(0, 200));
@@ -487,6 +585,8 @@ export function initCombat(ctx) {
   const lastAttack = new Map(); // `${actorId}|${targetUuid}` → { hit, crit, at }
   const pending = new Map(); // activity.uuid → { combatId, combatantId, next }
   const bypass = new Set();
+  const oaUses = new Set(); // v1.1.1 (punto 2): actividades lanzadas como ataque de oportunidad (cuentan como reacción)
+  const INCAP_PC = ["incapacitated", "unconscious", "paralyzed", "stunned", "petrified"];
 
   function economyContext(actor) {
     for (const c of game.combats) {
@@ -496,6 +596,53 @@ export function initCombat(ctx) {
       return { combat: c, cbt, isTurn: c.combatant?.id === cbt.id, turnKey: ctx.turnKey(c) };
     }
     return null;
+  }
+
+  /**
+   * v1.1.1 (punto 7, decisión del usuario 01/12): cobertura del objetivo (SRD 5.2.1) antes de gastar la acción. Total: no se
+   * puede elegir como objetivo (solo Cancelar). Media o tres cuartos: Atacar (con +2 / +5 a la CA del objetivo en este
+   * ataque) o Cancelar. Cancelar no gasta nada.
+   */
+  function onPreUseCover(activity) {
+    try {
+      if (game.user.isGM || activity?.type !== "attack") return undefined;
+      const item = itemOf(activity);
+      const actor = activity?.actor ?? item?.actor;
+      if (!actor || actor.type !== "character" || item?.flags?.[MOD]?.flee) return undefined;
+      if (bypass.has(`c:${activity.uuid}`)) { bypass.delete(`c:${activity.uuid}`); return undefined; }
+      const token = tokenOfActor(actor);
+      const scene = token?.parent;
+      if (!scene?.getFlag?.(MOD, "watch") || !ctx.coverOf) return undefined;
+      const targets = [...(game.user?.targets ?? [])].map((t) => t.document).filter((t) => t?.parent?.id === scene.id && !ctx.isPC(t));
+      if (!targets.length) return undefined;
+      const RANK = { none: 0, half: 1, threeQuarters: 2, total: 3 };
+      const covers = targets.map((t) => ({ t, c: ctx.coverOf(scene, token, t) })).sort((a, b) => RANK[b.c.level] - RANK[a.c.level]);
+      const worst = covers[0];
+      if (!worst || worst.c.level === "none") return undefined;
+      const V = ctx.v111?.()?.V;
+      const label = V?.COVER_ES?.[worst.c.level] ?? worst.c.level;
+      if (worst.c.level === "total") {
+        foundry.applications.api.DialogV2.wait({ window: { title: "Cobertura total" }, rejectClose: false,
+          content: `<p><b>${esc(worst.t.name)}</b> tiene <b>cobertura total</b>: no puedes elegirlo como objetivo de un ataque.</p><p>No se gasta tu acción.</p>`,
+          buttons: [{ action: "cancel", label: "Cancelar", default: true }] }).catch(() => {});
+        net?.request?.("dg.combat", { op: "cover-note", pc: actor.name, target: worst.t.name, level: "total", decision: "cancelar" }, 10000).catch(() => {});
+        return false;
+      }
+      foundry.applications.api.DialogV2.wait({ window: { title: "Cobertura" }, rejectClose: false,
+        content: `<p><b>${esc(worst.t.name)}</b> tiene <b>${esc(label)}</b>: +${worst.c.ac} a su CA (y a sus salvaciones de Destreza).</p><p>¿Atacas igualmente? Si cancelas, no se gasta tu acción.</p>`,
+        buttons: [{ action: "attack", label: "Atacar", default: true }, { action: "cancel", label: "Cancelar" }] })
+        .then(async (choice) => {
+          net?.request?.("dg.combat", { op: "cover-note", pc: actor.name, target: worst.t.name, level: worst.c.level, decision: choice === "attack" ? "atacar" : "cancelar" }, 10000).catch(() => {});
+          if (choice !== "attack") return;
+          try { await net?.request?.("dg.combat", { op: "cover", targetUuid: worst.t.uuid, level: worst.c.level, ac: worst.c.ac }, 10000); } catch (err) { /* sin bono: se ataca igual */ }
+          bypass.add(`c:${activity.uuid}`);
+          activity.use();
+        }).catch(() => {});
+      return false;
+    } catch (err) {
+      console.warn(`${MOD} | cobertura`, err);
+      return undefined;
+    }
   }
 
   function onPreUse(activity) {
@@ -508,6 +655,24 @@ export function initCombat(ctx) {
       if (bypass.has(activity.uuid)) { bypass.delete(activity.uuid); return undefined; }
       const ec = economyContext(actor);
       if (!ec) return undefined;
+      // v1.1.1 (punto 2): ataque de oportunidad lanzado por el módulo: es la reacción del PJ (fuera de su turno).
+      if (oaUses.has(activity.uuid)) {
+        oaUses.delete(activity.uuid);
+        const eco0 = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
+        pending.set(activity.uuid, { combatId: ec.combat.id, combatantId: ec.cbt.id, next: { ...eco0, reaction: (eco0.reaction || 0) + 1 }, kind: "reaction", note: "ataque de oportunidad" });
+        return undefined;
+      }
+      // v1.1.1 (punto 17): incapacitado (dormido, aturdido…): no puede actuar ni reaccionar.
+      const incap = INCAP_PC.find((st) => actor.statuses?.has?.(st));
+      if (incap && !bypass.has(`i:${activity.uuid}`)) {
+        const why = `estás ${({ incapacitated: "incapacitado", unconscious: "inconsciente", paralyzed: "paralizado", stunned: "aturdido", petrified: "petrificado" })[incap]}: no puedes actuar ni reaccionar`;
+        if (mode === "strict") { ui.notifications.warn(`${item?.name ?? "Acción"}: ${why}.`); return false; }
+        foundry.applications.api.DialogV2.confirm({ window: { title: "Economía de acciones" }, rejectClose: false,
+          content: `<p><b>${esc(item?.name ?? "Esta acción")}</b>: ${esc(why)}.</p><p>¿Usarla igualmente?</p>` })
+          .then((yes) => { if (yes) { bypass.add(`i:${activity.uuid}`); activity.use(); } }).catch(() => {});
+        return false;
+      }
+      bypass.delete(`i:${activity.uuid}`);
       // v1.1.0 (punto 13): alcance, objetivo aliado y número de objetivos (mismo ajuste que la economía).
       const vc = useCheck(activity, item, actor);
       if (vc && !vc.ok) {
@@ -647,7 +812,8 @@ export function initCombat(ctx) {
       const cbt = c.combatants.find((x) => x.tokenId === tokenDoc?.id);
       if (!cbt) continue;
       const eco = P.currentEconomy(cbt.getFlag(MOD, "economy"), { turnKey: ctx.turnKey(c), isTurn: c.combatant?.id === cbt.id });
-      return !!eco.disengaged;
+      // v1.1.1 (punto 5): el paso libre de un rasgo (Enjambre reunido) tampoco provoca.
+      return !!eco.disengaged || !!eco.freeStepPending || (!!eco.freeStepAt && Date.now() - eco.freeStepAt < 15000);
     }
     return false;
   }
@@ -749,6 +915,11 @@ export function initCombat(ctx) {
           return null;
         }
       }
+      // v1.1.1 (punto 5): paso libre de un rasgo al impactar (Enjambre reunido: 5 ft sin gastar movimiento ni provocar AO).
+      if (eco.freeStepPending && ft <= 5.01) {
+        pendingMove.set(doc.id, { cost: 0, freeStep: true, ft, at: Date.now() });
+        return null;
+      }
       const speed = speedFor(actor, action);
       const limit = speed * (1 + (eco.dash || 0));
       const prone = !!actor.statuses?.has?.("prone") && !eco.stood;
@@ -784,6 +955,11 @@ export function initCombat(ctx) {
     const ec = economyContext(actor);
     if (!ec?.isTurn) return;
     const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: true });
+    if (p.freeStep) {
+      try { await ec.cbt.setFlag(MOD, "economy", { ...eco, freeStepPending: false, freeStepAt: Date.now() }); } catch (err) { /* nada */ }
+      ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: `<p><i>${esc(doc.name)} se mueve ${Math.round(p.ft)} ft gracias a su rasgo (no gasta movimiento ni provoca ataques de oportunidad).</i></p>` });
+      return;
+    }
     if (p.teleport) {
       try { await ec.cbt.setFlag(MOD, "economy", { ...eco, teleportFt: 0 }); } catch (err) { console.warn(`${MOD} | teletransporte: no se pudo anotar`, err); }
       ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: `<p><i>${esc(doc.name)} se teletransporta ${p.ft} ft (no gasta movimiento).</i></p>` });
@@ -792,7 +968,8 @@ export function initCombat(ctx) {
     const next = { ...eco, moveFt: Math.round(((Number(eco.moveFt) || 0) + p.cost) * 100) / 100, stood: eco.stood || p.stood };
     try { await ec.cbt.setFlag(MOD, "economy", next); } catch (err) { console.warn(`${MOD} | movimiento: no se pudo anotar`, err); }
     if (p.stood) {
-      try { await actor.toggleStatusEffect?.("prone", { active: false }); } catch (err) { /* nada */ }
+      // v1.1.1 (punto 19): se quitan TODOS los efectos que dan Derribado (no solo el estado de dnd5e).
+      try { if (ctx.v111?.()) await ctx.v111().removeStatus(actor, "prone"); else await actor.toggleStatusEffect?.("prone", { active: false }); } catch (err) { /* nada */ }
     }
     if (p.over) {
       ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" },
@@ -906,6 +1083,7 @@ export function initCombat(ctx) {
     // v1.0.2: daño de un ataque de la IA en curso: sin diálogo.
     Hooks.on("dnd5e.preRollDamage", (config, dialog) => { try { if (aiRollOf(config?.subject) && dialog && typeof dialog === "object") dialog.configure = false; } catch (err) { /* nada */ } });
     registerAiRollGuard(MOD);
+    Hooks.on("dnd5e.preUseActivity", (activity) => onPreUseCover(activity)); // v1.1.1 (punto 7)
     Hooks.on("dnd5e.preUseActivity", (activity) => onPreUse(activity));
     Hooks.on("dnd5e.postUseActivity", (activity) => { onPostUse(activity); });
     Hooks.on("createChatMessage", (msg) => { try { rememberAttack(msg); } catch (err) { /* nada */ } });
@@ -915,21 +1093,99 @@ export function initCombat(ctx) {
     if (net) {
       prompts.clientListen(net);
       // v1.1.0 (punto 8): ataque de oportunidad: marca al hostil como objetivo; el jugador ataca con su arma.
+      // v1.1.1 (punto 2, logs D–E: 5 de 5 "Atacar" sin ataque): el ataque lo lanza el módulo con el arma elegida, cuenta
+      // como reacción y el resultado se manda al ejecutor (op "oa-result"), que sigue en cuanto llega.
       prompts.onKind("oa", async (ask, button) => {
-        if (button !== "atacar") return { attack: false };
+        if (!String(button ?? "").startsWith("atacar")) return { attack: false };
         const tok = await fromUuid(ask.data?.targetUuid).catch(() => null);
+        const actor = await fromUuid(ask.data?.pcUuid).catch(() => null);
         try { game.user.updateTokenTargets?.([tok?.id].filter(Boolean)); } catch (err) { /* nada */ }
-        ui.notifications.info(`Ataque de oportunidad: ${tok?.name ?? "el hostil"} está marcado. Usa tu arma cuerpo a cuerpo ahora.`);
-        return { attack: true };
+        const itemId = String(button).split(":")[1] ?? null;
+        const isMelee = (it) => it?.type === "weapon" && list(it.system?.activities).some((a) => a.type === "attack" && (a.attack?.type?.value ?? "melee") === "melee");
+        const item = (itemId ? actor?.items?.get(itemId) : null) ?? list(actor?.items).find((it) => isMelee(it) && it.system?.equipped) ?? list(actor?.items).find(isMelee);
+        const act = item ? list(item.system?.activities).find((a) => a.type === "attack") : null;
+        const done = (res) => net.request("dg.combat", { op: "oa-result", id: ask.id, item: item?.name ?? null, ...res }, 15000).catch(() => {});
+        if (!act || !tok) { done({ error: "sin arma cuerpo a cuerpo" }); return { attack: false }; }
+        ui.notifications.info(`Ataque de oportunidad con ${item.name} contra ${tok.name}.`);
+        (async () => {
+          try {
+            oaUses.add(act.uuid);
+            if (useMidi(MOD) && globalThis.MidiQOL?.completeActivityUse) {
+              const wf = await globalThis.MidiQOL.completeActivityUse(act, { midiOptions: { targetUuids: [tok.uuid] } }, { configure: false }, {});
+              const total = wf?.attackTotal ?? wf?.attackRoll?.total ?? null;
+              done({ hit: (wf?.hitTargets?.size ?? 0) > 0, total });
+            } else {
+              await act.use({}, { configure: false }, {});
+              const rolls = await act.rollAttack({}, { configure: false }, {});
+              const r = rolls?.[0];
+              const ac = Number(tok.actor?.system?.attributes?.ac?.value) || 10;
+              const hit = !!r && !r.isFumble && (!!r.isCritical || r.total >= ac);
+              if (hit) await act.rollDamage({ isCritical: !!r.isCritical }, { configure: false }, {});
+              done({ hit, total: r?.total ?? null });
+            }
+          } catch (err) { done({ error: err.message }); }
+          finally { oaUses.delete(act.uuid); }
+        })();
+        return { attack: true, item: item.name };
       });
       prompts.onKind("save", async (ask) => {
         const actor = await fromUuid(ask.data?.actorUuid).catch(() => null);
         if (!actor?.isOwner) return null;
-        const res = await actor.rollSavingThrow({ ability: ask.data.ability, target: ask.data.dc ?? undefined }, {}, { create: true });
+        const res = await actor.rollSavingThrow({ ability: ask.data.ability, target: ask.data.dc ?? undefined, ...(ask.data.advantage ? { advantage: true } : {}) }, {}, { create: true });
         const roll = Array.isArray(res) ? res[0] : res;
         return roll ? { total: roll.total, d20: roll.d20?.total ?? null } : null;
       });
     }
+    // v1.1.1 (punto 5): rasgos "una vez en cada uno de tus turnos, al impactar" con varias opciones (Enjambre reunido):
+    // tras un impacto en tu turno, se pregunta cuál usar (o ninguno). Por la característica (descripción), no por el nombre.
+    const ONHIT_RE = /once on each of your turns when you hit|once per turn when you hit|una vez en cada uno de tus turnos,? cuando (?:impactas|golpeas|aciertas)|una vez por turno,? cuando (?:impactas|golpeas|aciertas)/i;
+    const onHitUsed = new Set();
+    Hooks.on("dnd5e.rollAttack", (rolls, data) => {
+      try {
+        const act = data?.subject;
+        const item = itemOf(act);
+        const actor = act?.actor ?? item?.actor;
+        if (!actor?.isOwner || actor.type !== "character" || game.user.isGM) return;
+        const ec = economyContext(actor);
+        if (!ec?.isTurn) return;
+        const r = rolls?.[0];
+        const tgt = [...(game.user.targets ?? [])][0]?.document;
+        const ac = Number(tgt?.actor?.system?.attributes?.ac?.value) || null;
+        const hit = !!r && !r.isFumble && (!!r.isCritical || (ac !== null && r.total >= ac));
+        if (!hit || !tgt) return;
+        const feats = list(actor.items).filter((i) => i.type === "feat" && list(i.system?.activities).length
+          && ONHIT_RE.test(`${i.flags?.babele?.originalPayload?.description ?? ""} ${i.system?.description?.value ?? ""}`.replace(/<[^>]+>/g, " ")));
+        for (const f of feats) {
+          const key = `${ec.turnKey}|${f.id}`;
+          if (onHitUsed.has(key)) continue;
+          const acts = list(f.system.activities);
+          const kindOf = (a) => {
+            const d = `${a.name ?? ""} ${a.description?.value ?? ""}`.toLowerCase();
+            if (a.type === "damage" || (a.damage?.parts?.length && a.type !== "save")) return "damage";
+            if (a.type === "save" && /move|moved|push|mueve|mover|empuj/.test(`${d} ${f.system?.description?.value ?? ""}`.toLowerCase())) return "push";
+            if (/\b(move|moves|moved|teleport|mueves|moverte|te mueves)\b/.test(d) || (a.type === "utility" && acts.some((x) => x.type === "save"))) return "step";
+            return "use";
+          };
+          const label = (a) => a.name || ({ damage: "Daño", push: "Mover al objetivo", step: "Moverte 5 ft", use: f.name })[kindOf(a)];
+          foundry.applications.api.DialogV2.wait({ window: { title: f.name }, rejectClose: false,
+            content: `<p>Has impactado a <b>${esc(tgt.name)}</b>. ¿Usas <b>${esc(f.name)}</b>? (una vez por turno)</p>`,
+            buttons: [...acts.slice(0, 4).map((a, i) => ({ action: `a${i}`, label: label(a), default: i === 0 })), { action: "none", label: "Nada" }] })
+            .then(async (choice) => {
+              if (!choice || choice === "none") return;
+              const a = acts[Number(String(choice).slice(1))];
+              if (!a) return;
+              onHitUsed.add(key);
+              const k = kindOf(a);
+              if (k === "push" || k === "step") {
+                const dc = Number(a.save?.dc?.value) || null;
+                await net.request("dg.combat", { op: "on-hit-move", kind: k, actorUuid: actor.uuid, targetUuid: tgt.uuid, feature: f.name, dc, ability: [...(a.save?.ability ?? [])][0] ?? "str", feet: 15 }, 30000).catch((e) => ui.notifications.warn(e.message));
+                return;
+              }
+              await a.use({}, { configure: false }, {});
+            }).catch(() => {});
+        }
+      } catch (err) { console.warn(`${MOD} | rasgo al impactar`, err); }
+    });
     // v1.1.0 (punto 32, Espada matadragones): el daño extra que la descripción condiciona a un tipo de criatura ("contra
     // dragones", "when you hit an undead"…) solo se tira si el objetivo marcado es de ese tipo. Vale para cualquier objeto.
     Hooks.on("dnd5e.preRollDamage", (config) => {
@@ -938,16 +1194,33 @@ export function initCombat(ctx) {
         const item = itemOf(act);
         const actor = act?.actor ?? item?.actor;
         if (!actor?.isOwner || actor.type !== "character" || !Array.isArray(config?.rolls)) return;
-        const rule = G.typeConditionalRule(`${item?.flags?.babele?.originalPayload?.system?.description?.value ?? ""} ${item?.system?.description?.value ?? ""}`);
-        if (!rule) return;
+        // v1.1.1: Babele guarda el original en flags.babele.originalPayload.description (texto) o .system.description.value.
+        const bp = item?.flags?.babele?.originalPayload ?? {};
+        const desc = `${typeof bp.description === "string" ? bp.description : bp.system?.description?.value ?? ""} ${item?.system?.description?.value ?? ""}`;
+        const rule = G.typeConditionalRule(desc);
+        if (!rule || act?.type !== "attack") return;
         const targets = [...(game.user.targets ?? [])].map((t) => t.document?.actor ?? t.actor).filter(Boolean);
         if (targets.length !== 1) return;
         const type = targets[0].system?.details?.type?.value ?? null;
         const parts = config.rolls.map((r, i) => ({ formula: (r.parts ?? []).join("+"), index: i }));
         const drop = G.partsToDrop(parts, rule, type);
-        if (!drop.length) return;
-        config.rolls = config.rolls.filter((r, i) => !drop.includes(i));
-        ui.notifications.info(`${item.name}: el daño extra es solo contra ${rule.types.join(", ")}; ${targets[0].name} no lo es.`);
+        const V = ctx.v111?.()?.V;
+        const send = (what) => ctx.net?.()?.request?.("dg.trace", { step: "pc-type-damage", pc: actor.name, item: item?.name, rule: rule.types.join(","), target: targets[0].name, targetType: type, what }).catch(() => {});
+        if (drop.length) {
+          config.rolls = config.rolls.filter((r, i) => !drop.includes(i));
+          ui.notifications.info(`${item.name}: el daño extra es solo contra ${rule.types.join(", ")}; ${targets[0].name} no lo es.`);
+          send("quitada");
+          return;
+        }
+        // v1.1.1 (punto 3, JSON de la Espada solar del 01/12): la parte extra solo está en la descripción → se AÑADE
+        // cuando el objetivo es de ese tipo.
+        const add = V?.typePartToAdd(rule, parts, type, V.damageTypeFromText(desc));
+        if (!add) { send(rule.types.includes(String(type)) ? "ya estaba" : "sin cambios"); return; }
+        const base = config.rolls[0] ?? {};
+        const props = [...(item?.system?.properties ?? [])].filter((x) => ["mgc", "sil", "ada"].includes(x));
+        config.rolls.push({ parts: [add.formula], data: base.data ?? {}, options: { ...(base.options ?? {}), type: add.type ?? base.options?.type, types: [add.type ?? base.options?.type].filter(Boolean), properties: props, flavor: `${item.name} contra ${type}` } });
+        ui.notifications.info(`${item.name}: +${add.formula} ${add.type ?? ""} contra ${targets[0].name} (${type}).`);
+        send(`añadida ${add.formula} ${add.type ?? ""}`);
       } catch (err) { console.warn(`${MOD} | daño contra un tipo de criatura`, err); }
     });
     // v1.1.0 (comentario de los jugadores, 30/11): volver a usar Hex o Marca del cazador abría otra concentración y dnd5e
@@ -966,6 +1239,9 @@ export function initCombat(ctx) {
         if (!d.keep) return;
         usage.concentration = { ...(usage.concentration ?? {}), begin: false, end: null };
         net?.request?.("dg.trace", { step: "concentration-kept", actor: actor.name, item: item?.name, activity: activity?.name ?? activity?.type }).catch(() => {});
+        // v1.1.1 (punto 29): actividad secundaria de un conjuro concentrado (mover la marca): el ejecutor quitará los mismos
+        // efectos de los demás objetivos cuando se apliquen al nuevo.
+        net?.request?.("dg.combat", { op: "mark-move", actorUuid: actor.uuid }, 10000).catch(() => {});
       } catch (err) { console.warn(`${MOD} | mantener la concentración`, err); }
     });
   }
@@ -1131,6 +1407,7 @@ export function initCombat(ctx) {
   return {
     useMidi: () => useMidi(MOD), npcAttack, npcAttackMode, npcPlanBRoll, npcRiders, pcAttackResolved, applyMastery, turnStart, activityEffects, handleRequest,
     prompts, rollPcSave, masteryInfo, speedBreakdown, // v1.1.0
+    waitOaResult, // v1.1.1
     clientInit, ensureArt, masteryOf, isWeaponAttack, itemOf, api, P, attackModesOf, movementCheck, movementRecord, moveCostFt
   };
 }

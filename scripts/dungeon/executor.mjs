@@ -22,7 +22,8 @@ import { ensureFleeItem } from "./flee-item.mjs";
 import { completionStatus, defeatedHostiles } from "./completion.mjs";
 import { snapshotActor, planRestore, applyRestore } from "./restore.mjs";
 import { SETTING_REWARDS, mergeConfig, planRewards, shareOf, creatureXp, deliverToActor, coinsText, RIGHT_LABEL, splitEven, toCoins } from "./rewards.mjs";
-import { ensureLootTables, drawLoot } from "./loot.mjs";
+import { ensureLootTables, drawLoot, fallbackLoot } from "./loot.mjs";
+import { guaranteedDraw, priceGp, fmtGp, RARITY_ES } from "../rules/v111.mjs"; // v1.1.1
 import { treasureTypesOf, crTier, creatureLootPlan, mergeCreatureLoot, itemMatchesTreasure, normalizeLoot, SCENE_LOOT_DEFAULT, REGION_LOOT_DEFAULT, resolveLootVotes, allVoted, VOTES, VOTE_ES } from "./loot-plan.mjs"; // v1.1.0
 import RESTORE_RULES from "../rules/restore-rules.js";
 
@@ -345,7 +346,8 @@ export class Executor {
 
   async reqCreate(userId, { difficulty, template, mode } = {}) {
     const diff = difficulty === "auto" ? "auto" : Number(difficulty);
-    if (diff !== "auto" && !(Number.isInteger(diff) && diff >= 0 && diff <= 3)) throw new DgError("bad-request");
+    // v1.1.1 (punto 25): selector de 6 opciones (−1 Aprendiz … 4 Extremo); 0–3 siguen siendo Baja–Muy difícil.
+    if (diff !== "auto" && !(Number.isInteger(diff) && diff >= -1 && diff <= 4)) throw new DgError("bad-request");
     if (mode !== "solo" && mode !== "group") throw new DgError("bad-request");
     const runId = foundry.utils.randomID();
     await this.store.mutate((s) => {
@@ -754,7 +756,7 @@ export class Executor {
         return this.setPhase(run.id, PHASE.CLEANING, { result: "empty-map" });
       }
       await scene.setFlag(this.core.MOD, "watch", true);
-      const label = this.core.DIFF_LABELS[run.difficultyResolved] ?? run.difficultyResolved;
+      const label = this.core.selectorOf?.(run.difficultyResolved)?.label ?? this.core.DIFF_LABELS[run.difficultyResolved] ?? run.difficultyResolved;
       const off = difficultyOffsetOf(run.difficultyResolved);
       this.notice(userIds, `¡La mazmorra ha comenzado! Nivel del grupo ${run.partyLevel}, dificultad ${label} (${off === 0 ? "como el mapa" : `${off > 0 ? "+" : ""}${off} sobre el mapa`}). Ya puedes moverte.`);
       return; // se vuelve a comprobar el fin con el siguiente evento
@@ -816,6 +818,8 @@ export class Executor {
     const rollGp = async (f) => { try { return Math.max(0, Math.floor((await new globalThis.Roll(f).evaluate()).total)); } catch (err) { return 0; } };
     const coinParts = [];
     const items = [];
+    const drawLog = []; // v1.1.1 (punto 12): cada tirada de tabla, con la fila o el motivo
+    const creatureLog = [];
     const sceneLoot = normalizeLoot(scene?.getFlag?.(MOD, "loot"), SCENE_LOOT_DEFAULT);
     if (sceneLoot.coins.mode === "purse") coinParts.push({ source: "escena (bolsa por nivel)", gp: plan.coins.purseGp });
     else if (sceneLoot.coins.mode === "formula" && roll) coinParts.push({ source: `escena (${sceneLoot.coins.formula})`, gp: await rollGp(sceneLoot.coins.formula) });
@@ -825,6 +829,7 @@ export class Executor {
         let got = null;
         for (let k = 0; k < (type ? 6 : 1) && !got; k++) {
           const r = await drawLoot(this.core, cfg, plan.level).catch((err) => ({ none: `error: ${err.message}` }));
+          drawLog.push({ source, type, result: r?.uuid ? r.name : null, none: r?.uuid ? null : r?.none ?? "Nada" });
           if (!r?.uuid) { if (!type) break; continue; }
           if (type) { const doc = await globalThis.fromUuid?.(r.uuid).catch(() => null); if (doc && !itemMatchesTreasure(doc, type)) continue; }
           got = r;
@@ -834,6 +839,18 @@ export class Executor {
     };
     fixed(sceneLoot, "escena");
     if (roll) await draws(sceneLoot.rolls, "escena");
+    // v1.1.1 (punto 8c, decisión del usuario 01/12): una mazmorra completada da al menos un objeto de final de mazmorra
+    // (la tirada de escena). Si salió "Nada", se vuelve a tirar (hasta 10); si sigue sin salir, un objeto de la categoría
+    // más común de la tabla del nivel. No se aplica a las tiradas por criatura ni a las de las regiones.
+    plan.lootGuaranteed = null;
+    if (roll && sceneLoot.rolls > 0 && !items.some((x) => x.source === "escena")) {
+      const gd = await guaranteedDraw(() => drawLoot(this.core, cfg, plan.level).catch((err) => ({ none: `error: ${err.message}` })), { tries: 10 });
+      let got = gd.got;
+      if (!got) { const fb = await fallbackLoot(this.core, plan.level).catch((err) => ({ none: `error: ${err.message}` })); if (fb?.uuid) got = fb; }
+      if (got) items.push({ uuid: got.uuid, name: got.name, source: "escena (garantizado)", category: got.category ?? null, categoryTable: got.categoryTable ?? null });
+      plan.lootGuaranteed = { tries: gd.tries, discarded: gd.discarded, fallback: !gd.got && !!got, item: got?.name ?? null };
+      this.event({ type: "loot-guaranteed", run: run.id, ...plan.lootGuaranteed });
+    }
     // Encuentros resueltos (regiones Encuentro-… y Jefe-…).
     if (scene) {
       const st = completionStatus(this.core, scene);
@@ -849,14 +866,20 @@ export class Executor {
     const lootCfg = mergeCreatureLoot(cfg.creatureLoot);
     if (roll && defeated.length) {
       const list = defeated.map((t) => ({ name: t.name, cr: Number(t.actor?.system?.details?.cr) || 0, types: treasureTypesOf(t.actor) }));
+      for (const c of list) creatureLog.push({ name: c.name, cr: c.cr, tier: crTier(c.cr), types: c.types.length ? c.types : ["sin tesoro"] });
       const gps = new Map();
       for (const c of list) if (c.types.includes("individual") || c.types.includes("any")) gps.set(c, await rollGp(lootCfg.tiers[crTier(c.cr)].coins));
       const cl = creatureLootPlan(list, lootCfg, { roll: (f, c) => gps.get(c) ?? 0 });
       if (cl.coinsGp) coinParts.push({ source: `criaturas (${cl.coinRolls.map((x) => `${x.name} ${x.gp}`).join(", ")})`, gp: cl.coinsGp });
       for (const ir of cl.itemRolls) await draws(1, `${ir.name} (${ir.type})`, ir.type);
     }
-    // Nombre de los objetos fijos (la plantilla guarda el UUID).
-    for (const it of items) if (!it.name) { const d = await globalThis.fromUuid?.(it.uuid).catch(() => null); it.name = d?.name ?? it.uuid; }
+    // Nombre de los objetos fijos (la plantilla guarda el UUID). v1.1.1 (punto 26): valor en po y rareza de cada objeto.
+    for (const it of items) {
+      const d = await globalThis.fromUuid?.(it.uuid).catch(() => null);
+      if (!it.name) it.name = d?.name ?? it.uuid;
+      it.gp = priceGp(d?.system?.price);
+      it.rarity = d?.system?.rarity || null;
+    }
     // Monedas: siempre a partes iguales (decisión del usuario).
     const gp = coinParts.reduce((a, x) => a + x.gp, 0);
     const shares = splitEven(Math.round(gp * 100), plan.coins.to);
@@ -867,7 +890,9 @@ export class Executor {
     const order = (run.members ?? []).filter((m) => eligible.includes(m.userId)).sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map((m) => m.userId);
     plan.itemEligible = order;
     plan.items = items.map((x, i) => ({ ...x, idx: i, to: order.length === 1 ? order[0] : null }));
-    plan.vote = { needed: roll && order.length > 1 && plan.items.length > 0, done: false };
+    plan.vote = { needed: roll && order.length > 1 && plan.items.length > 0, done: false,
+      why: !plan.items.length ? "0 objetos" : order.length <= 1 ? (order.length ? "un solo PJ con derecho" : "nadie con derecho") : null };
+    plan.lootLog = { draws: drawLog, creatures: creatureLog, guaranteed: plan.lootGuaranteed ?? null }; // v1.1.1 (punto 12)
     // Compatibilidad (1.0.2): el primer objeto como "objeto" del plan.
     plan.item = plan.items[0] ? { ...plan.items[0], to: plan.items[0].to } : { none: !plan.entered ? "nadie entró" : !order.length ? "nadie con derecho" : roll ? "ninguno" : "se sortea al completar" };
   }
@@ -881,14 +906,14 @@ export class Executor {
     const plan = r?.rewards;
     if (!plan?.vote?.needed || plan.vote.done) return false;
     const voters = plan.itemEligible.filter((u) => r.members.find((m) => m.userId === u)?.status === MEMBER.ARRIVED && this.g.users.get(u)?.active);
-    const items = plan.items.map((x) => ({ idx: x.idx, name: x.name, source: x.source }));
+    const items = plan.items.map((x) => ({ idx: x.idx, name: x.name, source: x.source, gp: x.gp ?? null, value: fmtGp(x.gp ?? null), rarity: x.rarity ? (RARITY_ES[x.rarity] ?? x.rarity) : null, rarityKey: x.rarity ?? null })); // v1.1.1 (punto 26)
     if (!r.lootVote) {
       let sec = 300;
       try { sec = Math.max(30, Number(this.setting("dgRollWindowSec")) || 300); } catch (err) { /* sin ajuste */ }
       const deadline = Date.now() + sec * 1000;
       await this.store.mutate((s) => { if (s.runs[runId]) s.runs[runId].lootVote = { deadline, votes: {}, startedAt: Date.now() }; });
       this.net.push("dg.loot-open", { userIds: voters, runId, items, deadline });
-      this.event({ type: "loot-vote-start", run: runId, items: items.map((x) => x.name), voters: voters.map((u) => this.userName(u)), sec });
+      this.event({ type: "loot-vote-start", run: runId, items: items.map((x) => `${x.name} (${x.value})`), voters: voters.map((u) => this.userName(u)), sec });
       await this.chat(r, `<h3>Reparto del botín</h3><p>${items.length} objeto(s): ${items.map((x) => `<b>${x.name ?? "?"}</b>`).join(", ")}. Tenéis ${Math.round(sec / 60 * 10) / 10} min para votar Necesidad, Codicia o Paso.</p>`);
       setTimeout(() => this.advance(runId, "plazo del reparto"), sec * 1000 + 500);
       return true;
@@ -905,9 +930,9 @@ export class Executor {
     this.net.push("dg.loot-close", { userIds: plan.itemEligible, runId });
     const fresh = this.store.run(runId);
     this.event({ type: "loot-vote-result", run: runId, late: Date.now() >= r.lootVote.deadline,
-      results: fresh.rewards.items.map((x) => ({ item: x.name, to: x.to ? this.userName(x.to) : null, how: x.vote?.how ?? null, rolls: (x.vote?.rolls ?? []).map((y) => `${this.userName(y.userId)} ${VOTE_ES[y.vote] ?? y.vote} ${y.roll}`) })) });
+      results: fresh.rewards.items.map((x) => ({ item: x.name, gp: x.gp ?? null, to: x.to ? this.userName(x.to) : null, how: x.vote?.how ?? null, rolls: (x.vote?.rolls ?? []).map((y) => `${this.userName(y.userId)} ${VOTE_ES[y.vote] ?? y.vote} ${y.roll}`) })) });
     const HOW = { need: "Necesidad", greed: "Codicia", sorteo: "sorteo (todos pasaron)", solo: "único con derecho", nadie: "nadie" };
-    await this.chat(fresh, `<h3>Reparto del botín</h3><ul>${fresh.rewards.items.map((x) => `<li><b>${x.name ?? "?"}</b> → ${x.to ? this.actorNameOf(fresh, x.to) : "nadie"} (${HOW[x.vote?.how] ?? "—"}${(x.vote?.rolls ?? []).length ? `: ${(x.vote.rolls).map((y) => `${this.actorNameOf(fresh, y.userId)} ${y.roll}`).join(", ")}` : ""})</li>`).join("")}</ul>`);
+    await this.chat(fresh, `<h3>Reparto del botín</h3><ul>${fresh.rewards.items.map((x) => `<li><b>${x.name ?? "?"}</b>${x.gp !== null && x.gp !== undefined ? ` (${fmtGp(x.gp)})` : ""} → ${x.to ? this.actorNameOf(fresh, x.to) : "nadie"} (${HOW[x.vote?.how] ?? "—"}${(x.vote?.rolls ?? []).length ? `: ${(x.vote.rolls).map((y) => `${this.actorNameOf(fresh, y.userId)} ${y.roll}`).join(", ")}` : ""})</li>`).join("")}</ul>`);
     return false;
   }
 
@@ -960,7 +985,16 @@ export class Executor {
         rights: Object.fromEntries(Object.entries(p.rights).map(([u, r]) => [this.userName(u), r])),
         xp: { total: p.xp.total, perPc: p.xp.perPc, to: p.xp.to.map((u) => this.userName(u)), source: p.xp.source, combats: p.xp.combats, creatures: p.xp.creatures.map((c) => `${c.name} ${c.xp}`) },
         coins: { purseGp: p.coins.purseGp, totalCp: p.coins.totalCp, shares: Object.fromEntries(Object.entries(p.coins.shares).map(([u, x]) => [this.userName(u), `${x.cp} pc = ${coinsText(x.coins)}`])) },
-        item: { ...p.item, to: p.item.to ? this.userName(p.item.to) : null } });
+        item: { ...p.item, to: p.item.to ? this.userName(p.item.to) : null },
+        // v1.1.1 (punto 12): detalle del loot
+        coinParts: (p.coins.parts ?? []).map((x) => `${x.source}: ${x.gp} po`), items: (p.items ?? []).map((x) => `${x.name} (${x.source}${x.gp !== null && x.gp !== undefined ? `, ${fmtGp(x.gp)}` : ""})${x.to ? ` → ${this.userName(x.to)}` : ""}`),
+        loot: p.lootLog ?? null, vote: p.vote ?? null });
+      // Resumen del botín en el chat para todos (también sin objetos, con el motivo).
+      const why = [];
+      for (const c of p.lootLog?.creatures ?? []) if (c.types.includes("sin tesoro")) why.push(`${c.name}: sin tesoro`);
+      const fled = (this.g.scenes.get(run.sceneId)?.tokens ?? []).filter?.((t) => t.getFlag?.(this.core.MOD, "fled")).map((t) => `${t.name}: huyó`) ?? [];
+      const itemsTxt = (p.items ?? []).length ? (p.items ?? []).map((x) => `<b>${x.name}</b>${x.gp !== null && x.gp !== undefined ? ` (${fmtGp(x.gp)})` : ""}`).join(", ") : `ninguno${[...why, ...fled].length ? ` (${[...why, ...fled].slice(0, 6).join("; ")})` : ""}`;
+      await this.chat(this.store.run(run.id), `<h3>Botín</h3><p>${fmtGp(p.coins.purseGp)} a repartir. Objetos: ${itemsTxt}.</p>`);
     }
     // v1.1.0 (punto 19): reparto de los objetos antes de sacar a nadie (los PJ siguen dentro mientras votan).
     if (await this.lootVoteStep(run.id)) return;
@@ -1137,6 +1171,15 @@ export class Executor {
       const others = (this.store.run(runId)?.members ?? []).filter((x) => x.userId !== userId && (x.status === MEMBER.ARRIVED || x.status === MEMBER.ENTERING)).map((x) => x.userId);
       this.notice(others, `${name} ${what}. La mazmorra sigue.`, "info");
       try { await this.core.say?.(scene, `<p><b>${name}</b> ${what}.</p>`); } catch (err) { /* el chat no es imprescindible */ }
+    }
+    // v1.1.1 (punto 25.5): el grupo pierde un miembro con la mazmorra en marcha → se recalculan las regiones sin tocar.
+    if (indiv && scene) {
+      const r2 = this.store.run(runId);
+      const left = (r2?.members ?? []).filter((x) => x.status === MEMBER.ARRIVED).length;
+      if (r2?.phase === PHASE.RUNNING && left >= 1 && this.core.recalcUntouchedRegions) {
+        try { await this.core.recalcUntouchedRegions(scene, { level: r2.partyLevel, size: left, difficultyOffset: difficultyOffsetOf(r2.difficultyResolved), reason: `instancia ${runId}: ${left} PJ` }); }
+        catch (err) { this.event({ type: "error", where: "recalcUntouchedRegions", msg: err.message }); }
+      }
     }
     // v0.6.0.6: el registro anota la escena de retorno (prueba A7).
     const ret = this.store.run(runId)?.members.find((x) => x.userId === userId)?.exit?.returned ?? null;

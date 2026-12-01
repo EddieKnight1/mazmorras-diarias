@@ -120,6 +120,18 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   (300 s; **Mazmorra: reparto del botín** la reabre). El personaje se restaura al salir.
 - Cuando un hostil lanza un conjuro de salvación contra tu PJ, la tirada se te pide en tu navegador (30 s). Si un hostil
   sale de tu alcance, se te pregunta si haces un ataque de oportunidad (30 s).
+- **Ataque de oportunidad:** al pulsar el botón de tu arma en la pregunta, el ataque se lanza solo y cuenta como tu
+  reacción. Si el hostil sale a la vez del alcance de varios PJ, se pregunta a todos.
+- **Cobertura (SRD 5.2.1):** si atacas a un objetivo con cobertura media (+2) o de tres cuartos (+5), se te pregunta
+  *Atacar* o *Cancelar*; cancelar no gasta la acción. Con cobertura total solo puedes cancelar.
+- **Rasgos "una vez por turno al impactar"** (Enjambre reunido…): tras un impacto en tu turno, se te pregunta qué opción
+  usar (o *Nada*).
+- **Elegir un efecto:** si un conjuro aplica varios efectos alternativos (Hex, una característica por efecto), se te
+  pregunta cuál quieres (30 s; si no respondes, el primero) y se quitan los demás.
+- **Marcas de ventaja:** Saeta guiada, Fuego feérico, Debilitar, Hostigar, Esquivar… ponen un efecto visible en el
+  portador que el módulo gasta y hace caducar (no hace falta Times Up).
+- El módulo comprueba las **inmunidades a estados** de la ficha (y rasgos como *Ascendencia feérica*) antes de aplicar un
+  efecto, no duplica estados (derribado, agarrado…) y suelta el agarre cuando el agarrador cae.
 - Tu turno tiene un límite (por defecto 180 s, con aviso a los 120 s). Si se agota, pasa al siguiente.
 - Algunos encuentros tienen un **jefe**, que se anuncia al empezar. Derrotarlo no completa la mazmorra.
 
@@ -129,6 +141,13 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   jefe que sale siempre en esa región. Macro *Mazmorras GM · Jefe de la región* para elegir el actor.
 - **Loot de la escena y de cada región:** macro *Mazmorras GM · Loot de la plantilla* (monedas, tiradas en tablas y
   objetos fijos).
+- **Dificultad:** el selector de la sala tiene seis opciones: *Aprendiz* (−2, con tope de CR por criatura), *Baja* (−1),
+  *Moderada* (como el mapa), *Difícil* (+1), *Muy difícil* (+2) y *Extremo* (+3). El código de cada región (0–3) se
+  desplaza y se recorta a los escalones E0–E7. Para revisar una plantilla:
+  `game.modules.get("mazmorras-diarias").api.coverage("Nombre de la escena")` (matriz de niveles 1–20 × selector ×
+  1 o 4 PJ, en el registro como `coverage-matrix`).
+- **Botín garantizado:** una mazmorra completada siempre da un objeto de la tabla de final de mazmorra (hasta 10
+  tiradas; después, uno de la categoría más común).
 - **Loot por criatura:** según su tipo de tesoro y su CR. Se ajusta con `game.modules.get("mazmorras-diarias").api`
   `.creatureLoot({...})`.
 - Si Looter u otro módulo de recompensas está activo, *Validar plantillas* lo avisa: daría el botín dos veces.
@@ -165,6 +184,9 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
   - *ataques de oportunidad* hostil → PJ y PJ → hostil, con el plazo para decidir (30 s);
   - *turno de un PJ* (180 s) y *aviso al jugador* (120 s);
   - *regla opcional de flanqueo* (desactivada).
+- **Encuentros (opcionales, 1.1.1):**
+  - *factor de presupuesto por tamaño del grupo* (1,1,1,1,1 = sin cambios);
+  - *máximo de criaturas por encuentro* (0 = sin tope).
 - **IA:**
   - *los hostiles abren puertas* (solo los inteligentes, todos o ninguno);
   - servidores del LLM (*Backends LLM → Configurar*), con plazo propio y *sin razonar* por servidor;
@@ -173,5 +195,6 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
   - *los hostiles huyen con pocos PG* (25 %), *se curan y curan a sus aliados* (50 % / 35 %), *usan áreas contra
     grupos*, *concentración automática*, *reacciones* y *acciones legendarias*;
   - *dificultad máxima de las regiones en SOLO* (por defecto, sin tope);
+  - *acciones de utilidad de los hostiles* (Invisibilidad y Retirada como acción adicional; activado);
   - *prefijo de las regiones de jefe* (`Jefe-`).
 - **Recompensas y loot:** *Mazmorra diaria: recompensas y loot → Configurar*; *plazo del reparto de objetos* (300 s). Las tablas de loot se crean con la macro *Mazmorras GM · Tablas de loot*.

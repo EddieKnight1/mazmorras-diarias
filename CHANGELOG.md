@@ -2,6 +2,80 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.1] - 2026-12-01
+
+Arreglos de los registros D, E y F (30/11 y 01/12) y las funciones aprobadas el 01/12: marcas de ventaja, elegir un
+efecto, rasgos al morir, acciones de utilidad de la IA, rasgos defensivos y sentidos, y la escala de dificultad ampliada.
+Todo sale como 1.1.1. Se mantiene el principio: cada automatización va por la **característica** del objeto, el rasgo o el
+efecto (datos o descripción), nunca por su nombre.
+
+### Added
+- **Marcas de ventaja** (punto 1): un efecto visible en el portador para todo lo que da ventaja o desventaja a un número
+  limitado de tiradas durante un tiempo. Se detectan por los datos (duraciones especiales de DAE + flags de ventaja) o por
+  la descripción, en inglés y español (Saeta guiada, Fuego feérico, Esquivar / *Blur*, Debilitar, Hostigar). Con Midi
+  llevan sus flags; en el plan B las lee `attackEdge`. Debilitar y Hostigar pasan a este sistema y muestran su icono.
+- **Motor de caducidad sin Times Up:** `isAttacked`, `isHit`, `1Attack`, `1Hit`, `turnStart`, `turnEnd`,
+  `turnStartSource`, `turnEndSource`, `isDamaged` e `isSave`. Evento `effect-expired`.
+- **Cobertura del SRD 5.2.1** (punto 7): antes de un ataque, de las esquinas del atacante a las de la casilla objetivo;
+  muros y criaturas en medio. Media (+2) y tres cuartos (+5): ventana *Atacar* / *Cancelar*; total: solo *Cancelar*.
+  Cancelar no gasta la acción. Si Midi tiene su cálculo de cobertura activado, el módulo no suma el bonificador otra vez.
+- **Elegir un efecto** (punto 15): si una actividad aplica varios efectos alternativos (Hex…), se pregunta al jugador
+  (30 s; sin respuesta, el primero) y se borran los demás. Al **mover la marca** (punto 29) se borran los efectos del
+  objetivo anterior. Eventos `effect-choice` y `mark-moved`.
+- **Rasgos al morir** (punto 20): *Estallido mortal* y similares salen de las opciones de la IA y se lanzan al morir la
+  criatura, centrados en ella.
+- **Rasgos "una vez por turno al impactar"** (punto 5, Enjambre reunido): tras un impacto en su turno, el jugador elige
+  la opción. Daño: se usa la actividad. Mover al objetivo: salvación del hostil contra la CD y empujón de hasta 15 ft.
+  Moverse: 5 ft sin gastar movimiento ni provocar AO. Evento `pc-on-hit`.
+- **Multiataque con "usa X"** (punto 27): el paso "uses X" / "usa X" entra en el plan. **Corrosión** de la armadura o el
+  arma como efecto del módulo (−1), solo dentro de la mazmorra; nunca se destruye un objeto.
+- **Acciones de utilidad de la IA** (punto 27): Invisibilidad (Int ≥ 6 y sin objetivo a su alcance o con PG ≤ 50 %) y
+  Retirada como acción adicional. Ajuste *Acciones de utilidad de los hostiles*. Evento `ai-utility`.
+- **Rasgos defensivos y sentidos** (punto 30):
+  - inmunidades a estados de la ficha (`traits.ci`, también personalizadas como "Sleep") y rasgos de la descripción
+    ("magic can't put you to sleep") antes de crear cualquier efecto. Evento `immune-condition`;
+  - ventaja en salvaciones leída de la descripción ("advantage on saving throws against being charmed") en las
+    salvaciones de los PJ y de los PNJ;
+  - la IA no elige un ataque o conjuro de un tipo al que el objetivo es inmune (`ai-immune-swap`) y valora las
+    vulnerabilidades;
+  - sentidos de los PJ desde la ficha, y **sensibilidad a vibraciones** para PJ y PNJ (no detecta a los que vuelan);
+  - el informe de llegada lista inmunidades, resistencias y sentidos de cada PJ (`pc-defenses`).
+- **Desglose del daño en el chat** (punto 3): una línea por ataque del PJ y objetivo, con cada fuente (arma, Marca del
+  cazador, daño añadido por el módulo) y el estado del hostil (nunca sus PG). Eventos `pc-attack` y `pc-damage`.
+- **Escala de dificultad ampliada** (punto 25): ocho escalones E0–E7 y selector de seis opciones (*Aprendiz* y *Extremo*
+  nuevos). Tope de CR por criatura solo en Aprendiz. Ajustes opcionales *factor de presupuesto por tamaño del grupo* y
+  *máximo de criaturas por encuentro*. Las regiones sin tocar se recalculan cuando el grupo pierde miembros. Matriz de
+  cobertura: `api.coverage("Escena")`. **Las regiones de las plantillas no cambian.**
+- **Botín garantizado** (punto 8c): una mazmorra completada siempre da un objeto de final de mazmorra (hasta 10 tiradas;
+  después, uno de la categoría más común). Evento `loot-guaranteed` y resumen "Botín" en el chat.
+- **Ventana de reparto** (punto 26): valor en po (o "sin valor") y rareza con el color de dnd5e. El valor sale también en
+  el chat del resultado.
+
+### Fixed
+- **Ataques de oportunidad de los PJ** (puntos 2, 6 y 9): al pulsar *Atacar*, el ataque se lanza solo, con un botón por
+  arma equipada, y cuenta como reacción (la economía ya no lo bloquea como "no es tu turno"). Se pregunta en paralelo a
+  todos los PJ de los que sale el hostil en ese punto. El hostil sigue en cuanto llega el resultado (sin la espera fija de
+  20 s). Eventos `pc-oa-ask` (con `waitMs`) y `pc-oa-attack`.
+- **Estados duplicados** (punto 19): no se crea un efecto que solo aporta estados que el actor ya tiene
+  (`status-dedup`). Quitar un estado (levantarse, despertar, soltar el agarre) borra todos los efectos que lo aportan.
+- **Agarre** (punto 4): se suelta cuando el agarrador muere, queda incapacitado o se aleja más allá de su alcance.
+- **Dormir** (puntos 17, 21 y 23): respeta las inmunidades, segunda salvación al final del turno, se despierta al
+  recibir daño y termina con la concentración del lanzador (también con conjuros de un rasgo de lanzamiento). La IA no
+  repite un estado sobre quien ya lo tiene o es inmune (`ai-cast-filter`).
+- **Daño contra un tipo de criatura** (punto 3): si la descripción del arma da un extra contra un tipo (Espada solar
+  contra no muertos) y la actividad no lo trae, se **añade** cuando el objetivo es de ese tipo. Reconoce "no muerto(s)" y
+  fórmulas con sabor (`1d8[radiant]`). Evento `pc-type-damage`.
+- **Plantillas de área** de los PJ (punto 16): las instantáneas se borran solas tras el uso.
+- **Rol "quieto" del LLM** (punto 28): solo para guardianes o criaturas que ya alcanzan a su objetivo; si no, se usa el
+  de la ficha (`ai-role-corrected`).
+- Maestría Rozar con las propiedades del arma (mágica, plata, adamantina) para las resistencias.
+
+### Changed
+- Registro: `ai-flee` con `seenByPcWalls` y `seenNow` (10); `combat-end.aliveOutside` dice "huido" (11);
+  `dg-rewards-plan` con partes de monedas, objetos, loot por criatura y votación (12); `pc-mastery.by` y lista de maestrías
+  (18); `ai-attack` con la duración del workflow de Midi (22); `mismatch` con los datos del muro (24).
+- Pruebas: `tests/v111.test.mjs` (24 pruebas) en `npm test` y en los flujos de GitHub.
+
 ## [1.1.0] - 2026-11-30
 
 IA de los hostiles más táctica, reglas de combate que faltaban, jefe de final de mazmorra y botín por criatura con

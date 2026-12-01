@@ -9,6 +9,7 @@
 // salvaciones de los PJ se piden a los jugadores en su navegador (30 s) y el daño y los efectos los aplica el ejecutor.
 
 import { optionValue, castLevel, saveDamage, acReactionBonus } from "./tactics.mjs";
+import { isDeathTrait, effectSleeps, immunityBlocks, conditionImmunities } from "../rules/v111.mjs"; // v1.1.1
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -101,7 +102,7 @@ export function initAiActions(ctx) {
    * ataque con espacio, las salvaciones (con o sin área), el daño automático (Proyectil mágico) y las curaciones
    * (conjuros, rasgos y pociones). Las no disponibles quedan con `unavailable` (para el registro).
    */
-  function castOptions(actor) {
+  function castOptions(actor, { deathOnly = false } = {}) {
     const out = [];
     const concentrating = list(actor?.effects).some((e) => e.statuses?.has?.("concentrating"));
     for (const item of list(actor?.items)) {
@@ -109,7 +110,10 @@ export function initAiActions(ctx) {
       const level = item.type === "spell" ? Number(item.system?.level) || 0 : 0;
       for (const a of list(item.system?.activities)) {
         if (!["attack", "save", "damage", "heal"].includes(a.type)) continue;
-        if (SKIP_ACTIVATION.has(a.activation?.type)) continue;
+        // v1.1.1 (punto 20, log E): los rasgos "al morir" (Estallido mortal…) no son acciones; los lanza el ejecutor al morir.
+        const death = isDeathTrait({ activationType: a.activation?.type ?? "", name: `${item.name} ${a.name ?? ""}`, description: `${item.flags?.babele?.originalPayload?.description ?? ""} ${item.system?.description?.value ?? ""}`, itemType: item.type });
+        if (death !== deathOnly) continue;
+        if (!deathOnly && SKIP_ACTIVATION.has(a.activation?.type)) continue;
         // Los ataques de arma y los trucos de ataque ya los da attackOptions; aquí solo los conjuros de ataque con nivel.
         if (a.type === "attack" && !(item.type === "spell" && level > 0)) continue;
         if (item.type === "consumable" && a.type !== "heal") continue; // de los consumibles, solo pociones de curación
@@ -166,15 +170,33 @@ export function initAiActions(ctx) {
     return null;
   }
 
-  async function beginConcentration(actor, item) {
+  /**
+   * v1.1.1 (punto 21, log E): los conjuros de un rasgo de lanzamiento (Dormir del Mefit) no son objetos "spell" y dnd5e
+   * no deja concentrarse con ellos ("You may not begin concentrating on this item!"). Entonces se crea el efecto de
+   * concentración a mano. Devuelve el efecto de concentración (sus efectos en los objetivos se vinculan con concOf).
+   */
+  async function beginConcentration(actor, item, label = null) {
     try {
-      if (typeof actor.beginConcentrating === "function") await actor.beginConcentrating(item);
-    } catch (err) { await ctx.addEvent({ type: "error", where: "ai-concentration", msg: err.message }); }
+      if (typeof actor.beginConcentrating === "function" && item?.type === "spell") {
+        const e = await actor.beginConcentrating(item);
+        if (e) return e;
+      }
+    } catch (err) { /* se crea a mano abajo */ }
+    try {
+      const [e] = await actor.createEmbeddedDocuments("ActiveEffect", [{ name: `Concentrándose: ${label ?? item?.name ?? "conjuro"}`, img: "icons/svg/aura.svg", statuses: ["concentrating"],
+        origin: item?.uuid ?? null, flags: { [ctx.MOD]: { manualConcentration: true } } }]);
+      await ctx.addEvent({ type: "ai-concentration-begin", npc: actor.name, spell: label ?? item?.name, how: "efecto del módulo" });
+      return e ?? null;
+    } catch (err) { await ctx.addEvent({ type: "error", where: "ai-concentration", msg: err.message }); return null; }
   }
+  const statusesOf = (a) => list(a?.effects).flatMap((ref) => [...((ref?.effect ?? a?.item?.effects?.get?.(ref?._id ?? ref?.id))?.statuses ?? [])]);
 
   /** Tirada de salvación de un hostil (o aliado no PJ) contra el conjuro de otro hostil (raro, p. ej. área con aliados). */
-  async function npcSaveRoll(actor, ability, dc) {
-    const res = await actor.rollSavingThrow({ ability, target: dc ?? undefined }, { configure: false }, { create: true });
+  async function npcSaveRoll(actor, ability, dc, conditions = []) {
+    // v1.1.1 (punto 30.2): ventaja por un rasgo leído de la descripción (p. ej. contra hechizado).
+    const v = ctx.v111?.();
+    const edge = v && conditions.length ? v.V.saveAdvantageFor(v.saveRulesOf(actor), conditions) : null;
+    const res = await actor.rollSavingThrow({ ability, target: dc ?? undefined, ...(edge ? { advantage: true } : {}) }, { configure: false }, { create: true });
     const roll = Array.isArray(res) ? res[0] : res;
     return { total: roll?.total ?? null, by: "ejecutor" };
   }
@@ -183,14 +205,29 @@ export function initAiActions(ctx) {
    * Lanza un conjuro o rasgo de salvación, daño automático o curación sobre uno o varios objetivos (tokens).
    * Devuelve el resultado para el turno ("lanza", "cura", …).
    */
-  async function cast(scene, token, targets, pick, { reason = null, areaInfo = null, guardOk = () => true } = {}) {
+  async function cast(scene, token, targetsIn, pick, { reason = null, areaInfo = null, guardOk = () => true } = {}) {
+    let targets = [...targetsIn];
     const actor = token.actor;
     const combatApi = ctx.combatApi();
     const prep = prepareCast(actor, pick, { targetHp: targets.length === 1 ? ctx.hpOf(targets[0]).value : null });
     if (!prep) { await ctx.addEvent({ type: "ai-cast-skip", npc: token.name, spell: pick.label, why: "sin espacio" }); return "sin-espacio"; }
-    const paid = await payCost(actor, pick, prep.slotLevel);
-    if (pick.concentration) await beginConcentration(actor, pick.item);
     const a = pick.activity;
+    // v1.1.1 (puntos 17 y 23): no se cuenta a quien ya tiene todos los estados del efecto o es inmune a él (Dormir sobre un
+    // PJ dormido o con "Sleep" en sus inmunidades). Si no queda nadie, no se lanza (y no se gasta).
+    const applied = statusesOf(a);
+    const sleeps = effectSleeps({ statuses: applied, name: list(a.effects).map((ref) => (ref?.effect ?? pick.item?.effects?.get?.(ref?._id ?? ref?.id))?.name ?? "").join(" "), sourceName: pick.name });
+    if ((applied.length || sleeps) && !(a.damage?.parts?.length)) {
+      const useful = targets.filter((t) => {
+        const imm = conditionImmunities(t.actor?.system?.traits?.ci ?? {}, list(t.actor?.items).filter((i) => i.type === "feat").map((i) => `${i.flags?.babele?.originalPayload?.description ?? ""} ${i.system?.description?.value ?? ""}`));
+        if (immunityBlocks(imm, { statuses: applied, name: sleeps ? "sleep" : "", sourceName: pick.name })) return false;
+        return !(applied.length && applied.every((st) => t.actor?.statuses?.has?.(st)));
+      });
+      if (useful.length < targets.length) await ctx.addEvent({ type: "ai-cast-filter", npc: token.name, spell: pick.label, removed: targets.filter((t) => !useful.includes(t)).map((t) => t.name), why: "ya lo tiene o es inmune" });
+      if (!useful.length) return "sin-objetivo-util";
+      targets = useful;
+    }
+    const paid = await payCost(actor, pick, prep.slotLevel);
+    const conc = pick.concentration ? await beginConcentration(actor, pick.item, pick.name) : null;
     const lvTxt = pick.spellLevel > 0 ? ` (nivel ${prep.slotLevel})` : "";
     const names = targets.map((t) => t.name);
     const results = [];
@@ -219,8 +256,8 @@ export function initAiActions(ctx) {
     // Salvaciones a la vez (los jugadores tiran en su navegador con un solo plazo).
     const saves = pick.kind === "save"
       ? await Promise.all(targets.map((t) => (ctx.isPC(t) && combatApi?.rollPcSave
-        ? combatApi.rollPcSave(t.actor, t, { ability, dc, what: pick.name, source: token })
-        : npcSaveRoll(t.actor, ability, dc)).catch((err) => ({ total: null, by: `error: ${err.message}` }))))
+        ? combatApi.rollPcSave(t.actor, t, { ability, dc, what: pick.name, source: token, conditions: applied })
+        : npcSaveRoll(t.actor, ability, dc, applied)).catch((err) => ({ total: null, by: `error: ${err.message}` }))))
       : targets.map(() => null);
     for (let i = 0; i < targets.length; i++) {
       const t = targets[i];
@@ -241,7 +278,9 @@ export function initAiActions(ctx) {
       }
       let effs = [];
       if (combatApi?.activityEffects && (pick.kind !== "save" || !success || list(a.effects).some((r) => r?.onSave))) {
-        effs = await combatApi.activityEffects(a, t.actor, { success: pick.kind === "save" && success, why: `${token.name}: ${pick.name}` }).catch(() => []);
+        // v1.1.1: vínculo con la concentración del lanzador (punto 21) y Dormir 2024 (punto 17: segunda salvación).
+        const extraFlags = { ...(conc ? { concOf: conc.uuid } : {}), ...(sleeps ? { sleep: { stage: 1, dc, ability } } : {}) };
+        effs = await combatApi.activityEffects(a, t.actor, { success: pick.kind === "save" && success, why: `${token.name}: ${pick.name}`, extraFlags }).catch(() => []);
       }
       const svTxt = sv ? `${ability} ${sv.total ?? "?"}${dc ? ` vs CD ${dc}` : ""}${sv.by === "plazo" ? " (sola)" : ""} → ${success ? "salva" : "falla"}` : "";
       results.push(`${t.name}: ${[svTxt, hasDamage ? `${dmg} de daño` : "", effs.length ? effs.join(", ") : ""].filter(Boolean).join(", ")}`);

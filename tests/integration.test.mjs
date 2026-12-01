@@ -311,9 +311,12 @@ await t("MA1 maestría Derribar (plan B): el hostil falla la salvación de Con y
   const act2 = { id: "v1", uuid: "Item.ss.Activity.v1", type: "attack", item: ss, attack: { type: { value: "melee", classification: "weapon" } }, ability: "dex" };
   F.uuids.set(act2.uuid, act2);
   await M.onPcRollMessage(atkMsg(pcA, s, pc, npc, { total: 20, act: act2.uuid }));
-  assert.equal(pc.getFlag(MOD, "vex")?.target, npc.id, "Hostigar anotado");
+  // v1.1.1: Hostigar es una marca visible en el objetivo (solo para quien la puso) y se gasta en su siguiente ataque.
+  const vexMark = () => npcA.effects.contents.find((e) => e.flags?.[MOD]?.edge?.mark?.by === "source");
+  assert.ok(vexMark(), "Hostigar anotado (marca en el objetivo)");
+  assert.equal(M.combinedMods(s, pc, npc).advantage, true, "ventaja para quien la puso");
   await M.onPcRollMessage(atkMsg(pcA, s, pc, npc, { total: 2, act: "Item.w.Activity.a1" }));
-  assert.equal(pc.getFlag(MOD, "vex"), undefined, "Hostigar gastado en el siguiente ataque");
+  assert.equal(vexMark(), undefined, "Hostigar gastado en el siguiente ataque");
 });
 
 // ---------- turno completo de la IA con una puerta cerrada ----------

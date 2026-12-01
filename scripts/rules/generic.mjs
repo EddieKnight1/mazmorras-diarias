@@ -82,7 +82,7 @@ const TYPE_WORDS = [
   ["monstrosity", /\b(monstrosit(?:y|ies)|monstruosidad(?:es)?)\b/i],
   ["ooze", /\b(oozes?|cienos?)\b/i],
   ["plant", /\b(plants?|plantas?)\b/i],
-  ["undead", /\b(undead|muertos? vivientes?)\b/i]
+  ["undead", /\b(undead|muertos? vivientes?|no[- ]muertos?)\b/i]
 ];
 const DICE_RE = /\b(\d+d\d+)\b/gi;
 const EXTRA_RE = /\b(extra|additional|adicional(?:es)?|más daño|de m[aá]s)\b/i;
@@ -121,7 +121,8 @@ export function partsToDrop(parts = [], rule = null, targetType = null) {
   if (!rule || !parts.length || parts.length < 2) return [];
   const tt = String(targetType ?? "").toLowerCase();
   if (tt && rule.types.includes(tt)) return [];
-  const norm = (f) => String(f ?? "").replace(/\s+/g, "").toLowerCase();
+  // v1.1.1: sin el sabor de las fórmulas de DDB ("1d8[radiant]").
+  const norm = (f) => String(f ?? "").replace(/\[[^\]]*\]/g, "").replace(/\s+/g, "").toLowerCase();
   const drop = [];
   parts.forEach((p, i) => {
     if (i === 0) return; // la primera parte es el daño base

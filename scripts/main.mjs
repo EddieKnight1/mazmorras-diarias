@@ -89,6 +89,8 @@ import { tacticTier, pickTarget, noteFrustration, isFrustrated, fleeDecision, pi
   defenseDecision, oaExitIndex, straightCells, legendaryCost, pickLegendary, useLegendaryResistance, pickBoss } from "./ai/tactics.mjs"; // v1.1.0
 import { pcIsOut } from "./dungeon/state.mjs";
 import { initCombat } from "./combat/index.mjs";
+import { initV111 } from "./combat/v111.mjs"; // v1.1.1
+import * as V111 from "./rules/v111.mjs"; // v1.1.1
 import { registerMigrationSetting, migrateClientSettings, migrateWorld, legacyActiveWarning, OLD_ID } from "./migrate.mjs";
 import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFormula, pushSteps, untiePlan, bestSpeed, letterOf, pcTiePlan, openAiBody, rejectsReasoningParam, rejectsJsonFormat, repairJson, llmConfigWarnings, llmErrorHint, looksLikeXpAward } from "./combat/pure.mjs";
 
@@ -435,22 +437,41 @@ function actorSenses(actor) {
  * (aunque el token del NPC no tenga la visión activada, el NPC percibe).
  */
 function viewerSenses(t) {
-  if (isPC(t)) return { enabled: !(t.sight && t.sight.enabled === false), darkFt: darkRange(t), invisFt: senseRange(t, INVIS_MODES) };
+  // v1.1.1 (punto 30.5): los PJ también con los sentidos de su ficha (no solo los del token).
+  if (isPC(t)) {
+    const a = actorSenses(t.actor);
+    return { enabled: !(t.sight && t.sight.enabled === false), darkFt: Math.max(darkRange(t), a.darkvision, a.blindsight, a.truesight),
+      invisFt: Math.max(senseRange(t, INVIS_MODES), a.blindsight, a.truesight), tremorFt: a.tremorsense };
+  }
   const a = actorSenses(t.actor);
   return {
     enabled: true,
     darkFt: Math.max(darkRange(t), a.darkvision, a.blindsight, a.truesight),
-    invisFt: Math.max(senseRange(t, INVIS_MODES), a.blindsight, a.truesight)
+    invisFt: Math.max(senseRange(t, INVIS_MODES), a.blindsight, a.truesight), tremorFt: a.tremorsense
   };
 }
+const isFlyingTok = (t) => (Number(t?.elevation) || 0) > 0 || ["fly", "flying", "hover"].some((s) => t?.actor?.statuses?.has?.(s));
 
 /**
  * ¿Ve `viewer` a `target`? Sin canvas. reason: ok | muro | oscuridad | distancia | nivel | sin-vision | invisible
  */
 function canSee(scene, viewer, target, { ignoreStealth = false } = {}) {
-  const { pxPerUnit } = gridOf(scene);
   const S = viewerSenses(viewer);
+  // v1.1.1 (punto 30.5): sensibilidad a vibraciones: localiza (no ve) a quien toca el suelo dentro de su alcance, sin
+  // luz ni línea de visión (también a un Escondido o invisible).
+  if (S.tremorFt > 0 && (viewer.level ?? null) === (target.level ?? null)) {
+    const d = dist(tokenCenter(viewer, scene), tokenCenter(target, scene)) / gridOf(scene).pxPerUnit;
+    if (V111.tremorsenseLocates({ rangeFt: S.tremorFt, distFt: d, viewerFlying: isFlyingTok(viewer), targetFlying: isFlyingTok(target) })) {
+      const v0 = S.enabled ? canSeeInner(scene, viewer, target, S, { ignoreStealth }) : { seen: false, reason: "sin-vision" };
+      return v0.seen ? v0 : { seen: false, reason: "vibraciones", located: true };
+    }
+  }
   if (!S.enabled) return { seen: false, reason: "sin-vision" };
+  return canSeeInner(scene, viewer, target, S, { ignoreStealth });
+}
+
+function canSeeInner(scene, viewer, target, S, { ignoreStealth = false } = {}) {
+  const { pxPerUnit } = gridOf(scene);
   // v0.5.1: un PJ Escondido (Sigilo) no lo ve ningún hostil mientras no lo encuentre (al encontrarlo deja de estarlo).
   if (!ignoreStealth && isEscondido(target) && !isPC(viewer)) return { seen: false, reason: "escondido" };
   if ((viewer.level ?? null) !== (target.level ?? null)) return { seen: false, reason: "nivel" };
@@ -584,13 +605,15 @@ function creatureXp(t) {
   return crToXp(a?.system?.details?.cr ?? 0);
 }
 
-// Acepta 0–3 o los nombres antiguos ("hard" / "veryHard").
+// Acepta 0–3 o los nombres antiguos ("hard" / "veryHard"). v1.1.1 (punto 25): también códigos desplazados −1…6 (E0–E7).
 function diffIndex(d) {
   if (d === "hard") return 2;
   if (d === "veryHard") return 3;
   const n = Number(d);
-  return Number.isInteger(n) && n >= 0 && n <= 3 ? n : 2;
+  return Number.isInteger(n) && n >= -1 && n <= 6 ? n : 2;
 }
+/** v1.1.1 (punto 25): etiqueta del escalón de un código de región (desplazado). */
+const diffLabel = (code) => V111.STEP_LABELS[V111.stepOfCode(code)];
 
 /** Presupuesto del grupo: { level, size, diff, perPc, total, crEquivalente }. */
 function encounterBudget(level, size, difficulty = 2) {
@@ -598,9 +621,11 @@ function encounterBudget(level, size, difficulty = 2) {
   const n = Math.min(MAX_PARTY, Math.max(1, Math.round(size)));
   const diff = diffIndex(difficulty);
   const row = budgetTable()[lv];
-  const factor = diff === 3 ? Number(game.settings.get(MOD, "veryHardFactor")) || 1.5 : 1;
-  const perPc = Math.round(row[Math.min(diff, 2)] * factor);
-  return { level: lv, size: n, diff, label: DIFF_LABELS[diff], perPc, total: perPc * n, crEquivalente: crLabel(xpToCr(perPc * n)) };
+  // v1.1.1 (punto 25): escala de 8 escalones (E0 Baja × 0,5 … E7 Alta × 3). El código de región 0–3 da E1–E4 (como antes).
+  const step = V111.stepOfCode(diff);
+  const pf = V111.partyFactor(S1("partyBudgetFactors", "1,1,1,1,1"), n);
+  const perPc = Math.round(V111.stepBudget(row, step, Number(game.settings.get(MOD, "veryHardFactor")) || 1.5) * pf);
+  return { level: lv, size: n, diff, step, label: V111.STEP_LABELS[step], perPc, total: perPc * n, crEquivalente: crLabel(xpToCr(perPc * n)), ...(pf !== 1 ? { partyFactor: pf } : {}) };
 }
 
 /** Grupo de héroes de la escena: PJ con jugador. Nivel medio redondeado (mínimo 1). Se puede forzar para pruebas. */
@@ -761,7 +786,11 @@ async function startEncounters(sceneOrName, options = {}) {
   const bossIds = new Set(); // v1.1.0
   const minFill = Number(game.settings.get(MOD, "encounterMinFill")) || 0.8;
   // Orden aleatorio de regiones: así la que "elige primero" cambia cada vez.
-  const order = [...regions].sort(() => Math.random() - 0.5);
+  // v1.1.1 (punto 25.5): options.regions = solo esas regiones (recalcular las que nadie ha tocado).
+  const order = [...regions].filter((r) => !options.regions?.length || options.regions.includes(r.region.name)).sort(() => Math.random() - 0.5);
+  // v1.1.1 (punto 25): tope de CR por criatura (solo en Aprendiz) y número máximo de criaturas (ajuste opcional).
+  const crCap = Number.isFinite(options.crCap) ? options.crCap : null;
+  const maxCreatures = Number(S1("maxCreaturesPerEncounter", 0)) || 0;
   // v0.6.0: la dificultad de la sala sustituye a la de todas las regiones (options.difficulty 0–3).
   const forcedDiff = Number.isInteger(options.difficulty) && options.difficulty >= 0 && options.difficulty <= 3 ? options.difficulty : null;
   // v0.6.0.2: la dificultad de la sala desplaza la de cada región (options.difficultyOffset), entre 0 y 3.
@@ -776,7 +805,8 @@ async function startEncounters(sceneOrName, options = {}) {
     const inside = hostiles.filter((t) => !assigned.has(t.id) && tokenInRegion(t, r.region));
     inside.forEach((t) => assigned.add(t.id));
     const cands = inside.map((t) => ({ id: t.id, name: t.name, xp: creatureXp(t), cr: t.actor?.system?.details?.cr ?? null, kind: kindOf(t), kindName: baseActorName(t),
-      legendary: Number(t.actor?.system?.resources?.legact?.max) > 0, fixed: !!t.getFlag(MOD, "bossFixed") }));
+      legendary: Number(t.actor?.system?.resources?.legact?.max) > 0, fixed: !!t.getFlag(MOD, "bossFixed") }))
+      .filter((c) => crCap === null || c.fixed || (Number(c.cr) || 0) <= crCap);
     const used = byDiff.get(r.diff) ?? { kinds: new Map(), sigs: new Set() };
     // v1.1.0 (punto 15): en una región de jefe, primero el jefe (el fijo de la región o el mejor que cabe) y después las
     // escoltas con el presupuesto que sobre.
@@ -789,12 +819,18 @@ async function startEncounters(sceneOrName, options = {}) {
       })()
       : selectVaried(cands, budget.total, { usedKinds: used.kinds, usedSigs: used.sigs, minFill });
     if (bossPick) bossIds.add(bossPick.id);
+    if (maxCreatures > 0 && sel.chosen.length > maxCreatures) {
+      const keepIds = new Set([...sel.chosen].sort((a, b) => (b.id === bossPick?.id) - (a.id === bossPick?.id) || b.xp - a.xp).slice(0, maxCreatures).map((c) => c.id));
+      sel.chosen = sel.chosen.filter((c) => keepIds.has(c.id));
+      sel.xp = sel.chosen.reduce((s0, c) => s0 + c.xp, 0);
+      sel.capped = maxCreatures;
+    }
     sel.chosen.forEach((c) => { keep.set(c.id, r.region.name); used.kinds.set(c.kind, (used.kinds.get(c.kind) ?? 0) + 1); });
     if (sel.sig) used.sigs.add(sel.sig);
     byDiff.set(r.diff, used);
     report.push({
       ...(bossPick ? { jefe: `${bossPick.name} (${bossPick.xp} XP${bossPick.legendary ? ", legendario" : ""}${bossPick.fixed ? ", fijo" : ""})` } : {}),
-      region: r.region.name, dificultad: `${r.diff} ${DIFF_LABELS[r.diff]}${r.forced ? " (sala)" : r.shifted !== undefined ? ` (mapa ${r.shifted}, sala ${diffOffset > 0 ? "+" : ""}${diffOffset})` : r.explicit ? "" : " (por defecto)"}${r.capped !== undefined ? ` (SOLO: tope, era ${r.capped})` : ""}`, reserva: cands.length,
+      region: r.region.name, dificultad: `${r.diff} ${diffLabel(r.diff)}${r.forced ? " (sala)" : r.shifted !== undefined ? ` (mapa ${r.shifted}, sala ${diffOffset > 0 ? "+" : ""}${diffOffset})` : r.explicit ? "" : " (por defecto)"}${r.capped !== undefined ? ` (SOLO: tope, era ${r.capped})` : ""}`, reserva: cands.length,
       presupuesto: budget.total, xp: sel.xp, optimo: sel.best, uso: budget.total ? `${Math.round((sel.xp / budget.total) * 100)} %` : "—",
       composicion: sel.sig || "—", opciones: sel.options ?? 0, crConjunto: crLabel(xpToCr(sel.xp)),
       aviso: !cands.length ? "región sin reserva" : !sel.chosen.length ? "nada cabe en el presupuesto: vacía"
@@ -810,15 +846,18 @@ async function startEncounters(sceneOrName, options = {}) {
   if (party.tooMany) console.warn(`${MOD} | más de ${MAX_PARTY} PJ en la escena: se calcula con ${MAX_PARTY}.`);
   if (options.dryRun) return summary;
 
-  const updates = hostiles.map((t) => keep.has(t.id)
+  // v1.1.1 (punto 25.5): con options.regions solo se tocan las criaturas de esas regiones.
+  const inScope = (t) => !options.regions?.length || order.some((r) => tokenInRegion(t, r.region) || t.getFlag(MOD, "encounter") === r.region.name);
+  const updates = hostiles.filter(inScope).map((t) => keep.has(t.id)
     ? { _id: t.id, hidden: false, [`flags.${MOD}.ignore`]: false, [`flags.${MOD}.encounter`]: keep.get(t.id), [`flags.${MOD}.selected`]: true, [`flags.${MOD}.rotation`]: null, [`flags.${MOD}.turnsTaken`]: 0, [`flags.${MOD}.boss`]: bossIds.has(t.id) }
     : { _id: t.id, hidden: true, [`flags.${MOD}.ignore`]: true, [`flags.${MOD}.selected`]: false, [`flags.${MOD}.rotation`]: null });
   state.setupInProgress = true;
   try {
     await scene.updateEmbeddedDocuments("Token", updates, { [MOD]: { setup: true }, animate: false });
+    const prevRegions = options.regions?.length ? (prev?.regions ?? []).filter((x) => !options.regions.includes(x.region)) : [];
     await scene.setFlag(MOD, "encounters", {
       startedAt: new Date().toISOString(), pending: false, party: { level: party.level, size: party.size },
-      regions: report.map(({ region, xp, composicion }) => ({ region, xp, composicion }))
+      regions: [...prevRegions, ...report.map(({ region, xp, composicion }) => ({ region, xp, composicion }))]
     });
   } finally {
     state.setupInProgress = false;
@@ -827,12 +866,51 @@ async function startEncounters(sceneOrName, options = {}) {
   schedule(scene, { kind: "encounter-start" });
   // Plan del LLM: una petición por región, sin bloquear (si llega tarde, la IA usa el motor básico hasta entonces).
   if (llmActive()) {
-    for (const r of regions) {
+    for (const r of order) {
       const toks = scene.tokens.filter((t) => keep.get(t.id) === r.region.name);
       if (toks.length) planRegion(scene, r.region.name, toks).catch((err) => addEvent({ type: "error", where: "planRegion", region: r.region.name, msg: err.message }));
     }
   }
   return summary;
+}
+
+/**
+ * v1.1.1 (punto 25.6): matriz de cobertura de una plantilla. Por región: niveles 1–20 × 6 selectores × {1 PJ, 4 PJ} con
+ * el catálogo de su tipo de mapa (cada criatura puede repetirse). Marca las celdas que no llegan al llenado mínimo o que
+ * quedan vacías. Uso: game.modules.get("mazmorras-diarias").api.coverage("Nombre de la escena").
+ */
+async function coverageMatrix(sceneOrName) {
+  const scene = typeof sceneOrName === "string" ? game.scenes.getName(sceneOrName) : sceneOrName ?? canvas?.scene;
+  if (!scene) throw new Error("Escena no encontrada.");
+  const minFill = Number(game.settings.get(MOD, "encounterMinFill")) || 0.8;
+  const sceneStyle = scene.getFlag(MOD, "style") ?? null;
+  const out = [];
+  for (const r of encounterRegions(scene)) {
+    const style = r.style ?? sceneStyle;
+    if (!style) { out.push({ region: r.region.name, aviso: "sin tipo de mapa" }); continue; }
+    const cat = (await styleCatalog(style)).filter((c) => c.xp > 0);
+    const fill = (budget, cap) => {
+      const items = cat.filter((c) => cap === null || c.cr <= cap).map((c) => Math.max(1, Math.round(c.xp / 25)));
+      const B = Math.floor(budget / 25);
+      if (!items.length || B <= 0) return 0;
+      const ok = new Uint8Array(B + 1); ok[0] = 1;
+      for (let x = 1; x <= B; x++) for (const w of items) if (w <= x && ok[x - w]) { ok[x] = 1; break; }
+      let x = B; while (x > 0 && !ok[x]) x--;
+      return x * 25;
+    };
+    const bad = [];
+    for (let lv = 1; lv <= 20; lv++) for (const sel of V111.SELECTOR) for (const size of [1, 4]) {
+      const code = r.diff + sel.offset;
+      const b = encounterBudget(lv, size, clampDiff(code));
+      const cap = sel.offset <= -2 ? V111.apprenticeCrCap(lv, size) : null;
+      const f = fill(b.total, cap);
+      if (!f || f < b.total * minFill) bad.push(`nv${lv} ${sel.label} ${size}PJ: ${f ? `${Math.round((f / b.total) * 100)} %` : "vacía"}`);
+    }
+    out.push({ region: r.region.name, tipo: style, celdas: 240, malas: bad.length, ejemplos: bad.slice(0, 8).join(" · ") });
+  }
+  console.table(out);
+  await addEvent({ type: "coverage-matrix", scene: scene.name, regions: out });
+  return out;
 }
 
 /** Vuelve a ocultar todas las criaturas de las regiones y borra el inicio (la próxima activación vuelve a sortear). */
@@ -924,7 +1002,8 @@ const STYLE_ALIASES = { "campo abierto": "campo", "campo-abierto": "campo", dung
 const styleKey = (s) => { const k = String(s ?? "").trim().toLowerCase(); return MAP_STYLES[k] ? k : STYLE_ALIASES[k] ?? null; };
 // v0.6.0.2: tipo de mapa en el nombre de la región (Encuentro-<ID>-<dificultad>-<tipo>).
 const MAP_TYPES = { 1: "mazmorra", 2: "cueva", 3: "edificio", 4: "ciudad", 5: "campo" };
-const clampDiff = (d) => Math.min(3, Math.max(0, d));
+// v1.1.1 (punto 25): el desplazamiento de la sala ya no se recorta a 0–3, solo a E0–E7 (códigos −1…6).
+const clampDiff = (d) => Math.min(6, Math.max(-1, d));
 
 let catalogCache = null;
 
@@ -1173,7 +1252,7 @@ async function populateScene(sceneOrName, options = {}) {
     }
     const rStyle = styleOf(r);
     if (!rStyle) {
-      report.push({ region: r.region.name, dificultad: `${r.diff} ${DIFF_LABELS[r.diff]}`, tipo: "—", criaturas: 0, aviso: "sin tipo de mapa: no se puebla" });
+      report.push({ region: r.region.name, dificultad: `${r.diff} ${diffLabel(r.diff)}`, tipo: "—", criaturas: 0, aviso: "sin tipo de mapa: no se puebla" });
       continue;
     }
     const catalog = catalogs.get(rStyle);
@@ -1299,7 +1378,7 @@ async function populateScene(sceneOrName, options = {}) {
       creates.push(td);
     }
     report.push({
-      region: r.region.name, dificultad: `${r.diff} ${DIFF_LABELS[r.diff]}`, tipo: `${r.typeNum ?? "escena"} ${MAP_STYLES[rStyle].label}`, objetivoXp: target, reservaXp: poolXp, criaturas: placed.length,
+      region: r.region.name, dificultad: `${r.diff} ${diffLabel(r.diff)}`, tipo: `${r.typeNum ?? "escena"} ${MAP_STYLES[rStyle].label}`, objetivoXp: target, reservaXp: poolXp, criaturas: placed.length,
       tipos: [...counts.entries()].map(([k, q]) => `${q}× ${catalog.find((c) => c.key === k)?.name}`).join(", "),
       CR: `${crLabel(xpToCr(lo))}–${crLabel(xpToCr(hi))}`, coberturaMin: `${worst.pct} %${worst.grupo ? ` (${worst.grupo})` : ""}`,
       aviso: !placed.length ? "sin hueco o sin criaturas del estilo" : poolXp < strongest ? `reserva < presupuesto máximo (${strongest}); región pequeña o tope de ${maxPer}` : null
@@ -1424,7 +1503,21 @@ async function evaluate(scene, trigger) {
     }),
     excluded
   });
-  if (mism.length) await addEvent({ type: "mismatch", scene: scene.name, pairs: mism.map(({ pc, h, reason, canvasWalls }) => ({ pc, h, geo: reason, canvasWalls })) });
+  // v1.1.1 (punto 24): qué muro ve el cálculo del módulo (puerta, dirección, tipo de bloqueo de visión), una vez por par.
+  state.mismatchNoted ??= new Set();
+  const wallInfo = (pcName, hName) => {
+    const a = scene.tokens.find((t) => t.name === pcName), b = scene.tokens.find((t) => t.name === hName);
+    if (!a || !b) return null;
+    const r = wallsBlock(scene, "sight", tokenCenter(a, scene), tokenCenter(b, scene), a.level ?? null);
+    const w = r.hits?.[0] ? scene.walls.get(r.hits[0].id) : null;
+    return w ? { id: w.id, door: w.door, ds: w.ds, dir: w.dir, sight: w.sight, move: w.move, c: w.c } : null;
+  };
+  if (mism.length) await addEvent({ type: "mismatch", scene: scene.name, pairs: mism.map(({ pc, h, reason, canvasWalls }) => {
+    const k = `${scene.id}|${pc}|${h}`;
+    const first = !state.mismatchNoted.has(k);
+    state.mismatchNoted.add(k);
+    return { pc, h, geo: reason, canvasWalls, ...(first ? { wall: wallInfo(pc, h) } : {}) };
+  }) });
 
   // v0.5.0: memoria de la última posición vista por cada hostil en combate y combatientes ocultos que ya se ven.
   const current = ourCombat(scene.id);
@@ -1829,7 +1922,7 @@ async function checkCombatEnd(combat, via) {
     // v1.0.1 (diagnóstico): hostiles vivos de la escena que no cuentan para este combate, con el motivo.
     const counted = new Set([...sides.hostiles, ...sides.hiddenHostiles].map((t) => t.id));
     const aliveOutside = scene.tokens.filter((t) => !isPC(t) && t.disposition === C().HOSTILE && isAlive(t) && t.getFlag(MOD, "selected") && !counted.has(t.id))
-      .map((t) => `${t.name} (${t.hidden ? "oculto" : "otra región"}: ${t.getFlag(MOD, "encounter") ?? "sin región"})`);
+      .map((t) => `${t.name} (${t.getFlag(MOD, "fled") ? "huido" : t.hidden ? "oculto" : "otra región"}: ${t.getFlag(MOD, "encounter") ?? "sin región"})`); // v1.1.1 (punto 11)
     await addEvent({ type: "combat-end", combat: combat.id, scene: scene.name, result: victory ? "victoria" : "derrota", via, round: combat.round,
       xp, xpPool: pool, regions: sides.regions, hostiles: sides.hostiles.map((t) => `${t.name} ${hpOf(t).value}`), ignoredHidden: sides.hiddenHostiles.map((t) => t.name), pcs: sides.pcs.map((t) => `${t.name} ${hpOf(t).value}`), aliveOutside });
     Hooks.callAll(`${MOD}.combatEnd`, { scene, combat, xp, victory }); // v0.6.0: XP acumulada en la partida
@@ -2003,6 +2096,43 @@ function tokenDistFt(scene, a, b) {
   return Math.min(...fa.map((c) => distToCells(c, fb, g)));
 }
 
+// v1.1.1 (punto 7): cobertura con las reglas del SRD 5.2.1 en rejilla: desde una esquina del atacante, líneas a las 4
+// esquinas de una casilla del objetivo; el atacante elige la esquina y la casilla más favorables. Muros (de visión) →
+// media (1–2 líneas), tres cuartos (3–4) o total (todas, desde todas las esquinas); otra criatura en medio → media.
+function segHitsRect(a, b, r) {
+  const inside = (p) => p.x > r.x0 && p.x < r.x1 && p.y > r.y0 && p.y < r.y1;
+  if (inside(a) || inside(b)) return true;
+  const edges = [[{ x: r.x0, y: r.y0 }, { x: r.x1, y: r.y0 }], [{ x: r.x1, y: r.y0 }, { x: r.x1, y: r.y1 }], [{ x: r.x1, y: r.y1 }, { x: r.x0, y: r.y1 }], [{ x: r.x0, y: r.y1 }, { x: r.x0, y: r.y0 }]];
+  return edges.some(([p, q]) => segT(a, b, p, q) !== null);
+}
+function coverOf(scene, attacker, target) {
+  try {
+    const g = gridInfo(scene);
+    if (!g.ok || !attacker || !target) return { level: "none", ac: 0 };
+    const size = g.size, ins = size * 0.04, lvl = attacker.level ?? null;
+    const corners = (cell) => [[0, 0], [1, 0], [0, 1], [1, 1]].map(([dx, dy]) => ({ x: (cell.c + dx) * size + (dx ? -ins : ins), y: (cell.r + dy) * size + (dy ? -ins : ins) }));
+    const aCorners = bodyCells(attacker, g).flatMap(corners);
+    const tCells = bodyCells(target, g);
+    const others = scene.tokens.filter((t) => t.id !== attacker.id && t.id !== target.id && !t.hidden && t.actor && isAlive(t))
+      .map((t) => { const p = posOf(t); return { x0: p.x + 1, y0: p.y + 1, x1: p.x + t.width * size - 1, y1: p.y + t.height * size - 1 }; });
+    const rows = [];
+    for (const a of aCorners) {
+      for (const cell of tCells) {
+        let wall = 0, creature = 0;
+        for (const q of corners(cell)) {
+          if (wallsBlock(scene, "sight", a, q, lvl).blocked) wall += 1;
+          else if (others.some((r) => segHitsRect(a, q, r))) creature += 1;
+        }
+        rows.push({ wall, creature, total: 4 });
+      }
+    }
+    return V111.coverFromCorners(rows);
+  } catch (err) {
+    console.warn(`${MOD} | cobertura`, err);
+    return { level: "none", ac: 0 };
+  }
+}
+
 function conditionMods(scene, attacker, target, distFt = null) {
   const out = { advantage: false, disadvantage: false, why: [], autoCrit: false };
   if (!scene || !attacker || !target) return out;
@@ -2028,6 +2158,11 @@ function conditionMods(scene, attacker, target, distFt = null) {
     // v0.5.1: apretándose (espacio de un tamaño menor).
     if (isSqueezing(attacker)) { out.disadvantage = true; out.why.push(`${attacker.name} apretándose`); }
     if (isSqueezing(target)) { out.advantage = true; out.why.push(`${target.name} apretándose`); }
+    // v1.1.1 (punto 1): marcas de ventaja/desventaja (Saeta guiada, Debilitar, Hostigar…).
+    const mk = v111?.marksFor(attacker, target);
+    if (mk?.advantage) out.advantage = true;
+    if (mk?.disadvantage) out.disadvantage = true;
+    if (mk?.why?.length) out.why.push(...mk.why);
   } catch (err) {
     console.warn(`${MOD} | conditionMods`, err);
   }
@@ -2464,13 +2599,22 @@ async function npcTurn(combat, cbt, key) {
     const pre = await aiPreActions({ scene, combat, key, cbt, token, actor, grid, speedFt, blockers, walls, start, pcs, step, tell });
     if (pre) return pre;
   }
+  // v1.1.1 (punto 27, decisión 01/12): acciones de utilidad (Invisibilidad; Retirarse como acción adicional).
+  if (S1("npcUtility", true)) {
+    const u = await aiUtility({ scene, combat, cbt, token, actor, pcs, primary, tell });
+    if (u) return u;
+  }
   if (noPlan) {
     await addEvent({ type: "ai-skip", npc: token.name, why: "sin ataques ejecutables", step });
     await tell(`<p><i>${token.name} no tiene ataques que pueda usar y espera.</i></p>`);
     return "sin-ataque";
   }
   // v1.1.0 (punto 5): rol de movimiento según la ficha (sin ajustes por token).
-  const role = movementRole({ best: primary, speedFt, guard: !!token.getFlag(MOD, "guard"), llmRole: step?.rol ?? null });
+  // v1.1.1 (punto 28, log F): el rol que pide el LLM se valida (un "quieto" no deja sin turno a un cuerpo a cuerpo).
+  const reachNow = pcs.some((p) => isAlive(p) && !p.hidden && tokenDistFt(scene, token, p) <= (primary.mode === "melee" ? (Number(primary.reachFt) || 5) : (Number(primary.rangeFt) || 5)) + 0.01);
+  const rv = V111.validateLlmRole({ llmRole: step?.rol ?? null, best: primary, guard: !!token.getFlag(MOD, "guard"), speedFt, targetInReach: reachNow });
+  if (rv.corrected) await addEvent({ type: "ai-role-corrected", npc: token.name, asked: rv.asked, used: rv.role, why: rv.why });
+  const role = step?.rol ? rv.role : movementRole({ best: primary, speedFt, guard: !!token.getFlag(MOD, "guard"), llmRole: null });
   // v1.1.0 (punto 15): el jefe elige objetivo como mínimo con criterio táctico.
   const int = Math.max(token.getFlag(MOD, "boss") ? 10 : 0, Number(actor.system?.abilities?.int?.value) || 10);
   const cand = [];
@@ -2517,6 +2661,18 @@ async function npcTurn(combat, cbt, key) {
     if (fp) { target.path = fp; target.flank = true; }
   }
   if (target) { state.aiLastTarget ??= new Map(); state.aiLastTarget.set(token.id, target.token.id); }
+  // v1.1.1 (punto 30.4): con Int ≥ 6, si el plan solo hace daño al que el objetivo es inmune, se cambia por el mejor
+  // ataque que sí le afecte (y mejor aún si es vulnerable).
+  if (target && int >= 6 && resolved.plan.length) {
+    const tr = target.token.actor?.system?.traits ?? {};
+    const mult = (a) => V111.damageMultiplier(damageTypesOf(a.activity), { di: tr.di, dr: tr.dr, dv: tr.dv });
+    const planVal = resolved.plan.reduce((s, a) => s + (a.avg || 0) * mult(a), 0);
+    const alt = attacks.filter((a) => a.kind === "attack" && (a.avg || 0) * mult(a) > 0).sort((a, b) => (b.avg || 0) * mult(b) - (a.avg || 0) * mult(a))[0];
+    if (alt && planVal <= 0) {
+      await addEvent({ type: "ai-immune-swap", npc: token.name, target: target.pc, from: resolved.plan.map((a) => a.label), to: alt.label, why: "el objetivo es inmune a ese daño" });
+      resolved.plan = [alt];
+    }
+  }
   // v0.5.0: memoria de la última posición donde vio a un PJ (para cuando lo pierda de vista).
   const seenNow = cand.filter((c) => c.seen);
   if (seenNow.length) rememberSighting(token, target ?? seenNow.sort((a, b) => (a.pathFt ?? 999) - (b.pathFt ?? 999))[0], combat, grid);
@@ -2977,11 +3133,13 @@ function parseMultiattack(actor) {
       const n = main.match(new RegExp(`(?:^|[^\\p{L}])(${NUM_MULTI_RE})\\s+(?:attacks|ataques)`, "iu"));
       if (n) groups.push({ itemIds: null, count: numOf(n[1]) });
     }
-    return { groups, text: main.trim().slice(0, 200) };
+    // v1.1.1 (punto 27, log F): "… y usa «X»" (Antenas del Monstruo oxidante) es un paso más del multiataque.
+    const uses = V111.multiattackUses(main).filter((id) => actor.items.get(id));
+    return { groups, uses, text: main.trim().slice(0, 200) };
   };
   for (const src of multiattackSources(actor, feat)) {
     const r = parse(src.html);
-    if (r.groups.length) return { featId: feat.id, groups: r.groups, text: r.text, lang: src.lang };
+    if (r.groups.length) return { featId: feat.id, groups: r.groups, uses: r.uses ?? [], text: r.text, lang: src.lang };
   }
   return null;
 }
@@ -3004,6 +3162,8 @@ function resolvePlan(actor, attacks, step) {
       const swap = pick.mode === "ranged" && (g.anyCombination || !g.itemIds) ? pool.find((a) => a.mode === "melee") ?? null : null;
       for (let i = 0; i < g.count; i++) plan.push(swap ? { ...pick, meleeSwap: swap } : pick);
     }
+    // v1.1.1 (punto 27): pasos "usa X" en el orden del texto (después de los ataques).
+    if (plan.length) for (const id of multi.uses ?? []) { const u = usePick(actor, id); if (u) plan.push(u); }
     return plan.length ? plan : null;
   };
   const bestMelee = attacks.find((a) => a.mode === "melee" && a.kind === "attack" && !a.spellLevel) ?? null;
@@ -3037,6 +3197,75 @@ function resolvePlan(actor, attacks, step) {
     : co?.unavailable ? `${item.name}: ${co.unavailable}` : co && (co.area || co.kind === "heal") ? `${item.name}: área o curación, solo si hay grupo o herido`
     : item.type === "spell" ? `conjuro no soportado (${item.name})` : `rasgo no soportado (${item.name})`;
   return withAlt({ plan: basic(), source: "llm→basico", wanted: item?.name ?? wanted, substituted: why });
+}
+
+/**
+ * v1.1.1 (punto 27): paso "usa X" de un multiataque. Si X es un conjuro o rasgo de salvación o daño, va por aiActions
+ * (castOptions); si no, es un rasgo de utilidad a 5 ft (p. ej. Antenas: corroer) que resuelve useTrait.
+ */
+function usePick(actor, itemId) {
+  const item = actor.items.get(itemId);
+  if (!item) return null;
+  const co = aiActions?.castOptions(actor).find((o) => o.itemId === itemId && !o.unavailable && !o.area);
+  if (co) return co;
+  const act = listOf(item.system?.activities)[0] ?? null;
+  const rg = Number(act?.range?.value ?? item.system?.range?.value) || 5;
+  return { kind: "use", item, itemId, activity: act, name: item.name, label: item.name, mode: "melee", reachFt: Math.max(5, rg), rangeFt: Math.max(5, rg), longFt: Math.max(5, rg), avg: 0, noDisadvantage: true };
+}
+
+/** Tipos de daño de una actividad (partes + daño base del arma). */
+function damageTypesOf(activity) {
+  const item = activity?.item ?? activity?.parent?.parent ?? null;
+  const parts = listOf(activity?.damage?.parts);
+  const types = parts.flatMap((p) => [...(p?.types ?? [])]);
+  if (activity?.damage?.includeBase !== false) types.push(...[...(item?.system?.damage?.base?.types ?? [])]);
+  return [...new Set(types.filter(Boolean))];
+}
+
+/**
+ * v1.1.1 (punto 27): rasgo de utilidad sobre un objetivo. Por la característica: si la descripción corroe objetos
+ * (Antenas, Óxido), salvación de Destreza si la trae (actividad o texto) y −1 a la CA de la armadura no mágica del PJ
+ * (efecto en el actor que se quita al salir de la mazmorra; nunca se destruye el objeto). Si no, solo se anota.
+ */
+async function useTrait(scene, token, targetToken, pick) {
+  const item = pick.item;
+  const desc = `${item?.flags?.babele?.originalPayload?.description ?? ""} ${item?.system?.description?.value ?? ""}`;
+  const corr = V111.corrosionFromText(desc);
+  if (!corr) {
+    await addEvent({ type: "ai-use", npc: token.name, trait: item?.name, target: targetToken?.name ?? null, note: "rasgo sin efecto automático" });
+    await say(scene, `<p>${esc(token.name)} usa <b>${esc(item?.name)}</b>.</p>`);
+    return "usa";
+  }
+  const tActor = targetToken.actor;
+  const armor = listOf(tActor?.items).find((i) => i.type === "equipment" && i.system?.equipped && ["light", "medium", "heavy", "shield"].includes(i.system?.type?.value)
+    && !(i.system?.properties?.has?.("mgc")) && !["padded", "leather", "studded", "hide"].includes(i.system?.type?.baseItem ?? ""));
+  const weapon = listOf(tActor?.items).find((i) => i.type === "weapon" && i.system?.equipped && !(i.system?.properties?.has?.("mgc")));
+  const obj = corr.target === "weapon" ? weapon : corr.target === "armor" ? armor : armor ?? weapon;
+  if (!obj) {
+    await addEvent({ type: "ai-corrode", npc: token.name, target: targetToken.name, result: "sin objeto de metal no mágico" });
+    await say(scene, `<p>${esc(token.name)} usa <b>${esc(item?.name)}</b> contra ${esc(targetToken.name)}: no lleva nada de metal no mágico que corroer.</p>`);
+    return "usa";
+  }
+  const dcAct = Number(pick.activity?.save?.dc?.value) || null;
+  const dcTxt = Number(String(desc).match(/(?:DC|CD)\s*(\d+)/i)?.[1]) || null;
+  const dc = dcAct ?? dcTxt;
+  let saved = false, total = null;
+  if (dc) {
+    const sv = isPC(targetToken) && combatApi?.rollPcSave ? await combatApi.rollPcSave(tActor, targetToken, { ability: "dex", dc, what: item?.name, source: token })
+      : { total: (await tActor.rollSavingThrow({ ability: "dex", target: dc }, { configure: false }, { create: true }))?.[0]?.total ?? null };
+    total = sv?.total ?? null;
+    saved = total !== null && total >= dc;
+  }
+  if (!saved) {
+    const ADD = CONST.ACTIVE_EFFECT_MODES?.ADD ?? 2;
+    const isArmor = obj.type === "equipment";
+    await tActor.createEmbeddedDocuments("ActiveEffect", [{ name: `Corroído: ${obj.name} (${isArmor ? "−1 CA" : "−1 al daño"})`, img: "icons/svg/acid.svg", origin: item?.uuid ?? null,
+      changes: isArmor ? [{ key: "system.attributes.ac.bonus", mode: ADD, value: "-1" }] : [{ key: "system.bonuses.mwak.damage", mode: ADD, value: "-1" }],
+      flags: { [MOD]: { corrosion: obj.id } } }]);
+  }
+  await addEvent({ type: "ai-corrode", npc: token.name, target: targetToken.name, object: obj.name, dc, total, saved });
+  await say(scene, `<p>${esc(token.name)} usa <b>${esc(item?.name)}</b> contra ${esc(targetToken.name)}${dc ? ` (Destreza ${total ?? "?"} vs CD ${dc})` : ""}: ${saved ? "lo evita" : `${esc(obj.name)} se corroe (${obj.type === "equipment" ? "−1 a la CA" : "−1 al daño"} mientras dure la mazmorra)`}.</p>`);
+  return saved ? "falla" : "impacta";
 }
 
 // Casillas desde las que se puede usar el ataque contra el objetivo.
@@ -3117,6 +3346,8 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   const { activity } = pick;
   // v1.1.0 (punto 1): conjuro o rasgo de salvación o de daño automático sobre un objetivo.
   if (aiActions && (pick.kind === "save" || pick.kind === "damage")) return aiActions.cast(scene, token, [targetToken], pick, { reason: "objetivo" });
+  // v1.1.1 (punto 27): paso "usa X" del multiataque (rasgo de utilidad).
+  if (pick.kind === "use") return useTrait(scene, token, targetToken, pick);
   // v1.1.0 (punto 1): conjuro de ataque con espacio: se gasta el espacio (al nivel que convenga) antes de tirar.
   let spellPrep = null;
   if (aiActions && pick.kind === "attack" && pick.spellLevel > 0) {
@@ -3152,6 +3383,7 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   if (combatApi?.useMidi() && !skipMidi) {
     const combat = game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === token.id)) ?? null;
     const adv = !!cfg.advantage && !cfg.disadvantage, dis = !!cfg.disadvantage && !cfg.advantage;
+    const tAtk = Date.now(); // v1.1.1 (punto 22): duración del workflow de Midi
     let r = await combatApi.npcAttack({ scene, combat, token, targetToken, pick, advantage: adv, disadvantage: dis }).catch(async (err) => {
       await addEvent({ type: "error", where: "npcAttackMidi", npc: token.name, msg: err.message });
       return null;
@@ -3175,9 +3407,11 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
       const advMode = adv ? "ventaja" : dis ? "desventaja" : "normal";
       // v1.0.2: advMode = la que decidió el módulo; rollAdv = la de la tirada de Midi (pueden diferir por reglas de Midi).
       await addEvent({ type: "ai-attack", via: "midi", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, attackMode: r.attackMode ?? null, dialogs: r.dialogsClicked || 0, total: r.total, ac, hit: r.hit, crit: r.crit, fumble: r.fumble,
-        advMode, rollAdv: r.advMode ?? null, invisible: inv.why, conditions: cond.why, why, raw: r.raw, applied: r.applied, appliedBy: r.appliedBy, hpBefore: r.before, hpAfter: r.after, timeout: r.timeout, error: r.error, workflow: r.workflowId });
+        advMode, rollAdv: r.advMode ?? null, invisible: inv.why, conditions: cond.why, why, raw: r.raw, applied: r.applied, appliedBy: r.appliedBy, hpBefore: r.before, hpAfter: r.after, timeout: r.timeout, error: r.error, workflow: r.workflowId,
+        ms: Date.now() - tAtk, ...(Date.now() - tAtk > 20000 ? { slow: "más de 20 s: probablemente una reacción pedida al jugador por Midi" } : {}) });
       const dis2 = (advMode === "ventaja" ? " con ventaja" : advMode === "desventaja" ? " con desventaja" : "")
         + (cond.why.length || inv.why.length ? ` (${[...inv.why, ...cond.why].join(", ")})` : "");
+      await v111?.onAttackResolved({ attacker: token, target: targetToken, hit: !!r.hit }).catch(() => {}); // v1.1.1
       if (!r.hit) {
         await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis2}: <b>falla</b>${r.total !== null ? ` (${r.total})` : ""}.</p>`);
         return "falla";
@@ -3216,6 +3450,7 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   await addEvent({ type: "ai-attack", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, attackMode: attackModeUsed, total: roll.total, d20: roll.d20?.total ?? null, formula: roll.formula, ac, hit, crit, autoCrit, fumble, disadvantage, advMode, invisible: inv.why, conditions: cond.why, why });
   const dis = (advMode === "ventaja" ? " con ventaja" : advMode === "desventaja" ? " con desventaja" : "")
     + (cond.why.length || inv.why.length ? ` (${[...inv.why, ...cond.why].join(", ")})` : "");
+  await v111?.onAttackResolved({ attacker: token, target: targetToken, hit }).catch(() => {}); // v1.1.1
   if (!hit) {
     await planB?.done();
     await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis} (${roll.total} vs CA ${ac}): <b>falla</b>.</p>`);
@@ -3354,6 +3589,46 @@ async function aiPreActions({ scene, combat, key, cbt, token, actor, grid, speed
   return null;
 }
 
+/**
+ * v1.1.1 (punto 27): acción de utilidad del hostil, por la característica (nombre de la actividad, estado que aplica).
+ * Regla aceptada por el usuario (01/12): Int ≥ 6 y (sin objetivo a su alcance o PG ≤ 50 %). Invisibilidad: gasta la acción
+ * (termina el turno). Retirarse como acción adicional: no provoca AO este turno y sigue el turno.
+ */
+async function aiUtility({ scene, combat, cbt, token, actor, pcs, primary, tell }) {
+  const int = Number(actor.system?.abilities?.int?.value) || 10;
+  const hp = hpOf(token);
+  const hpPct = hp.max ? Math.round(((Number(hp.value) || 0) / Number(hp.max)) * 100) : 100;
+  const standing = pcs.filter((p) => isAlive(p) && !p.hidden);
+  const reach = primary.mode === "melee" ? (Number(primary.reachFt) || 5) : (Number(primary.rangeFt) || 5);
+  const targetInReach = standing.some((p) => tokenDistFt(scene, token, p) <= reach + 0.01);
+  const adjacent = standing.some((p) => tokenDistFt(scene, token, p) <= 5.01);
+  for (const item of listOf(actor.items)) {
+    for (const a of listOf(item.system?.activities)) {
+      if (!["action", "bonus"].includes(a.activation?.type)) continue;
+      const st = listOf(a.effects).flatMap((ref) => [...((ref?.effect ?? item.effects?.get?.(ref?._id ?? ref?.id))?.statuses ?? [])]);
+      const kind = V111.utilityKind({ name: `${item.name} ${a.name ?? ""}`, identifier: item.system?.identifier ?? "", description: item.system?.description?.value ?? "", statuses: st });
+      if (!kind) continue;
+      const cost = aiActions?.costOf(actor, item, a);
+      if (cost?.unavailable) continue;
+      if (kind === "disengage" && a.activation?.type === "bonus" && adjacent && primary.mode === "ranged") {
+        await token.setFlag(MOD, "disengagedTurn", turnKey(combat)).catch(() => {});
+        await addEvent({ type: "ai-utility", npc: token.name, kind, item: item.name, note: "acción adicional: no provoca AO este turno" });
+        await tell(`<p><i>${esc(token.name)} se retira (${esc(item.name)}).</i></p>`);
+        continue;
+      }
+      if (!V111.shouldUseUtility({ int, hpPct, targetInReach, kind, alreadyInvisible: isInvisible(token) }) || a.activation?.type !== "action") continue;
+      if (kind !== "invisibility") continue;
+      if (cost) await aiActions.payCost(actor, { cost, item, activity: a }, 0).catch(() => {});
+      const made = combatApi?.activityEffects ? await combatApi.activityEffects(a, actor, { why: `${token.name}: ${item.name}` }).catch(() => []) : [];
+      if (!actor.statuses?.has?.("invisible")) await actor.toggleStatusEffect("invisible", { active: true }).catch(() => {});
+      await addEvent({ type: "ai-utility", npc: token.name, kind, item: item.name, hpPct, targetInReach, effects: made });
+      await tell(`<p><i>${esc(token.name)} usa ${esc(item.name)} y se vuelve invisible.</i></p>`);
+      return "invisible";
+    }
+  }
+  return null;
+}
+
 /** Punto 4: turno de huida. Se aleja de los PJ (o hacia un aliado); si al final nadie lo ve, sale del combate. */
 async function fleeTurn({ scene, combat, cbt, token, grid, speedFt, blockers, walls, start, standing, why, tell }) {
   const pcCells = standing.map((p) => footprint(p, grid));
@@ -3377,9 +3652,11 @@ async function fleeTurn({ scene, combat, cbt, token, grid, speedFt, blockers, wa
   const best = pickFleeCell(opts, cur);
   if (!best) { await addEvent({ type: "ai-flee-blocked", npc: token.name, why, note: "no hay sitio mejor: sigue luchando" }); return null; }
   const moved = await moveWithOa(scene, token, best.path.cells, grid, { combat, occ: blockers, noOa: !!aiActions?.hasBonusDisengage(token.actor) }); // Huida ágil y similares: se retira sin provocar
-  await addEvent({ type: "ai-flee", npc: token.name, why, from: cellXY(start), to: cellXY(best), ft: best.costFt, minPcFt: best.minPcFt, seenByPc: best.seenByPc, ok: moved.ok });
-  await tell(`<p><i>${esc(token.name)} huye.</i></p>`);
+  // v1.1.1 (punto 10): seenByPcWalls = solo muros hasta la casilla elegida; seenNow = visión real (luz y sentidos), que es
+  // la que decide si sale del combate.
   const seenNow = standing.some((p) => canSee(scene, p, game.scenes.get(scene.id)?.tokens.get(token.id) ?? token).seen);
+  await addEvent({ type: "ai-flee", npc: token.name, why, from: cellXY(start), to: cellXY(best), ft: best.costFt, minPcFt: best.minPcFt, seenByPcWalls: best.seenByPc, seenNow, ok: moved.ok });
+  await tell(`<p><i>${esc(token.name)} huye.</i></p>`);
   if (!seenNow) await fledOut(combat, cbt, token, why);
   return "huye";
 }
@@ -4494,6 +4771,8 @@ async function onPcRollMessage(msg) {
       const advMode = roll.hasAdvantage || am === 1 ? "ventaja" : roll.hasDisadvantage || am === -1 ? "desventaja" : "normal";
       await addEvent({ type: "pc-attack", pc: actor.name, target: t.name, total: roll.total, ac, hit, crit: !!roll.isCritical, autoCrit, advMode, expected: cm?.advMode ?? null, conditions: cm?.why ?? [], formula: roll.formula });
     }
+    // v1.1.1 (punto 1): ataques contra objetivos marcados (se gastan las marcas y caducan las duraciones isAttacked).
+    if (v111 && aTok) for (const r of resolved) await v111.onAttackResolved({ attacker: aTok, target: r.token, hit: r.hit }).catch(() => {});
     // v0.7.0: maestrías de arma (Derribar, Debilitar, Hostigar, Ralentizar, Empujar, Rozar…) y fin de Hostigar.
     if (combatApi && aTok) {
       const activity = await fromUuid(d.activity?.uuid ?? "").catch(() => null);
@@ -4759,37 +5038,53 @@ async function oaAgainstPc(doc, from, options) {
  */
 async function moveWithOa(scene, token, cells, g, ctx = {}) {
   const combat = ctx.combat;
-  if (!S1("oaPcToNpc", true) || !combat || cells.length < 2 || ctx.noOa) return moveWithRetry(scene, token, cells, g, ctx);
-  const pcs = scene.tokens.filter((t) => isPC(t) && combat.combatants.some((c) => c.tokenId === t.id) && canReact(t) && reactionFree(combat, t.id) && !t.hidden);
-  let best = null;
-  for (const pc of pcs) {
-    const pf = footprint(pc, g);
-    const i = oaExitIndex(cells, (cell) => distToCells(cell, pf, g), pcReachFt(pc));
-    if (i >= 0 && (!best || i < best.i)) best = { pc, i };
+  // v1.1.1: un hostil que usó Retirarse (acción de utilidad, punto 27) no provoca en este turno.
+  if (!S1("oaPcToNpc", true) || !combat || cells.length < 2 || ctx.noOa || token.getFlag?.(MOD, "disengagedTurn") === turnKey(combat)) return moveWithRetry(scene, token, cells, g, ctx);
+  // v1.1.1 (punto 6, logs D y F): se pregunta a TODOS los PJ de cuyo alcance sale, no solo al primero. El camino se recorre
+  // por tramos: en cada punto de salida se para y se pregunta a los PJ que salen ahí, en paralelo y con un solo plazo.
+  const asked = new Set();
+  let rest = cells;
+  let lastMove = { ok: true, via: "oportunidad", ms: 0 };
+  for (let guard = 0; guard < 8; guard++) {
+    const pcs = scene.tokens.filter((t) => isPC(t) && !asked.has(t.id) && combat.combatants.some((c) => c.tokenId === t.id) && canReact(t) && reactionFree(combat, t.id) && !t.hidden);
+    const exits = pcs.map((pc) => ({ pcId: pc.id, i: oaExitIndex(rest, (cell) => distToCells(cell, footprint(pc, g), g), pcReachFt(pc)) }));
+    const groups = V111.oaExitGroups(exits);
+    if (!groups.length || !combatApi?.prompts) return rest.length < 2 ? lastMove : moveWithRetry(scene, token, rest, g, ctx);
+    const grp = groups[0];
+    // Hasta la última casilla dentro del alcance.
+    if (grp.i > 0) {
+      lastMove = await moveWithRetry(scene, token, rest.slice(0, grp.i + 1), g, ctx);
+      if (!lastMove.ok) return lastMove;
+    }
+    const sec = Math.max(5, Number(S1("oaPromptSec", 30)) || 30);
+    extendAiDeadline(combat.id, (sec + 30) * 1000);
+    const answers = await Promise.all(grp.pcIds.map(async (id) => {
+      const pc = scene.tokens.get(id);
+      asked.add(id);
+      const user = ownerOf(pc.actor);
+      const weapons = listOf(pc.actor?.items).filter((it) => it.type === "weapon" && it.system?.equipped && listOf(it.system?.activities).some((a) => a.type === "attack" && (a.attack?.type?.value ?? "melee") === "melee"));
+      const buttons = [...(weapons.length ? weapons.slice(0, 3).map((w) => ({ id: `atacar:${w.id}`, label: `Atacar con ${w.name}` })) : [{ id: "atacar", label: "Atacar" }]), { id: "no", label: "No" }];
+      const ans = user ? await combatApi.prompts.ask({ userId: user.id, kind: "oa", title: "Ataque de oportunidad", timeoutMs: sec * 1000,
+        html: `<p><b>${esc(token.name)}</b> sale de tu alcance (${esc(pc.name)}).</p><p>¿Gastas tu reacción en un ataque de oportunidad? El ataque se hace solo con el arma que elijas.</p>`,
+        buttons, data: { targetUuid: token.uuid, pcUuid: pc.actor.uuid } }) : { answered: false };
+      const attack = !!ans.answered && String(ans.button ?? "").startsWith("atacar");
+      let res = null;
+      const t0 = Date.now();
+      if (attack) {
+        spendReaction(combat, pc.id);
+        // v1.1.1 (puntos 2 y 9): el cliente del jugador lanza el ataque y responde con el resultado; se espera a ese
+        // resultado (no a que cambien los PG), con 20 s como red de seguridad.
+        res = await combatApi.waitOaResult?.(ans.id, 20000) ?? null;
+      }
+      await addEvent({ type: "pc-oa-ask", pc: pc.name, npc: token.name, user: user?.name ?? null, answered: !!ans.answered, button: ans.button ?? null, ms: ans.ms ?? 0,
+        waitMs: attack ? Date.now() - t0 : 0, result: res ? { hit: res.hit ?? null, total: res.total ?? null, error: res.error ?? null, timeout: !!res.timeout } : null, group: grp.pcIds.length });
+      if (attack && res && !res.timeout) await addEvent({ type: "pc-oa-attack", pc: pc.name, npc: token.name, item: res.item ?? null, total: res.total ?? null, hit: res.hit ?? null, error: res.error ?? null, ms: Date.now() - t0 });
+      return attack;
+    }));
+    if (answers.some(Boolean) && !isAlive(token)) return { ok: true, via: "derribado en la oportunidad", ms: 0 };
+    rest = rest.slice(grp.i);
+    if (rest.length < 2) return lastMove;
   }
-  if (!best || !combatApi?.prompts) return moveWithRetry(scene, token, cells, g, ctx);
-  // Hasta la última casilla dentro del alcance.
-  if (best.i > 0) {
-    const r = await moveWithRetry(scene, token, cells.slice(0, best.i + 1), g, ctx);
-    if (!r.ok) return r;
-  }
-  const user = ownerOf(best.pc.actor);
-  const sec = Math.max(5, Number(S1("oaPromptSec", 30)) || 30);
-  extendAiDeadline(combat.id, (sec + 25) * 1000);
-  const hp0 = hpOf(token).value;
-  const ans = user ? await combatApi.prompts.ask({ userId: user.id, kind: "oa", title: "Ataque de oportunidad", timeoutMs: sec * 1000,
-    html: `<p><b>${esc(token.name)}</b> sale de tu alcance (${esc(best.pc.name)}).</p><p>¿Gastas tu reacción en un ataque de oportunidad? Si atacas, marca al objetivo y usa tu arma cuerpo a cuerpo.</p>`,
-    buttons: [{ id: "atacar", label: "Atacar" }, { id: "no", label: "No" }], data: { targetUuid: token.uuid, pcUuid: best.pc.actor.uuid } }) : { answered: false };
-  await addEvent({ type: "pc-oa-ask", pc: best.pc.name, npc: token.name, user: user?.name ?? null, answered: !!ans.answered, button: ans.button ?? null, ms: ans.ms ?? 0 });
-  if (ans.answered && ans.button === "atacar") {
-    spendReaction(combat, best.pc.id);
-    // Se espera a que el ataque del jugador se resuelva (cambio de PG del hostil) o 20 s.
-    const t0 = Date.now();
-    while (Date.now() - t0 < 20000 && hpOf(token).value === hp0 && stillMyTurnAny(combat)) await new Promise((r) => setTimeout(r, 400));
-    if (!isAlive(token)) return { ok: true, via: "derribado en la oportunidad", ms: Date.now() - t0 };
-  }
-  const rest = cells.slice(best.i);
-  if (rest.length < 2) return { ok: true, via: "oportunidad", ms: 0 };
   return moveWithRetry(scene, token, rest, g, ctx);
 }
 const stillMyTurnAny = (combat) => !!game.combats.get(combat.id) && !combatClosing(combat);
@@ -4963,7 +5258,7 @@ async function syncUnconscious(actor) {
     await actor.unsetFlag(MOD, "autoUnconscious");
     // v0.6.0.6 (decisión 17/10): se levanta solo (se quita Derribado) y gasta la mitad de su velocidad.
     let stood = false;
-    if (actor.statuses?.has?.("prone")) { await actor.toggleStatusEffect("prone", { active: false }); stood = true; }
+    if (actor.statuses?.has?.("prone")) { if (v111) await v111.removeStatus(actor, "prone"); else await actor.toggleStatusEffect("prone", { active: false }); stood = true; } // v1.1.1 (punto 19)
     const walk = Number(actor.system?.attributes?.movement?.walk) || 30;
     const scene = tokensOfActor(actor)[0]?.parent ?? null;
     await say(scene, `<p><b>${actor.name}</b> recupera la consciencia${stood ? " y se levanta" : ""}: ${stood ? `levantarse le cuesta la mitad de su velocidad (${Math.floor(walk / 2)} ft) en este turno` : "ya puede actuar"}.</p>`);
@@ -6151,6 +6446,7 @@ const ext = { instanceSceneOf: null };
 let combatApi = null;
 // v1.1.0: conjuros y rasgos de los hostiles (scripts/ai/). Se crea en "init".
 let aiActions = null;
+let v111 = null; // v1.1.1
 
 /** v0.7.0: empuja un token N casillas alejándolo del atacante (maestría Empujar), sin cruzar muros ni criaturas. */
 async function pushToken(scene, fromTok, tok, cells = 2) {
@@ -6213,7 +6509,8 @@ const combatCtx = {
   isDead: (a) => isDeadActor(a), get SAVE_AUTOFAIL() { return SAVE_AUTOFAIL_STR_DEX; },
   onPcDamaged: (...a) => onPcDamaged(...a), markPcDead: (...a) => markPcDead(...a), markDefeated: (t) => markDefeated(t),
   checkCombatEnd: (c, via) => checkCombatEnd(c, via), turnKey: (c) => turnKey(c), extendAiDeadline: (id, ms) => extendAiDeadline(id, ms),
-  pushToken: (...a) => pushToken(...a), net: () => ext.net
+  pushToken: (...a) => pushToken(...a), net: () => ext.net,
+  v111: () => v111, tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), coverOf: (sc, a, t) => coverOf(sc, a, t), tokensOfActor: (a) => tokensOfActor(a) // v1.1.1
 };
 
 /** Encuentros de una instancia: repuebla si procede (como al activar una escena) y sortea con nivel, tamaño y dificultad forzados. */
@@ -6222,9 +6519,33 @@ const combatCtx = {
 async function startInstanceEncounters(scene, { level, size, difficultyOffset = 0, reason = "instancia" } = {}) {
   requireExecutor();
   if (!encounterRegions(scene).length) return { skipped: "sin regiones de encuentro" };
+  // v1.1.1 (punto 25): en Aprendiz (−2), tope de CR por criatura (nivel − 1; −2 en SOLO; mínimo 1/4).
+  const crCap = difficultyOffset <= -2 ? V111.apprenticeCrCap(level, size) : null;
   const populate = await populateScene(scene, { reason, levels: [level, level], difficultyOffset });
-  const summary = await startEncounters(scene, { force: true, level, size, difficultyOffset, reason });
-  return { ...summary, populate };
+  const summary = await startEncounters(scene, { force: true, level, size, difficultyOffset, reason, ...(crCap !== null ? { crCap } : {}) });
+  return { ...summary, populate, ...(crCap !== null ? { crCap } : {}) };
+}
+
+/**
+ * v1.1.1 (punto 25.5, 1.0.1 #5): el grupo pierde miembros → se recalculan las regiones que nadie ha tocado todavía (sin
+ * combate, sin criaturas heridas, muertas o que hayan actuado) con el nuevo tamaño del grupo.
+ */
+async function recalcUntouchedRegions(scene, { level, size, difficultyOffset = 0, reason = "grupo más pequeño" } = {}) {
+  requireExecutor();
+  const touched = new Set();
+  for (const t of scene.tokens) {
+    const reg = t.getFlag(MOD, "encounter");
+    if (!reg || isPC(t) || t.getFlag(MOD, "ignore")) continue;
+    const hp = hpOf(t);
+    const inCombat = game.combats.some((c) => c.combatants.some((x) => x.tokenId === t.id));
+    if (inCombat || !isAlive(t) || (hp.max && hp.value < hp.max) || (Number(t.getFlag(MOD, "turnsTaken")) || 0) > 0) touched.add(reg);
+  }
+  const regions = encounterRegions(scene).map((r) => r.region.name).filter((n) => !touched.has(n));
+  if (!regions.length) { await addEvent({ type: "encounter-recalc", scene: scene.name, size, regions: [], note: "todas las regiones ya están tocadas" }); return { regions: [] }; }
+  const crCap = difficultyOffset <= -2 ? V111.apprenticeCrCap(level, size) : null;
+  const summary = await startEncounters(scene, { force: true, level, size, difficultyOffset, reason, regions, ...(crCap !== null ? { crCap } : {}) });
+  await addEvent({ type: "encounter-recalc", scene: scene.name, size, regions, touched: [...touched] });
+  return summary;
 }
 
 const core = {
@@ -6233,6 +6554,7 @@ const core = {
   encounterRegions, parseEncounterRegion, pointInRegion, tokenInRegion, styleKey, freeCellsInRegion, occupiedCells, gridOf,
   MAP_TYPES, MAP_STYLES, resetLog: reset, exportLog, populateScene, onPcDamaged,
   startInstanceEncounters, crToXp, DIFF_LABELS, mapWarnings,
+  recalcUntouchedRegions, SELECTOR: V111.SELECTOR, selectorOf: V111.selectorOf, validSelector: V111.validSelector, coverageMatrix: (sc) => coverageMatrix(sc), // v1.1.1
   llmWarmup: (why) => llmWarmup(why), flushEvents: () => flushEvents(), // v1.0.1
   arrivalWarning: (actor) => arrivalWarning(actor) // v1.1.0
 };
@@ -6275,8 +6597,20 @@ async function npcHpLoss(actor) {
 }
 
 /** v1.1.0 (punto 23): aviso al entrar si el PJ llega sin velocidad o con un efecto que la reduce. */
+/** v1.1.1 (punto 30.6): rasgos defensivos y sentidos del PJ al entrar (para revisar fichas mal importadas). */
+function defensesText(actor) {
+  if (!actor) return "";
+  const tr = actor.system?.traits ?? {};
+  const val = (x) => [...(x?.value ?? [])];
+  const DMG = { acid: "ácido", bludgeoning: "contundente", cold: "frío", fire: "fuego", force: "fuerza", lightning: "relámpago", necrotic: "necrótico", piercing: "perforante", poison: "veneno", psychic: "psíquico", radiant: "radiante", slashing: "cortante", thunder: "trueno" };
+  return V111.defensesSummary({ di: val(tr.di), dr: val(tr.dr), dv: val(tr.dv), ci: val(tr.ci).map((c) => STATUS_ES[c] ?? c), ciCustom: tr.ci?.custom ?? "", senses: actorSenses(actor) }, DMG);
+}
+
 function arrivalWarning(actor) {
-  if (!actor || !combatApi?.speedBreakdown) return null;
+  if (!actor) return null;
+  const def = defensesText(actor);
+  if (def) addEvent({ type: "pc-defenses", pc: actor.name, text: def });
+  if (!combatApi?.speedBreakdown) return null;
   const sb = combatApi.speedBreakdown(actor);
   const reduced = sb.base && sb.now < sb.base;
   if (!reduced && !(sb.now <= 0)) return null;
@@ -6398,8 +6732,15 @@ Hooks.once("init", () => {
   aiActions = initAiActions({
     MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), hpOf: (t) => hpOf(t), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t),
     markDefeated: (t) => markDefeated(t), onPcDamaged: (...a) => onPcDamaged(...a), combatApi: () => combatApi,
-    avgDamage: (a, o) => avgDamage(a, o), checkEndFor: (t) => (t?.actor ? checkEndForActor(t.actor, "conjuro") : null)
+    avgDamage: (a, o) => avgDamage(a, o), checkEndFor: (t) => (t?.actor ? checkEndForActor(t.actor, "conjuro") : null),
+    v111: () => v111 // v1.1.1
   });
+  // v1.1.1: estados, inmunidades, marcas de ventaja, caducidad, registro de los PJ, agarre, rasgos al morir…
+  v111 = initV111({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), hpOf: (t) => hpOf(t), isAlive: (t) => isAlive(t),
+    tokensOfActor: (a) => tokensOfActor(a), isExecutor: () => state.executor, net: () => ext.net, combatApi: () => combatApi, aiActions: () => aiActions,
+    tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b),
+    combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
+  v111.executorHooks();
   game.settings.registerMenu(MOD, "llmMenu", {
     name: "Backends LLM", label: "Configurar", icon: "fas fa-robot", restricted: true, type: LlmConfigApp,
     hint: "Nombre, tipo (openai_compat / gemini), URL, modelo y API key. Se guardan solo en este navegador: configúralos en el de GM-Servidor."
@@ -6415,6 +6756,10 @@ Hooks.once("init", () => {
   reg("encounterRegionPrefix", { name: "Prefijo de las regiones de encuentro", config: true, type: String, default: "Encuentro-" });
   reg("soloMaxDifficulty", { name: "Dificultad máxima de las regiones en SOLO", hint: "Con un solo PJ, ninguna región pasa de esta dificultad (jefe incluido). Por defecto, sin tope (como en la 1.0.2).", config: true, type: Number, default: 3,
     choices: { 3: "Sin tope", 2: "Difícil", 1: "Moderada" } });
+  // v1.1.1
+  reg("npcUtility", { name: "Acciones de utilidad de los hostiles", hint: "Invisibilidad (con Inteligencia 6 o más, sin objetivo a su alcance o con la mitad de los PG o menos) y Retirarse como acción adicional (los tiradores pegados a un PJ). Por las actividades de la ficha.", config: true, type: Boolean, default: true });
+  reg("partyBudgetFactors", { name: "Factor de presupuesto por tamaño del grupo", hint: "Opcional. Factores para 1, 2, 3, 4 y 5 PJ separados por comas (p. ej. 1,1,1,0.9,0.85). Vacío o 1 = sin cambios.", config: true, type: String, default: "1,1,1,1,1" });
+  reg("maxCreaturesPerEncounter", { name: "Máximo de criaturas por encuentro", hint: "Opcional. 0 = sin tope. Si la selección pasa de este número, se quedan las de más XP.", config: true, type: Number, default: 0, range: { min: 0, max: 20, step: 1 } });
   reg("bossRegionPrefix", { name: "Prefijo de las regiones de jefe", hint: "Jefe-<ID>-<tipo 1–5>: encuentro Muy difícil con un jefe (el fijo de la región o el mejor que cabe, con acciones legendarias si las hay) y escoltas. El jefe no huye.", config: true, type: String, default: "Jefe-" });
   reg("encounterMinFill", {
     name: "Llenado mínimo del presupuesto", hint: "La selección aleatoria debe alcanzar al menos esta fracción de la mejor combinación posible (más bajo = más variedad).",
@@ -6509,11 +6854,13 @@ Hooks.once("ready", () => {
     report, exportLog, reset, check, watch, canSee, plan, npc, enc, llm, flushLog: () => flushEvents(),
     buildScene, setup, place, torch, door: setDoor, invisible: setInvisible, sense: setSense, next: nextTurn, SETUPS,
     combat: combatApi?.api ?? null, // v0.7.0
+    coverage: (sc) => coverageMatrix(sc), // v1.1.1 (punto 25.6)
     // v1.0.0: repetir la migración desde mazmorra-poc-vision (force = true copia aunque ya haya valores nuevos)
     migrate: (force = false) => migrateWorld(MOD, { force })
   };
   // v0.7.0: hooks del cliente del combate (economía de acciones, crítico del daño extra, maestrías con Midi).
   combatApi?.clientInit(ext.net);
+  v111?.clientInit(ext.net); // v1.1.1
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
   if (game.user.isGM) Object.assign(globalThis, { poc: game.modules.get(MOD).api, npc, enc, llm });
   refreshExecutor(true);
