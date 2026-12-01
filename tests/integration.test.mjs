@@ -766,7 +766,9 @@ await t("V102-8 PG de un PJ en la mazmorra: evento pc-hp con antes, después y q
 await t("V102-9 informe: versiones del módulo y de Midi", async () => {
   midiSetup(async () => undefined);
   const v = M.moduleVersions();
-  assert.equal(v[MOD], "1.1.0");
+  // La versión sale de VERSION en scripts/main.mjs (la misma que comprueba tools/stamp-manifest.mjs).
+  const mainSrc = (await import("node:fs")).readFileSync(new URL("../scripts/main.mjs", import.meta.url), "utf8");
+  assert.equal(v[MOD], mainSrc.match(/const VERSION = "([^"]+)"/)[1]);
   assert.equal(v["midi-qol"], "14.7.1");
   assert.equal(M.report().modulos["midi-qol"], "14.7.1");
   delete globalThis.MidiQOL; game.modules.delete("midi-qol");
