@@ -151,6 +151,15 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   desactivado en el módulo o la pestaña de GM-Auto está oculta), cada jugador recibe un aviso con los límites y decide si
   entra. Quien no entra (o no responde en 45 s) sale de la sala sin gastar la partida. Si el creador no entra, la sala
   sigue abierta.
+- **Esconderse (Sigilo, 1.1.3):** tira **Sigilo** desde la ficha. Con 15 o más y si ningún hostil te ve, quedas
+  *Escondido* (tu siguiente ataque tiene ventaja y la IA no te elige hasta encontrarte con su Percepción pasiva). Si te
+  ven o sacas menos de 15, te llega un mensaje privado con el motivo. Para esconderte tienes que salir de su vista
+  (detrás de un muro, en la oscuridad si no ve en ella, o con cobertura).
+- **Armadura adamantina (1.1.3):** con ella equipada, cualquier crítico contra ti es un impacto normal (también el
+  crítico automático contra Paralizado o Inconsciente). El aviso de defensas al entrar lo dice.
+- **Criaturas que se adhieren (Estirge, 1.1.3):** al impactarte se adhieren y, al empezar cada uno de sus turnos, te
+  drenan (sin volver a atacar). Se sueltan si caes o si la sueltas tú (o un PJ a 5 ft) con la macro **Mazmorra: soltar
+  criatura adherida** (gasta tu acción). Mientras está adherida, viaja contigo.
 - Tu turno tiene un límite (por defecto 180 s, con aviso a los 120 s). Si se agota, pasa al siguiente.
 - Algunos encuentros tienen un **jefe**, que se anuncia al empezar. Derrotarlo no completa la mazmorra.
 

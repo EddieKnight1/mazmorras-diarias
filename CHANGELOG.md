@@ -2,6 +2,66 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.3] - 2026-12-02
+
+Backlog 1.1.3: logs J y K del 02/12 (Laker, Aren y Yago con dnd5e 6.1.2 y Midi-QOL 14.7.1), JSON de las dagas de Yago y
+de la Estirge, y el banco sintético de la 1.1.2 (S11, S23). Reglas puras en `rules/v113.mjs` (Node); hooks y escrituras
+en `combat/v113.mjs`.
+
+### Fixed
+- **Sigilo sin efecto (9).** dnd5e 6 guarda la tirada de habilidad como mensaje de tipo `check` con `system.skill`; el
+  módulo solo reconocía `flags.dnd5e.roll.skillId` (dnd5e 5.3.3) y salía en silencio: el pícaro tiraba Sigilo desde la
+  ficha y no pasaba nada (log K: ni un evento de sigilo). Se reconocen las dos formas (`rollKindOf`); el token se busca
+  en la escena vigilada del actor si el orador no lo trae; `pc-check` para cada prueba de un PJ y `stealth-hide` con el
+  motivo en todos los casos. El aviso "no puede esconderse" explica cómo salir de la vista.
+- **Ataques con daga que impactaban sin daño (6).** Al cambiar de modo de ataque (p. ej. el ataque principal tras un
+  ataque de Nick en mano torpe), el módulo hacía `item.updateSource()` en el arma: dnd5e recreaba las actividades sin la
+  preparación final (competencia, modificador) y Midi cerraba el uso sin tirar daño. Ahora el modo va en la configuración
+  del uso (`usage.attackMode`, `workflowOptions.attackMode`) y de la tirada; solo las arrojadizas a distancia tocan el
+  objeto, y se vuelve a preparar. El modo se decide después de la economía (el ataque de Nick sale en mano torpe desde
+  el uso). `pc-attack` registra `attackMode` y el objeto.
+- **Guiding Bolt (10):** la ventaja caducaba al empezar el siguiente turno del lanzador (duración de 1 ronda del efecto
+  importado). Si la marca dice cuándo acaba, manda la marca.
+- **"Derribado" sin estado (7b):** el efecto estándar de un estado que el actor ya tiene (el de dnd5e tras el *Prone* de
+  la actividad del Mastín) ya no se crea; antes quedaba sin el estado y con sus cambios activos.
+- **Midi sin escena en pantalla (7c):** con el ejecutor sin ninguna escena abierta, Midi fallaba ("reading 'id'"); ahora
+  se usa el plan B directamente (`midi-skip-no-canvas`).
+- **`pc-heal` "15 → 15" (2):** el cliente envía los PG que ve al tirar y el ejecutor usa el menor.
+- **Registro del LLM (1):** `Authorization: Bearer <token>` ocultaba la palabra y dejaba el token; ahora se oculta el
+  valor entero, también `Basic`, `Bearer` suelto y cadenas con forma de JWT.
+- Lecturas de `flags.dnd5e.roll` (fin del Escondido y del Invisible al atacar, crítico del daño extra, daño de los PJ
+  por mensaje) con las dos formas de mensaje (11).
+
+### Added
+- **Armadura adamantina (4):** los críticos contra el portador son impactos normales (también el automático contra
+  Paralizado/Inconsciente). Reconocimiento: efecto de Midi sin críticos → propiedad `ada` o identificador
+  `adamantine-armor…` de la armadura equipada → texto de la regla. Con Midi en `AttackRollComplete` (antes del daño),
+  sin Midi en el daño del PJ y en el plan B de la IA. Eventos `crit-cancelled`, `ai-attack.critCancelled`; `pc-defenses`
+  lo dice.
+- **Criaturas que se adhieren (7a, Estirge):** por los datos (actividad de daño con activación *inicio de turno*) y el
+  texto (original de Babele). Al impactar se adhiere (`ai-attach`); al empezar su turno drena con esa actividad y no
+  ataca (`ai-attach-drain`); viaja con su objetivo; se suelta si el objetivo cae o con la macro **Mazmorra: soltar
+  criatura adherida** (acción del PJ, `pc-detach`, `ai-detach`).
+- `ai-attack` con Midi registra `midiApplied` (daño que Midi dice haber aplicado) y `damageParts` (7a: log K, raw 8 y el
+  PJ perdió 9).
+
+### Sin cambio (revisado)
+- **El druida ataca con ventaja (5):** correcto. A 79 ft en la oscuridad, la visión en la oscuridad de 60 ft de Laker no
+  llega; el druida lo ve por la luz que lleva Laker.
+- **Suerte del mediano (8):** la aplica dnd5e (`1d20r1=1`); repetir un 1 nunca empeora, no hace falta preguntar.
+
+### Cómo se valida en el log
+| Punto | Evento | Qué esperar |
+|---|---|---|
+| 2 | `pc-heal` | `antes < después` cuando hubo curación |
+| 4 | `ai-attack`, `crit-cancelled`, `pc-defenses` | 20 natural contra el portador: `crit: false`, `critCancelled` con la armadura |
+| 6 | `pc-attack` | `attackMode` `oneHanded` en el principal y `offhand` en el de Nick; todos los impactos con `pc-damage` |
+| 7a | `ai-attach`, `ai-attach-drain`, `ai-detach`, `pc-detach` | adhesión al impactar; drenaje al empezar su turno |
+| 7b | `status-dedup` | "efecto estándar del estado: no se crea" |
+| 7c | `midi-skip-no-canvas` | en vez de `midi-fallback` con "reading 'id'" |
+| 9 | `pc-check`, `stealth-hide` | cada tirada de Sigilo deja `stealth-hide` (ok o motivo) |
+| 10 | `edge-mark`, `pc-attack` | el siguiente ataque del lanzador con `advMode: ventaja` |
+
 ## [1.1.2] - 2026-12-02
 
 Backlog 1.1.2 completo (28 puntos): consola F12 y logs G, H e I. Reconocimiento con el orden de la fundación §4 (datos →

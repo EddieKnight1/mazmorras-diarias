@@ -94,12 +94,14 @@ import { initV112 } from "./combat/v112.mjs"; // v1.1.2
 import { midiStatus } from "./combat/midi.mjs"; // v1.1.2 (punto 20)
 import * as V111 from "./rules/v111.mjs"; // v1.1.1
 import * as V112 from "./rules/v112.mjs"; // v1.1.2
+import * as V113 from "./rules/v113.mjs"; // v1.1.3
+import { initV113 } from "./combat/v113.mjs"; // v1.1.3
 import { registerMigrationSetting, migrateClientSettings, migrateWorld, legacyActiveWarning, OLD_ID } from "./migrate.mjs";
 import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFormula, pushSteps, untiePlan, bestSpeed, letterOf, pcTiePlan, openAiBody, rejectsReasoningParam, rejectsJsonFormat, repairJson, llmConfigWarnings, llmErrorHint, looksLikeXpAward } from "./combat/pure.mjs";
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.2";
+const VERSION = "1.1.3";
 
 const state = {
   startedAt: Date.now(),
@@ -2190,6 +2192,8 @@ function conditionMods(scene, attacker, target, distFt = null) {
     }
     for (const s of ADV_AGAINST) if (T(s)) { out.advantage = true; out.why.push(`${target.name} ${STATUS_ES[s]}`); }
     if (near && AUTO_CRIT_5FT.some(T)) out.autoCrit = true;
+    // v1.1.3 (backlog 1.1.3 #4): Armadura adamantina (o efecto sin críticos): tampoco hay crítico automático.
+    if (out.autoCrit) { const imm = v113?.critImmunityOf(target.actor); if (imm) { out.autoCrit = false; out.critImmune = imm; } }
     // v0.5.1: apretándose (espacio de un tamaño menor).
     if (isSqueezing(attacker)) { out.disadvantage = true; out.why.push(`${attacker.name} apretándose`); }
     if (isSqueezing(target)) { out.advantage = true; out.why.push(`${target.name} apretándose`); }
@@ -2581,6 +2585,11 @@ async function npcTurn(combat, cbt, key) {
   }
   // v0.5.0: mientras su combatiente esté oculto (hostil de la región que aún no ha visto ningún PJ), nada en el chat.
   const tell = (html) => (cbt.hidden ? Promise.resolve() : say(scene, html));
+  // v1.1.3 (backlog 1.1.3 #7a): criatura adherida (Estirge): al empezar su turno drena a su objetivo y no hace nada más.
+  {
+    const att = await v113?.attachedTurn({ scene, token, tell }).catch((err) => { addEvent({ type: "error", where: "v113-attached-turn", msg: err.message }); return null; });
+    if (att) return att;
+  }
 
   // v0.5.0: derribado → se levanta gastando la mitad de su velocidad (sin velocidad no puede levantarse).
   let standCost = 0;
@@ -2912,18 +2921,29 @@ async function whisperOwners(actor, html) {
   return ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: html, whisper: ids });
 }
 
-// Tirada de Sigilo de un jugador (mensaje de dnd5e: flags.dnd5e.roll = { type: "skill", skillId: "ste" }).
+// Tirada de Sigilo de un jugador.
+// v1.1.3 (backlog 1.1.3 #9, log K): dnd5e 6.x ya no pone flags.dnd5e.roll = { type: "skill", skillId: "ste" } (forma de la
+// 5.3.3, con la que se probó en la PoC 5): el mensaje es de tipo "check" con system.skill. La condición antigua no se
+// cumplía nunca y la función salía EN SILENCIO: el pícaro tiraba Sigilo desde la ficha y no pasaba nada. Ahora se
+// reconocen las dos formas (V113.rollKindOf) y, si es Sigilo pero no se puede procesar, queda en el registro el motivo.
 async function onStealthRoll(msg) {
-  const d = msg.flags?.dnd5e?.roll ?? {};
-  if (d.type !== "skill" || d.skillId !== "ste") return;
+  const kind = V113.rollKindOf(msg);
+  if (kind.type !== "check") return;
   const actor = msg.speakerActor ?? ChatMessage.getSpeakerActor?.(msg.speaker) ?? game.actors.get(msg.speaker?.actor);
   if (!actor || actor.type !== "character" || !actor.hasPlayerOwner) return;
   const sp = msg.speaker ?? {};
-  const scene = game.scenes.get(sp.scene) ?? canvas?.scene;
-  const token = scene?.tokens.get(sp.token) ?? scene?.tokens.find((t) => t.actor?.id === actor.id);
-  if (!token || !scene.getFlag(MOD, "watch")) return;
+  // El token: el del orador; si no, el del actor en una escena vigilada (no la que esté mirando el ejecutor).
+  let scene = game.scenes.get(sp.scene) ?? null;
+  let token = scene?.tokens.get(sp.token) ?? scene?.tokens.find((t) => t.actor?.id === actor.id) ?? null;
+  if (!token || !scene?.getFlag(MOD, "watch")) {
+    scene = watchedScenes().find((s) => s.tokens.some((t) => t.actor?.id === actor.id)) ?? null;
+    token = scene?.tokens.find((t) => t.actor?.id === actor.id) ?? null;
+  }
+  if (!token || !scene) return;
   const total = Number(msg.rolls?.[0]?.total);
-  if (!Number.isFinite(total)) return;
+  await addEvent({ type: "pc-check", pc: token.name, skill: kind.skill, ability: kind.ability, tool: kind.tool, total: Number.isFinite(total) ? total : null, format: kind.format });
+  if (String(kind.skill ?? "").toLowerCase() !== "ste") return;
+  if (!Number.isFinite(total)) { await addEvent({ type: "stealth-hide", pc: token.name, ok: false, total: null, why: "tirada sin total" }); return; }
   if (total < STEALTH_DC) {
     await addEvent({ type: "stealth-hide", pc: token.name, ok: false, total, why: `tirada ${total} < ${STEALTH_DC}` });
     await whisperOwners(actor, `<p><i>${token.name} no consigue esconderse (Sigilo ${total} &lt; ${STEALTH_DC}).</i></p>`);
@@ -2932,7 +2952,7 @@ async function onStealthRoll(msg) {
   const watchers = scene.tokens.filter((h) => isHostileCandidate(h) && canSee(scene, h, token, { ignoreStealth: true }).seen);
   if (watchers.length) {
     await addEvent({ type: "stealth-hide", pc: token.name, ok: false, total, why: `lo ve ${watchers.map((h) => h.name).join(", ")}` });
-    await whisperOwners(actor, `<p><i>${token.name} no puede esconderse: lo ve ${watchers.map((h) => h.name).join(", ")}.</i></p>`);
+    await whisperOwners(actor, `<p><i>${token.name} no puede esconderse: lo ve ${watchers.map((h) => h.name).join(", ")}. Para esconderte tienes que salir de su vista (detrás de un muro, en la oscuridad si no ve en ella, o con cobertura).</i></p>`);
     return;
   }
   const at = Date.now();
@@ -3423,8 +3443,12 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   // ataque lo resuelve el plan B del módulo (sin reacciones de los jugadores), salvo que el ajuste diga lo contrario.
   const tabHidden = globalThis.document?.visibilityState === "hidden";
   const midiHidden = game.settings.get(MOD, "midiHiddenTab") ?? "planB";
-  const skipMidi = (tabHidden && midiHidden === "planB" && !!combatApi?.useMidi()) || (!!pick.forcePlanB && !!combatApi?.useMidi());
-  if (skipMidi) await addEvent({ type: "midi-skip-hidden-tab", npc: token.name, target: targetToken.name, activity: pick.label, note: pick.forcePlanB ? "conjuro de un hostil: lo resuelve el módulo" : "pestaña del ejecutor oculta: plan B" });
+  // v1.1.3 (backlog 1.1.3 #7c): sin ninguna escena en pantalla Midi falla ("reading 'id'"): plan B directamente.
+  const midiCanvas = V113.midiCanvasCheck({ hasCanvas: !!globalThis.canvas, viewingSceneId: globalThis.canvas?.scene?.id ?? null, ready: !!globalThis.canvas?.ready });
+  const noCanvas = !midiCanvas.ok && !!combatApi?.useMidi();
+  const skipMidi = (tabHidden && midiHidden === "planB" && !!combatApi?.useMidi()) || (!!pick.forcePlanB && !!combatApi?.useMidi()) || noCanvas;
+  if (skipMidi && noCanvas && !(tabHidden && midiHidden === "planB") && !pick.forcePlanB) await addEvent({ type: "midi-skip-no-canvas", npc: token.name, target: targetToken.name, activity: pick.label, note: `${midiCanvas.why}: plan B` });
+  else if (skipMidi) await addEvent({ type: "midi-skip-hidden-tab", npc: token.name, target: targetToken.name, activity: pick.label, note: pick.forcePlanB ? "conjuro de un hostil: lo resuelve el módulo" : "pestaña del ejecutor oculta: plan B" });
   if (combatApi?.useMidi() && !skipMidi) {
     const combat = game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === token.id)) ?? null;
     const adv = !!cfg.advantage && !cfg.disadvantage, dis = !!cfg.disadvantage && !cfg.advantage;
@@ -3454,6 +3478,8 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
       await addEvent({ type: "ai-attack", via: "midi", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, attackMode: r.attackMode ?? null, dialogs: r.dialogsClicked || 0, total: r.total, ac, hit: r.hit, crit: r.crit, fumble: r.fumble,
         d20: r.d20 ?? null, formula: r.formula ?? null, workflowId: r.workflowId ?? null, // v1.1.2 (punto 19)
         advMode, rollAdv: r.advMode ?? null, invisible: inv.why, conditions: cond.why, why, raw: r.raw, applied: r.applied, appliedBy: r.appliedBy, hpBefore: r.before, hpAfter: r.after, timeout: r.timeout, error: r.error, workflow: r.workflowId,
+        ...(v113?.takeCritCancel(r.workflowId) ? { critCancelled: v113.lastCritCancel } : {}), // v1.1.3 (#4)
+        ...(r.midiApplied !== null && r.midiApplied !== undefined ? { midiApplied: r.midiApplied } : {}), ...(r.damageParts ? { damageParts: r.damageParts } : {}), // v1.1.3 (#7a)
         ms: Date.now() - tAtk, ...(Date.now() - tAtk > 20000 ? { slow: "más de 20 s: probablemente una reacción pedida al jugador por Midi" } : {}) });
       const dis2 = (advMode === "ventaja" ? " con ventaja" : advMode === "desventaja" ? " con desventaja" : "")
         + (cond.why.length || inv.why.length ? ` (${[...inv.why, ...cond.why].join(", ")})` : "");
@@ -3466,6 +3492,7 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
       if (isInvisible(token)) await endInvisibility(token, "causa daño");
       await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis2}: <b>${r.crit ? "¡crítico!" : "impacta"}</b>, ${r.raw} de daño (${targetToken.name}: ${hpOf(targetToken).value}/${hpOf(targetToken).max} PG).</p>`);
       await runRiders({ scene, token, targetToken, activity, damageTaken: Math.max(0, (r.before ?? 0) - (r.after ?? 0)), midi: { used: true, saves: r.saves } });
+      await v113?.onAiHit({ scene, token, targetToken, activity }).catch((err) => addEvent({ type: "error", where: "v113-attach", msg: err.message })); // v1.1.3 (#7a)
       return r.crit ? "critico" : "impacta";
     }
   }
@@ -3487,13 +3514,16 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   if (!roll) { await planB?.done(); await addEvent({ type: "ai-attack", npc: token.name, target: targetToken.name, note: "sin tirada (cancelada)" }); return "ataque-cancelado"; }
   const fumble = !!roll.isFumble;
   const hit = !fumble && (!!roll.isCritical || roll.total >= ac);
-  const autoCrit = hit && !roll.isCritical && cond.autoCrit;
-  const crit = !!roll.isCritical || autoCrit;
+  // v1.1.3 (backlog 1.1.3 #4): crítico contra un portador de armadura adamantina → impacto normal.
+  const critImm = V113.applyCritImmunity({ crit: !!roll.isCritical, autoCrit: hit && !roll.isCritical && cond.autoCrit }, hit ? v113?.critImmunityOf(tActor) : null);
+  const autoCrit = critImm.autoCrit;
+  const crit = critImm.crit || autoCrit;
   if (isInvisible(token)) await endInvisibility(token, "ataca");
   state.counters.aiAttacks += 1;
   if (hit) state.counters.aiHits += 1;
   const advMode = cfg.advantage && cfg.disadvantage ? "normal" : cfg.advantage ? "ventaja" : cfg.disadvantage ? "desventaja" : "normal";
-  await addEvent({ type: "ai-attack", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, attackMode: attackModeUsed, total: roll.total, d20: roll.d20?.total ?? null, formula: roll.formula, ac, hit, crit, autoCrit, fumble, disadvantage, advMode, invisible: inv.why, conditions: cond.why, why });
+  await addEvent({ type: "ai-attack", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, attackMode: attackModeUsed, total: roll.total, d20: roll.d20?.total ?? null, formula: roll.formula, ac, hit, crit, autoCrit, fumble, disadvantage, advMode, invisible: inv.why, conditions: cond.why, why,
+    ...(critImm.cancelled ? { critCancelled: critImm.cancelled } : {}) });
   const dis = (advMode === "ventaja" ? " con ventaja" : advMode === "desventaja" ? " con desventaja" : "")
     + (cond.why.length || inv.why.length ? ` (${[...inv.why, ...cond.why].join(", ")})` : "");
   await v111?.onAttackResolved({ attacker: token, target: targetToken, hit }).catch(() => {}); // v1.1.1
@@ -3526,6 +3556,7 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis} (${roll.total} vs CA ${ac}): <b>${autoCrit ? "¡crítico automático!" : crit ? "¡crítico!" : "impacta"}</b>, ${raw} de daño${applied ? ` (${targetToken.name}: ${after}/${hpOf(targetToken).max} PG)` : " (sin aplicar)"}.</p>`);
   // v0.7.0: efectos secundarios (efectos de la actividad, salvaciones del mismo ataque y drenajes del texto).
   if (combatApi) await runRiders({ scene, token, targetToken, activity, damageTaken: applied && before !== null && after !== null ? Math.max(0, before - after) : 0, midi: null });
+  await v113?.onAiHit({ scene, token, targetToken, activity }).catch((err) => addEvent({ type: "error", where: "v113-attach", msg: err.message })); // v1.1.3 (#7a)
   return crit ? "critico" : "impacta";
 }
 
@@ -4821,7 +4852,7 @@ class LlmConfigApp extends foundry.applications.api.ApplicationV2 {
 // Ataque de un PJ: guarda si impactó a cada objetivo marcado. Daño de un PJ: lo aplica solo si ese ataque impactó.
 async function onPcRollMessage(msg) {
   const d = msg.flags?.dnd5e ?? {};
-  const type = d.roll?.type;
+  const type = V113.rollKindOf(msg).type; // v1.1.3 (#11): dnd5e 5.3.3 (flags) y 6.x (tipo de mensaje)
   if (type !== "attack" && type !== "damage") return;
   const actor = msg.speakerActor ?? ChatMessage.getSpeakerActor?.(msg.speaker) ?? game.actors.get(msg.speaker?.actor);
   if (!actor || actor.type !== "character" || !actor.hasPlayerOwner) return;
@@ -5329,7 +5360,7 @@ function messageKind(msg) {
   } catch (err) { /* uuid de otro mundo o compendio */ }
   return {
     itemType: d.item?.type ?? item?.type ?? null, item: item?.name ?? null, messageType: d.messageType ?? null,
-    docType: msg.type ?? null, rollType: d.roll?.type ?? null, activityType: d.activity?.type ?? null
+    docType: msg.type ?? null, rollType: V113.rollKindOf(msg).type, activityType: d.activity?.type ?? null
   };
 }
 
@@ -5656,7 +5687,7 @@ function registerHooks() {
       if (t0 && sc0.getFlag(MOD, "watch") && isEscondido(t0)) {
         // v0.6.0.3: cualquier mensaje de un conjuro (uso, tirada de ataque o de daño, también los de salvación como
         // Llama sagrada) termina el Escondido; antes solo se detectaba el mensaje de uso con flags.dnd5e.item.
-        const why0 = d0.roll?.type === "attack" ? "ataca" : castsSpell(msg) ? "lanza un conjuro" : null;
+        const why0 = V113.rollKindOf(msg).type === "attack" ? "ataca" : castsSpell(msg) ? "lanza un conjuro" : null; // v1.1.3 (#11)
         if (why0) endStealth(t0, why0);
         else if (Object.keys(d0).length) addEvent({ type: "stealth-chat-ignored", pc: t0.name, note: "mensaje de un PJ Escondido que no es ataque ni conjuro", ...messageKind(msg) });
       }
@@ -5669,7 +5700,8 @@ function registerHooks() {
     const d = msg.flags?.dnd5e ?? {};
     // v0.4.4: Invisible termina al hacer una tirada de ataque, causar daño o lanzar un conjuro.
     const itemType = messageKind(msg).itemType;
-    const why = d.roll?.type === "attack" ? "ataca" : d.roll?.type === "damage" ? "causa daño"
+    const rk = V113.rollKindOf(msg).type; // v1.1.3 (#11)
+    const why = rk === "attack" ? "ataca" : rk === "damage" ? "causa daño"
       : castsSpell(msg) ? "lanza un conjuro" : null;
     if (!why) {
       addEvent({ type: "chat-ignored", scene: scene.name, token: t.name, note: "mensaje de un invisible que no es ataque, daño ni conjuro", rollType: d.roll?.type ?? null, messageType: d.messageType ?? null, itemType });
@@ -6557,6 +6589,7 @@ let combatApi = null;
 let aiActions = null;
 let v111 = null; // v1.1.1
 let v112 = null; // v1.1.2
+let v113 = null; // v1.1.3
 
 /** v0.7.0: empuja un token N casillas alejándolo del atacante (maestría Empujar), sin cruzar muros ni criaturas. */
 async function pushToken(scene, fromTok, tok, cells = 2) {
@@ -6727,7 +6760,8 @@ function defensesText(actor) {
 
 function arrivalWarning(actor) {
   if (!actor) return null;
-  const def = defensesText(actor);
+  const imm = v113?.critImmunityOf(actor); // v1.1.3 (#4)
+  const def = [defensesText(actor), imm ? `los críticos contra él son impactos normales (${imm.item ?? "efecto"})` : ""].filter(Boolean).join("; ");
   if (def) addEvent({ type: "pc-defenses", pc: actor.name, text: def });
   if (!combatApi?.speedBreakdown) return null;
   const sb = combatApi.speedBreakdown(actor);
@@ -6740,7 +6774,8 @@ function arrivalWarning(actor) {
 // Pruebas en Node (sin Foundry): expone el core y algunas funciones internas.
 if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, addEvent, allEvents, flushEvents, untieSameActor, ensureCombat, evaluate, pcDownedTurn, onPcDamaged, castsSpell, messageKind, state, syncUnconscious, movementBlock, computeSightings, canSee, combinedMods, targetForAttack, gridInfo, locates, npcTurn,
   isLit, approachPath, doorsOnPath, closedDoors, moveWallsNoDoors, mapWarnings, doAttack, onPcRollMessage, onPcSaveUsage, applyAllyHealing, driveTurn, extendAiDeadline, checkStart, pcHpChanged, moduleVersions, report, getCombatApi: () => combatApi,
-  checkCombatEnd, checkPcTurns, armPcTurn, npcHpLoss, runRiders, attackOptions, resolvePlan, getAiActions: () => aiActions, repairJson, arrivalWarning, npcSave, legendaryAfterTurn, oaAgainstPc, moveWithOa, parseEncounterRegion, mapWarnings2: mapWarnings }; // v1.1.0
+  checkCombatEnd, checkPcTurns, armPcTurn, npcHpLoss, runRiders, attackOptions, resolvePlan, getAiActions: () => aiActions, repairJson, arrivalWarning, npcSave, legendaryAfterTurn, oaAgainstPc, moveWithOa, parseEncounterRegion, mapWarnings2: mapWarnings, // v1.1.0
+  onStealthRoll, conditionMods, getV113: () => v113, getV111: () => v111 }; // v1.1.3
 
 /* ======================= Init ======================= */
 
@@ -6852,7 +6887,7 @@ Hooks.once("init", () => {
   initDungeon(core); // v0.6.0: ajustes, hooks y API del ciclo de partida
   // v0.7.0: combate (Midi-QOL, economía de acciones, maestrías, daño directo…). Ajustes aquí; hooks del cliente en ready.
   combatApi = initCombat(combatCtx);
-  ext.combatRequest = (userId, data) => combatApi.handleRequest(userId, data);
+  ext.combatRequest = (userId, data) => (data?.op === "detach" && v113 ? v113.handleRequest(userId, data) : combatApi.handleRequest(userId, data)); // v1.1.3
   aiActions = initAiActions({
     MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), hpOf: (t) => hpOf(t), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t),
     markDefeated: (t) => markDefeated(t), onPcDamaged: (...a) => onPcDamaged(...a), combatApi: () => combatApi, markPcDead: (a, why) => markPcDead(a, why), // v1.1.2
@@ -6865,6 +6900,10 @@ Hooks.once("init", () => {
     tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b),
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   v111.executorHooks();
+  // v1.1.3 (antes que la 1.1.2: el crítico se anula antes de que Desviar ataques lo lea): críticos anulados (adamantina), criaturas que se adhieren, Sigilo con dnd5e 6.
+  v113 = initV113({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), hpOf: (t) => hpOf(t), isAlive: (t) => isAlive(t),
+    isExecutor: () => state.executor, tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), onPcDamaged: (...a) => onPcDamaged(...a), markPcDead: (a, why) => markPcDead?.(a, why) });
+  v113.executorHooks();
   // v1.1.2: usos por turno, efectos duplicados, marcas movibles, librarse de estados, Desviar ataques.
   v112 = initV112({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), hpOf: (t) => hpOf(t),
     isExecutor: () => state.executor, net: () => ext.net, combatApi: () => combatApi, v111: () => v111, turnKey: (c) => turnKey(c),
@@ -6993,6 +7032,7 @@ Hooks.once("ready", () => {
   combatApi?.clientInit(ext.net);
   v111?.clientInit(ext.net); // v1.1.1
   v112?.clientInit(ext.net); // v1.1.2
+  v113?.clientInit(ext.net); // v1.1.3
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
   if (game.user.isGM) Object.assign(globalThis, { poc: game.modules.get(MOD).api, npc, enc, llm });
   refreshExecutor(true);

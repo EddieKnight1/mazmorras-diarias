@@ -17,6 +17,7 @@
 
 import * as V from "../rules/v111.mjs";
 import * as V112 from "../rules/v112.mjs"; // v1.1.2
+import * as V113 from "../rules/v113.mjs"; // v1.1.3
 import { ownerUserOf } from "./prompt.mjs";
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -107,6 +108,16 @@ export function initV111(ctx) {
         }
         const rb = recentBlock.get(actor.id);
         if (rb && Date.now() - rb.at < 4000 && !effect.origin && statuses.length && statuses.every((s) => rb.statuses.includes(s) || s === "incapacitated")) return false;
+      }
+      // v1.1.3 (backlog 1.1.3 #7b): el efecto estándar de un estado que ya tiene no se crea (antes se creaba sin el estado
+      // y con sus cambios, que seguían activos tras quitar el estado).
+      if (statuses.length) {
+        const statusNames = Object.fromEntries((CONFIG.statusEffects ?? []).map((x) => [x.id, game.i18n?.localize?.(x.name ?? x.label ?? "") ?? x.name]));
+        const std = V113.isStandardStatusEffect({ id: data?._id ?? effect.id ?? "", name: effect.name, statuses, statusNames });
+        if (V113.skipDuplicateStatusEffect({ newStatuses: statuses, existing: [...(actor.statuses ?? [])], isStatusEffect: std })) {
+          report({ type: "status-dedup", actor: actor.name, effect: effect.name, statuses, why: `ya tiene ${statuses.join(", ")} (efecto estándar del estado: no se crea)` });
+          return false;
+        }
       }
       // 19: estados no apilables.
       if (statuses.length) {
@@ -221,7 +232,8 @@ export function initV111(ctx) {
         if (!ed && !sd.length && !(rounds && expiry && st)) continue;
         const src = ed?.sourceId ?? (() => { const o = originOf(e); return o.actor ? ctx.tokensOfActor(o.actor).find((x) => x.parent?.id === scene.id)?.id ?? null : null; })() ?? st?.turnTokenId ?? null;
         const info = { specialDuration: sd, mark: ed?.mark ?? null, bearerId: t.id, sourceId: src, startRound: ed?.startRound ?? st?.round ?? 0,
-          durationRounds: rounds && expiry && st ? rounds : 0, expiry, expiryOf: "source" };
+          // v1.1.3 (backlog 1.1.3 #10): si la marca dice cuándo acaba, manda la marca (no la duración en rondas del efecto).
+          durationRounds: rounds && expiry && st ? V113.markDurationRounds(ed?.mark, rounds) : 0, expiry, expiryOf: "source" };
         let why = V.expiryReason(info, ev);
         // Marcas de un solo uso: se gastan con el ataque.
         if (!why && ed?.mark && Number(ed.mark.uses) > 0) {
@@ -436,7 +448,8 @@ export function initV111(ctx) {
         const ac = Number(tok.actor.system?.attributes?.ac?.value) || null;
         const hit = data.fumble ? false : data.crit ? true : ac !== null && Number(data.total) >= ac;
         await ctx.addEvent({ type: "pc-attack", pc: atk.name, item: data.item, activity: data.activity, target: tok.name, total: data.total, ac, hit, crit: !!data.crit, fumble: !!data.fumble, advMode: data.advMode ?? "normal",
-          d20: data.d20 ?? null, formula: data.formula ? String(data.formula).slice(0, 80) : null, execId: data.execId ?? null });
+          d20: data.d20 ?? null, formula: data.formula ? String(data.formula).slice(0, 80) : null, execId: data.execId ?? null,
+          ...(data.attackMode ? { attackMode: data.attackMode } : {}), ...(data.itemId ? { itemId: data.itemId } : {}), ...(data.critImmune ? { critCancelled: data.critImmune } : {}) });
         await onAttackResolved({ attacker: atk, target: tok, hit });
       }
       return { ok: true };
@@ -457,7 +470,9 @@ export function initV111(ctx) {
     // v1.1.2 (punto 11): curaciones y PG temporales de los PJ (antes no quedaban en el log).
     if (data.kind === "heal") {
       const list = targets.length ? targets : [atk];
-      const before = list.map((t) => ({ t, hp: ctx.hpOf(t).value, temp: Number(t.actor?.system?.attributes?.hp?.temp) || 0 }));
+      // v1.1.3 (backlog 1.1.3 #2): PG "antes" = el menor entre lo que vio el jugador al tirar y lo que ve el ejecutor ahora
+      // (si Midi ya aplicó la curación cuando llega la petición, el del ejecutor sería el "después").
+      const before = list.map((t) => ({ t, hp: V113.healHpBefore(data.hpSeen?.[t.uuid], ctx.hpOf(t).value), temp: Number(t.actor?.system?.attributes?.hp?.temp) || 0 }));
       const parts = (data.parts ?? []).slice(0, 6).map((p) => ({ formula: String(p.formula ?? "").replace(/\[[^\]]*\]/g, "").slice(0, 40), total: Number(p.total) || 0, type: p.type ?? "healing" }));
       setTimeout(() => {
         ctx.addEvent({ type: "pc-heal", pc: atk.name, item: data.item ?? null, activity: data.activity ?? null, execId: data.execId ?? null,
@@ -520,7 +535,8 @@ export function initV111(ctx) {
         const d20 = r.d20?.results?.map?.((x) => x.result) ?? null;
         send({ kind: "attack", actorUuid: c.actor.uuid, tokenUuid: c.tok?.uuid, item: c.item?.name, activity: data.subject?.name ?? null, targets: c.targets,
           total: r.total, crit: !!r.isCritical, fumble: !!r.isFumble, advMode: am > 0 ? "ventaja" : am < 0 ? "desventaja" : "normal",
-          d20, formula: r.formula ?? null, execId: execOf(rolls, data?.subject, "attack") });
+          d20, formula: r.formula ?? null, execId: execOf(rolls, data?.subject, "attack"),
+          attackMode: r.options?.attackMode ?? data?.attackMode ?? null, itemId: c.item?.id ?? null }); // v1.1.3 (#6)
       } catch (err) { /* nada */ }
     };
     const onDamage = (rolls, data) => {
@@ -532,7 +548,12 @@ export function initV111(ctx) {
         const parts = (rolls ?? []).map((r) => ({ formula: r.formula, total: r.total, type: r.options?.type ?? null }));
         if (data?.subject?.type === "heal") {
           // v1.1.2 (punto 11): curaciones y PG temporales; sin objetivo marcado, el propio PJ.
-          if (parts.length) send({ kind: "heal", actorUuid: c.actor.uuid, tokenUuid: c.tok?.uuid, item: c.item?.name, activity: data.subject?.name ?? null, targets: c.targets, parts, execId: execOf(rolls, data?.subject, "heal") });
+          // v1.1.3 (backlog 1.1.3 #2): los PG que ve el jugador al tirar, antes de que Midi aplique la curación.
+          const hpSeen = {};
+          for (const u of (c.targets.length ? c.targets : [c.tok?.uuid].filter(Boolean))) {
+            try { const d = fromUuidSync(u); const v = Number((d?.actor ?? d)?.system?.attributes?.hp?.value); if (Number.isFinite(v)) hpSeen[u] = v; } catch (err) { /* nada */ }
+          }
+          if (parts.length) send({ kind: "heal", actorUuid: c.actor.uuid, tokenUuid: c.tok?.uuid, item: c.item?.name, activity: data.subject?.name ?? null, targets: c.targets, parts, hpSeen, execId: execOf(rolls, data?.subject, "heal") });
           return;
         }
         if (!c.targets.length) return;

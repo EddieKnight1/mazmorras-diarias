@@ -276,16 +276,21 @@ export const ALT_MODE_LIMITS = [
 
 /* ======================= 23: registro del LLM ======================= */
 
+// v1.1.3 (backlog 1.1.3 #1): el esquema (Bearer/Basic/Token) y su valor son UN solo valor; antes se ocultaba la palabra
+// "Bearer" y quedaba el token. Además: "Bearer <x>" suelto y cadenas con forma de JWT.
 const SECRET_RE = [
-  /(authorization|x-api-key|api[-_]?key|bearer|token|password|secret)("?\s*[:=]\s*"?)([^"\s,}]+)/gi,
+  /(authorization|x-api-key|api[-_]?key|bearer|token|password|secret)("?\s*[:=]\s*"?)(?:(?:bearer|basic|token)\s+)?([^"\s,}]+)/gi,
   /\b(sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,})\b/g,
-  /([?&](?:key|api_key|token|access_token)=)[^&\s"]+/gi
+  /([?&](?:key|api_key|token|access_token)=)[^&\s"]+/gi,
+  /\b(bearer)\s+(?!\[oculto\])[A-Za-z0-9._~+\/=-]{4,}/gi,
+  /\b[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g
 ];
 
 /** Texto para el registro del LLM: sin credenciales y con un tope de tamaño (32 KB por defecto). { text, truncated, bytes } */
 export function llmLogText(value, cap = 32768) {
   let s = typeof value === "string" ? value : JSON.stringify(value ?? null);
-  s = s.replace(SECRET_RE[0], (m, k, sep) => `${k}${sep}[oculto]`).replace(SECRET_RE[1], "[oculto]").replace(SECRET_RE[2], (m, k) => `${k}[oculto]`);
+  s = s.replace(SECRET_RE[0], (m, k, sep) => `${k}${sep}[oculto]`).replace(SECRET_RE[1], "[oculto]").replace(SECRET_RE[2], (m, k) => `${k}[oculto]`)
+    .replace(SECRET_RE[3], (m, k) => `${k} [oculto]`).replace(SECRET_RE[4], "[oculto]");
   const bytes = s.length;
   if (bytes <= cap) return { text: s, truncated: false, bytes };
   return { text: `${s.slice(0, cap)}…[recortado: ${bytes - cap} caracteres más]`, truncated: true, bytes };

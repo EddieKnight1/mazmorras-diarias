@@ -11,6 +11,8 @@
 //     combate, el Escondido, el Invisible y las maestrías (el cliente las envía al ejecutor al terminar el uso).
 // Sin Midi-QOL (o con "midiMode" = off): todo como en la 0.6.2 (plan B).
 
+import * as V113 from "../rules/v113.mjs"; // v1.1.3
+
 export const MIDI_ID = "midi-qol";
 
 /** Estado de Midi-QOL en este cliente. */
@@ -233,6 +235,9 @@ export async function npcAttackMidi(ctx, { token, targetToken, activity, advanta
     d20: (() => { try { const r = wf?.attackRoll?.d20?.results; return r ? r.map((x) => x.result) : null; } catch (err) { return null; } })(),
     formula: wf?.attackRoll?.formula ?? null,
     saves: docsOf(wf?.saves).length + docsOf(wf?.failedSaves).length, workflowId: wf?.id ?? null, timeout, error, abortedWorkflow, attackMode, dialogsClicked,
+    // v1.1.3 (backlog 1.1.3 #7a, log K: raw 8 y el PJ perdió 9): lo que Midi dice haber aplicado y cada parte de daño.
+    midiApplied: V113.midiAppliedDamage(entry),
+    damageParts: (() => { try { return (wf?.damageRolls ?? []).map((r) => `${r.formula} = ${r.total}${r.options?.type ? ` ${r.options.type}` : ""}`); } catch (err) { return null; } })(),
     advMode: wf?.attackRoll?.hasAdvantage ? "ventaja" : wf?.attackRoll?.hasDisadvantage ? "desventaja" : "normal"
   };
 }

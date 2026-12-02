@@ -18,6 +18,7 @@ import RIDERS from "../rules/rider-rules.js";
 import { Prompts, ownerUserOf } from "./prompt.mjs";
 import * as G from "../rules/generic.mjs";
 import * as V112 from "../rules/v112.mjs"; // v1.1.2
+import * as V113 from "../rules/v113.mjs"; // v1.1.3
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -833,7 +834,7 @@ export function initCombat(ctx) {
   /** Memoria del cliente: último ataque de mis PJ a cada objetivo (para el crítico del daño extra). */
   function rememberAttack(msg) {
     const d = msg.flags?.dnd5e ?? {};
-    if (d.roll?.type !== "attack") return;
+    if (V113.rollKindOf(msg).type !== "attack") return; // v1.1.3 (#11): dnd5e 5.3.3 y 6.x
     const actor = msg.speakerActor ?? game.actors.get(msg.speaker?.actor);
     if (!actor?.isOwner) return;
     const roll = msg.rolls?.[0];
@@ -1079,6 +1080,27 @@ export function initCombat(ctx) {
     return txt;
   }
 
+  /**
+   * v1.1.3 (backlog 1.1.3 #7a): soltar las criaturas adheridas (Estirge) del PJ propio o de otro a 5 ft. Es una acción:
+   * en su turno se apunta en la economía; lo escribe el ejecutor (dg.combat op "detach").
+   */
+  async function detachAttached() {
+    const actor = game.user.character ?? canvas?.tokens?.controlled?.[0]?.actor ?? null;
+    const tok = actor ? tokenOfActor(actor) : null;
+    if (!tok) { ui.notifications.warn("Selecciona tu PJ (o asígnalo a tu usuario) para soltar una criatura adherida."); return null; }
+    const ec = economyContext(actor);
+    if (ec?.isTurn) {
+      const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: true });
+      const chk = P.economyCheck(eco, { activation: "action", isWeaponAttack: false }, { isTurn: true });
+      if (!chk.ok && S("economyMode", "soft") === "strict") { ui.notifications.warn(`Soltar: ${chk.why}.`); return null; }
+      if (chk.next) await ec.cbt.setFlag(MOD, "economy", chk.next).catch(() => {});
+    }
+    const r = await netOf()?.request?.("dg.combat", { op: "detach", tokenUuid: tok.uuid ?? tok.document?.uuid }, 15000).catch((err) => ({ ok: false, why: err.message }));
+    if (r?.freed?.length) ui.notifications.info(`Sueltas: ${r.freed.join(", ")}.`);
+    else ui.notifications.info(r?.ok === false ? `No se pudo: ${r.why}` : "No hay ninguna criatura adherida a 5 ft.");
+    return r;
+  }
+
   /* ======================= Modo de ataque automático (v1.0.0) ======================= */
   // Midi abre la ventana de tirada con las armas arrojadizas (para elegir cuerpo a cuerpo o lanzar). El módulo decide el
   // modo por la distancia al objetivo y quita la ventana en ESE ataque, sin tocar el arma:
@@ -1129,15 +1151,27 @@ export function initCombat(ctx) {
     return { ...d, actor, item, distFt };
   }
 
-  function onPreUseMode(activity) {
+  // v1.1.3 (backlog 1.1.3 #6, log K): antes se hacía item.updateSource() con el modo en CADA cambio de modo. updateSource
+  // reinicia los datos del objeto y crea actividades nuevas sin la preparación final del actor (competencia, modificador):
+  // el ataque principal con daga tras un ataque de Nick (último modo "offhand") salía sin +BC (o sin nada) y Midi cerraba
+  // el uso SIN DAÑO. Ahora el modo va en la configuración del uso (usage.attackMode y workflowOptions de Midi) y en la de
+  // la tirada (onPreRollMode). Solo las arrojadizas a distancia tocan el objeto (Midi comprueba el alcance con el último
+  // modo), y entonces se vuelve a preparar entero (prepareFinalAttributes).
+  function onPreUseMode(activity, usage) {
     try {
       if (activity?.type !== "attack") return;
       const item = itemOf(activity);
       const current = item?.flags?.dnd5e?.last?.[activity.id]?.attackMode ?? null;
       const d = attackModeFor(activity, { current });
-      if (!d?.mode || d.mode === current) return;
-      // Solo en memoria (no se guarda en la base de datos): dnd5e y Midi leen el "último modo" al preparar el ataque.
-      item.updateSource({ [`flags.dnd5e.last.${activity.id}.attackMode`]: d.mode });
+      const plan = V113.preUseModePlan({ mode: d?.mode ?? null, current, thrown: !!d?.thrown });
+      if (!plan.mode) return;
+      if (usage && typeof usage === "object") {
+        usage.attackMode = plan.mode;
+        usage.midiOptions = { ...(usage.midiOptions ?? {}), workflowOptions: { ...(usage.midiOptions?.workflowOptions ?? {}), attackMode: plan.mode } };
+      }
+      if (!plan.touchItem) return;
+      item.updateSource({ [`flags.dnd5e.last.${activity.id}.attackMode`]: plan.mode });
+      try { item.prepareFinalAttributes?.(); } catch (err) { console.warn(`${MOD} | modo de ataque: preparar el objeto`, err); }
     } catch (err) { console.warn(`${MOD} | modo de ataque (uso)`, err); }
   }
 
@@ -1154,7 +1188,11 @@ export function initCombat(ctx) {
       }
       const d = attackModeFor(activity, { current: config.attackMode ?? null });
       if (!d) return;
-      if (d.mode) config.attackMode = d.mode;
+      if (d.mode) {
+        config.attackMode = d.mode;
+        // v1.1.3 (#6): el mismo modo para el daño que tire Midi en este uso.
+        config.midiOptions = { ...(config.midiOptions ?? {}), workflowOptions: { ...(config.midiOptions?.workflowOptions ?? {}), attackMode: d.mode } };
+      }
       if (d.long) config.disadvantage = true;
       if (dialog && typeof dialog === "object") dialog.configure = false;
       if (d.block) ui.notifications.warn(`${d.item.name}: ${d.why}.`);
@@ -1165,13 +1203,15 @@ export function initCombat(ctx) {
   function clientInit(net) {
     netRef = net; // v1.1.2 (punto 3)
     // v1.0.0: registrados aquí (en "ready"), después de los de Midi-QOL: se ejecutan los últimos.
-    Hooks.on("dnd5e.preUseActivity", (activity) => onPreUseMode(activity));
     Hooks.on("dnd5e.preRollAttack", (config, dialog) => onPreRollMode(config, dialog));
     // v1.0.2: daño de un ataque de la IA en curso: sin diálogo.
     Hooks.on("dnd5e.preRollDamage", (config, dialog) => { try { if (aiRollOf(config?.subject) && dialog && typeof dialog === "object") dialog.configure = false; } catch (err) { /* nada */ } });
     registerAiRollGuard(MOD);
     Hooks.on("dnd5e.preUseActivity", (activity) => onPreUseCover(activity)); // v1.1.1 (punto 7)
     Hooks.on("dnd5e.preUseActivity", (activity, usage) => onPreUse(activity, usage)); // v1.1.2 (punto 4): usage para no consumir
+    // v1.1.3 (#6): el modo se decide DESPUÉS de la economía (onPreUse crea `pending` con lightExtra: ataque extra de arma
+    // Ligera / Nick → "offhand"); antes se decidía antes y el ataque de Nick se preparaba como principal.
+    Hooks.on("dnd5e.preUseActivity", (activity, usage) => onPreUseMode(activity, usage));
     Hooks.on("dnd5e.postUseActivity", (activity) => { onPostUse(activity); });
     Hooks.on("createChatMessage", (msg) => { try { rememberAttack(msg); } catch (err) { /* nada */ } });
     Hooks.on("dnd5e.preRollDamage", (config, dialog) => bonusCritDefault(config, dialog));
@@ -1528,6 +1568,7 @@ export function initCombat(ctx) {
       }
     },
     dash: (kind = "action") => dash(kind),
+    detach: () => detachAttached(), // v1.1.3
     myEconomy() {
       const actor = game.user.character;
       const ec = actor ? economyContext(actor) : null;
