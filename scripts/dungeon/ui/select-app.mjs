@@ -91,8 +91,10 @@ export class DungeonSelectApp extends ApplicationV2 {
     this.message = null;
     this.render();
     try {
-      await this.ctx.net.request(type, data);
-      if (okText) this.message = { level: "info", text: okText };
+      const res = await this.ctx.net.request(type, data);
+      // v1.1.2 (punto 20): modo alternativo: se pregunta a cada jugador antes de crear nada.
+      if (res?.altMode?.length) this.message = { level: "warn", text: `Modo alternativo (${res.altMode.join("; ")}): cada jugador confirma si entra. Quien no entre no gasta la partida.` };
+      else if (okText) this.message = { level: "info", text: okText };
     } catch (err) {
       this.message = { level: "error", text: err.message };
       if (err.code === "room-started" || err.code === "room-full") this.message.text += " Elige otra sala.";

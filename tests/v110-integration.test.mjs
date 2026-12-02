@@ -428,4 +428,4 @@ await t("C1 región de jefe: Jefe-<ID>-<tipo> es un encuentro Muy difícil con j
 });
 
 console.log(`\n${n - fail}/${n} pruebas de integración de la v1.1.0`);
-process.exit(fail ? 1 : 0);
+process.exit(fail || !F.assertNoUnexpectedErrors() ? 1 : 0);

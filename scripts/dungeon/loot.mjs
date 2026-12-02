@@ -58,10 +58,17 @@ function docResult(uuid, name, img, range, weight) {
   return { type: DOC(), name, description: "", ...(img ? { img } : {}), documentUuid: uuid, weight, range, drawn: false };
 }
 
-/** UUID del documento al que apunta una fila (formatos v13+ y anterior). */
+/**
+ * UUID del documento al que apunta una fila (formatos v13+ y anterior).
+ * v1.1.2 (punto 2): las filas de texto ("Nada") no apuntan a nada; el formato antiguo se lee solo de los datos guardados
+ * (`_source`, tablas de antes de la v13), nunca de los getters obsoletos de `TableResult` (se quitan en la v15).
+ */
 export function resultUuid(r) {
+  if (!r) return null;
   if (r.documentUuid) return r.documentUuid;
-  const coll = r.documentCollection, id = r.documentId;
+  if (r.type === TEXT()) return null;
+  const src = r._source ?? (typeof r.toObject === "function" ? null : r);
+  const coll = src?.documentCollection, id = src?.documentId;
   if (!coll || !id) return null;
   return coll.includes(".") ? `Compendium.${coll}.Item.${id}` : `${coll}.${id}`;
 }

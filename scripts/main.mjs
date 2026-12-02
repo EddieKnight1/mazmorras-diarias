@@ -90,13 +90,16 @@ import { tacticTier, pickTarget, noteFrustration, isFrustrated, fleeDecision, pi
 import { pcIsOut } from "./dungeon/state.mjs";
 import { initCombat } from "./combat/index.mjs";
 import { initV111 } from "./combat/v111.mjs"; // v1.1.1
+import { initV112 } from "./combat/v112.mjs"; // v1.1.2
+import { midiStatus } from "./combat/midi.mjs"; // v1.1.2 (punto 20)
 import * as V111 from "./rules/v111.mjs"; // v1.1.1
+import * as V112 from "./rules/v112.mjs"; // v1.1.2
 import { registerMigrationSetting, migrateClientSettings, migrateWorld, legacyActiveWarning, OLD_ID } from "./migrate.mjs";
 import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFormula, pushSteps, untiePlan, bestSpeed, letterOf, pcTiePlan, openAiBody, rejectsReasoningParam, rejectsJsonFormat, repairJson, llmConfigWarnings, llmErrorHint, looksLikeXpAward } from "./combat/pure.mjs";
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.1";
+const VERSION = "1.1.2";
 
 const state = {
   startedAt: Date.now(),
@@ -132,10 +135,11 @@ const log = (...a) => console.log(`${MOD} |`, ...a);
 /* ======================= Constantes ======================= */
 
 const C = () => ({
-  SENSE: { NONE: 0, LIMITED: 10, NORMAL: 20, PROXIMITY: 30, DISTANCE: 40, ...(CONST.WALL_SENSE_TYPES ?? {}) },
+  // v1.1.2 (punto 1): EDGE_* desde Foundry 14 (WALL_* avisa de obsoleto y se quita en la v16).
+  SENSE: { NONE: 0, LIMITED: 10, NORMAL: 20, PROXIMITY: 30, DISTANCE: 40, ...(V112.edgeConst(CONST, "SENSE_TYPES") ?? {}) },
   DOOR: { NONE: 0, DOOR: 1, SECRET: 2, ...(CONST.WALL_DOOR_TYPES ?? {}) },
   DOOR_STATE: { CLOSED: 0, OPEN: 1, LOCKED: 2, ...(CONST.WALL_DOOR_STATES ?? {}) },
-  DIR: { BOTH: 0, LEFT: 1, RIGHT: 2, ...(CONST.WALL_DIRECTIONS ?? {}) },
+  DIR: { BOTH: 0, LEFT: 1, RIGHT: 2, ...(V112.edgeConst(CONST, "DIRECTIONS") ?? {}) },
   DIAG: { EQUIDISTANT: 0, EXACT: 1, APPROXIMATE: 2, RECTILINEAR: 3, ALTERNATING_1: 4, ALTERNATING_2: 5, ILLEGAL: 6, ...(CONST.GRID_DIAGONALS ?? {}) },
   HOSTILE: CONST.TOKEN_DISPOSITIONS?.HOSTILE ?? -1,
   FRIENDLY: CONST.TOKEN_DISPOSITIONS?.FRIENDLY ?? 1
@@ -1076,8 +1080,8 @@ function freeCellsInRegion(scene, region, n, occupied) {
   const g = gridOf(scene);
   const d = scene.dimensions;
   const rect = d?.sceneRect ?? { x: 0, y: 0, width: scene.width, height: scene.height };
-  // Caja de las formas (rectángulos, elipses, polígonos); si no se puede, toda la escena.
-  let box = null;
+  // Caja de las formas (rectángulos, elipses, círculos, anillos, polígonos); si no se puede, toda la escena.
+  let box = null, unknownShape = false;
   for (const s of region.shapes ?? []) {
     let b = null;
     if (Number.isFinite(s.width) && Number.isFinite(s.x)) b = { x0: s.x, y0: s.y, x1: s.x + s.width, y1: s.y + s.height };
@@ -1086,9 +1090,15 @@ function freeCellsInRegion(scene, region, n, occupied) {
       const xs = s.points.filter((_, i) => i % 2 === 0), ys = s.points.filter((_, i) => i % 2 === 1);
       b = { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
     }
-    if (!b || s.hole) continue;
+    // v1.1.2 (punto 24): círculos y anillos de Foundry 14 (radius / outerRadius). Antes se ignoraban y solo se poblaban
+    // los rectángulos de una región con varias formas.
+    else if (Number.isFinite(s.radius) || Number.isFinite(s.outerRadius)) { const rr = Number(s.outerRadius ?? s.radius); b = { x0: s.x - rr, y0: s.y - rr, x1: s.x + rr, y1: s.y + rr }; }
+    if (s.hole) continue;
+    if (!b) { unknownShape = true; continue; }
     box = box ? { x0: Math.min(box.x0, b.x0), y0: Math.min(box.y0, b.y0), x1: Math.max(box.x1, b.x1), y1: Math.max(box.y1, b.y1) } : b;
   }
+  // Una forma desconocida: toda la escena (la prueba de punto de la región decide; respeta los huecos).
+  if (unknownShape) box = null;
   box ??= { x0: rect.x, y0: rect.y, x1: rect.x + rect.width, y1: rect.y + rect.height };
   const out = [];
   for (let c = Math.floor(box.x0 / g.size); c <= Math.ceil(box.x1 / g.size) - n; c++) {
@@ -1109,6 +1119,19 @@ function freeCellsInRegion(scene, region, n, occupied) {
     }
   }
   return out.sort(() => Math.random() - 0.5);
+}
+
+/**
+ * v1.1.2 (punto 24): zonas de una región: casillas cuyo centro está en la región (unión de formas menos huecos, prueba de
+ * punto de Foundry), agrupadas sin cruzar muros de movimiento. { zones: [[{c,r}]], zoneOf: Map(ckey → índice), cells }
+ */
+function regionZoneInfo(scene, region) {
+  const g = gridOf(scene);
+  const cells = freeCellsInRegion(scene, region, 1, new Set());
+  const zones = V112.regionZones(cells, (a, b) => wallsBlock(scene, "move", cellCenter(a, g), cellCenter(b, g)).blocked);
+  const zoneOf = new Map();
+  zones.forEach((z, i) => { for (const c of z) zoneOf.set(ckey(c.c, c.r), i); });
+  return { zones, zoneOf, cells: cells.length };
 }
 
 function occupiedCells(scene, exceptIds = new Set()) {
@@ -1300,15 +1323,24 @@ async function populateScene(sceneOrName, options = {}) {
     const placed = [];
     let poolXp = 0;
     const counts = new Map();
+    // v1.1.2 (punto 24): zonas conectadas de la región (todas sus formas menos los huecos, sin cruzar muros). Cada
+    // criatura va a la zona con menos carga para su tamaño: el encuentro se reparte por todas las formas.
+    const zinfo = regionZoneInfo(scene, r.region);
+    const zoneLoad = zinfo.zones.map(() => 0);
     const place = (k) => {
       const n = SIZE_CELLS[k.size] ?? 1;
       const cells = freeCellsInRegion(scene, r.region, n, occ);
       if (!cells.length) return false;
-      const cellPos = cells[0];
+      let cellPos = cells[0];
+      if (zinfo.zones.length > 1) {
+        const byZone = zinfo.zones.map((z, i) => ({ i, cells: cells.filter((c) => zinfo.zoneOf.get(ckey(c.c, c.r)) === i) })).filter((z) => z.cells.length);
+        const best = byZone.sort((a, b) => zoneLoad[a.i] / zinfo.zones[a.i].length - zoneLoad[b.i] / zinfo.zones[b.i].length)[0];
+        if (best) { cellPos = best.cells[0]; zoneLoad[best.i]++; }
+      }
       for (let dc = 0; dc < n; dc++) for (let dr = 0; dr < n; dr++) occ.add(ckey(cellPos.c + dc, cellPos.r + dr));
       counts.set(k.key, (counts.get(k.key) ?? 0) + 1);
       sceneNum.set(k.key, (sceneNum.get(k.key) ?? 0) + 1);
-      placed.push({ k, cell: cellPos, num: sceneNum.get(k.key) });
+      placed.push({ k, cell: cellPos, num: sceneNum.get(k.key), zone: zinfo.zoneOf.get(ckey(cellPos.c, cellPos.r)) ?? 0 });
       poolXp += k.xp;
       return true;
     };
@@ -1381,7 +1413,10 @@ async function populateScene(sceneOrName, options = {}) {
       region: r.region.name, dificultad: `${r.diff} ${diffLabel(r.diff)}`, tipo: `${r.typeNum ?? "escena"} ${MAP_STYLES[rStyle].label}`, objetivoXp: target, reservaXp: poolXp, criaturas: placed.length,
       tipos: [...counts.entries()].map(([k, q]) => `${q}× ${catalog.find((c) => c.key === k)?.name}`).join(", "),
       CR: `${crLabel(xpToCr(lo))}–${crLabel(xpToCr(hi))}`, coberturaMin: `${worst.pct} %${worst.grupo ? ` (${worst.grupo})` : ""}`,
-      aviso: !placed.length ? "sin hueco o sin criaturas del estilo" : poolXp < strongest ? `reserva < presupuesto máximo (${strongest}); región pequeña o tope de ${maxPer}` : null
+      aviso: !placed.length ? "sin hueco o sin criaturas del estilo" : poolXp < strongest ? `reserva < presupuesto máximo (${strongest}); región pequeña o tope de ${maxPer}` : null,
+      // v1.1.2 (punto 24): zonas de la región y criaturas de la reserva en cada una.
+      formas: (r.region.shapes ?? []).map((sh) => `${sh.type ?? "?"}${sh.hole ? " (hueco)" : ""}`), zonas: zinfo.zones.map((z, i) => `${i + 1}: ${z.length} casillas, ${placed.filter((p) => p.zone === i).length} criaturas`),
+      ...(zinfo.zones.length === 0 ? { avisoZonas: "ninguna casilla válida (¿forma fuera del mapa o dentro de un muro?)" } : {})
     });
   }
   state.setupInProgress = true;
@@ -2576,6 +2611,10 @@ async function npcTurn(combat, cbt, key) {
 
   const speedFt = Math.max(0, speedOf(actor) - standCost);
   const blockers = occupancy(scene, token);
+  // v1.1.2 (punto 22): rasgos de movimiento (incorpóreo: atraviesa criaturas y objetos como terreno difícil).
+  const mvTraits = V112.movementTraits(listOf(actor.items).filter((i) => i.type === "feat").map((i) => ({ name: i.name, identifier: i.system?.identifier ?? "",
+    text: `${i.flags?.babele?.originalPayload?.description ?? ""} ${i.system?.description?.value ?? ""}` })));
+  if (mvTraits.incorporeal && !blockers.body) blockers.incorporeal = true;
   let walls = moveWalls(scene, token.level ?? null);
   // v0.5.1: criatura de varias casillas → camino con todas sus casillas (y apretándose si hace falta).
   blockers.body = makeBody(scene, grid, token, blockers, walls);
@@ -2666,10 +2705,11 @@ async function npcTurn(combat, cbt, key) {
   if (target && int >= 6 && resolved.plan.length) {
     const tr = target.token.actor?.system?.traits ?? {};
     const mult = (a) => V111.damageMultiplier(damageTypesOf(a.activity), { di: tr.di, dr: tr.dr, dv: tr.dv });
-    const planVal = resolved.plan.reduce((s, a) => s + (a.avg || 0) * mult(a), 0);
     const alt = attacks.filter((a) => a.kind === "attack" && (a.avg || 0) * mult(a) > 0).sort((a, b) => (b.avg || 0) * mult(b) - (a.avg || 0) * mult(a))[0];
-    if (alt && planVal <= 0) {
-      await addEvent({ type: "ai-immune-swap", npc: token.name, target: target.pc, from: resolved.plan.map((a) => a.label), to: alt.label, why: "el objetivo es inmune a ese daño" });
+    // v1.1.2 (punto 17): el motivo sale del plan (sin tipo de daño no es "inmune"; inmunidad al daño ≠ a estados).
+    const reason = V112.immuneSwapReason(resolved.plan.map((a) => ({ types: damageTypesOf(a.activity), avg: a.avg, mult: mult(a), family: a.family ?? null })));
+    if (alt && reason.swap) {
+      await addEvent({ type: "ai-immune-swap", npc: token.name, target: target.pc, from: resolved.plan.map((a) => a.label), to: alt.label, why: reason.why });
       resolved.plan = [alt];
     }
   }
@@ -2681,9 +2721,10 @@ async function npcTurn(combat, cbt, key) {
     plan: resolved.plan.map((a) => a.label), source: resolved.source, step: step ?? null, pref,
     candidates: cand.map(({ pc, hp, ac, why, via, pathFt, edge, edgeWhy }) => ({ pc, hp, ac, why, via, pathFt, edge, edgeWhy })), chosen: target?.pc ?? null,
     role, criterion: picked.criterion, ...(picked.scores.length ? { scores: picked.scores } : {}), flank: !!target?.flank,
-    decidedBy: step ? `llm:${token.getFlag(MOD, "rotation")?.backend ?? "?"}` : "basico", hiddenCombatant: !!cbt.hidden
+    decidedBy: step ? `llm:${token.getFlag(MOD, "rotation")?.backend ?? "?"}` : "basico", hiddenCombatant: !!cbt.hidden,
+    llmId: step ? token.getFlag(MOD, "rotation")?.llmId ?? null : null // v1.1.2 (punto 23)
   });
-  if (resolved.substituted) await addEvent({ type: "ai-substitute", npc: token.name, wanted: resolved.wanted, used: resolved.plan.map((a) => a.label), why: resolved.substituted });
+  if (resolved.substituted) await addEvent({ type: "ai-substitute", npc: token.name, wanted: resolved.wanted, used: resolved.plan.map((a) => a.label), why: resolved.substituted, llmId: step ? token.getFlag(MOD, "rotation")?.llmId ?? null : null });
 
   if (!target) {
     // v0.6.1.2: también los localizados sin verlos (decisión 21).
@@ -2735,7 +2776,8 @@ async function npcTurn(combat, cbt, key) {
     await addEvent({ type: "ai-move", npc: token.name, target: target.pc, from: cellXY(plan.cells[0]), to: cellXY(moved.at ?? plan.cells.at(-1)), cells: plan.cells.length - 1, ft: plan.costFt, speedFt, pathFt: target.pathFt, reached: plan.reached && moved.complete, mode: resolved.plan[0].mode, ok: moved.ok, via: moved.via, doors: moved.opened });
     walls = moveWalls(scene, token.level ?? null);
   } else if (plan.cells.length > 1) {
-    const moved = await moveWithOa(scene, token, plan.cells, grid, { combat, occ: blockers, action: plan.squeezePath ? "displace" : "walk" });
+    const moved = await moveWithOa(scene, token, plan.cells, grid, { combat, occ: blockers, action: plan.squeezePath || plan.phasePath ? "displace" : "walk" });
+    if (blockers.incorporeal) await addEvent({ type: "ai-move-trait", npc: token.name, trait: mvTraits.item, source: mvTraits.source, phased: (plan.phaseCells ?? []).map(cellXY), costFt: plan.costFt });
     await addEvent({ type: "ai-move", npc: token.name, target: target.pc, from: cellXY(plan.cells[0]), to: cellXY(plan.cells.at(-1)), cells: plan.cells.length - 1, ft: plan.costFt, speedFt, pathFt: target.pathFt, reached: plan.reached, mode: resolved.plan[0].mode, ok: moved.ok, waitMs: moved.ms, via: moved.via, retried: !!moved.retried,
       ...(blockers.body ? { size: `${blockers.body.n}x${blockers.body.n}`, squeezeCells: plan.cells.filter((x) => x.squeeze).map(cellXY), endsSqueezed: !!plan.squeeze, action: plan.squeezePath ? "displace" : "walk" } : {}) });
     if (blockers.body && moved.ok) await setSqueezing(token, squeezeFlag(blockers.body, plan.endState));
@@ -2830,7 +2872,7 @@ async function seekUnseen(scene, combat, key, cbt, token, grid, speedFt, blocker
     await addEvent({ type: "ai-seek", npc: token.name, mode, ...info, note: "no puede avanzar (velocidad 0 o casilla ocupada)" });
     return null;
   }
-  const moved = await moveWithRetry(scene, token, tr.cells, grid, { combat, occ: blockers, action: tr.squeezePath ? "displace" : "walk" });
+  const moved = await moveWithRetry(scene, token, tr.cells, grid, { combat, occ: blockers, action: tr.squeezePath || tr.phasePath ? "displace" : "walk" });
   if (blockers.body && moved.ok) await setSqueezing(token, squeezeFlag(blockers.body, tr.endState));
   await addEvent({ type: "ai-seek", npc: token.name, mode, ...info, from: tr.cells[0], to: tr.cells.at(-1), ft: tr.costFt, pathFt: path.costFt, reached: tr.reached, ok: moved.ok, via: moved.via, retried: !!moved.retried });
   if (mode === "ultima-posicion" && tr.reached && moved.ok) state.lastSeen.delete(token.id);
@@ -3232,7 +3274,10 @@ async function useTrait(scene, token, targetToken, pick) {
   const desc = `${item?.flags?.babele?.originalPayload?.description ?? ""} ${item?.system?.description?.value ?? ""}`;
   const corr = V111.corrosionFromText(desc);
   if (!corr) {
-    await addEvent({ type: "ai-use", npc: token.name, trait: item?.name, target: targetToken?.name ?? null, note: "rasgo sin efecto automático" });
+    // v1.1.2 (puntos 12 y 21): salvación con estado que solo está en el texto (Encantar de la Súcubo).
+    const tc = aiActions?.textConditionTrait(item);
+    if (tc && !tc.unsupported && targetToken) return aiActions.useConditionTrait(scene, token, targetToken, item, tc);
+    await addEvent({ type: "ai-trait-unsupported", npc: token.name, trait: item?.name, target: targetToken?.name ?? null, family: tc?.family ?? null, why: tc?.why ?? "rasgo sin efecto automático", note: "rasgo sin efecto automático" });
     await say(scene, `<p>${esc(token.name)} usa <b>${esc(item?.name)}</b>.</p>`);
     return "usa";
   }
@@ -3407,6 +3452,7 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
       const advMode = adv ? "ventaja" : dis ? "desventaja" : "normal";
       // v1.0.2: advMode = la que decidió el módulo; rollAdv = la de la tirada de Midi (pueden diferir por reglas de Midi).
       await addEvent({ type: "ai-attack", via: "midi", npc: token.name, target: targetToken.name, activity: pick.label, mode: pick.mode, attackMode: r.attackMode ?? null, dialogs: r.dialogsClicked || 0, total: r.total, ac, hit: r.hit, crit: r.crit, fumble: r.fumble,
+        d20: r.d20 ?? null, formula: r.formula ?? null, workflowId: r.workflowId ?? null, // v1.1.2 (punto 19)
         advMode, rollAdv: r.advMode ?? null, invisible: inv.why, conditions: cond.why, why, raw: r.raw, applied: r.applied, appliedBy: r.appliedBy, hpBefore: r.before, hpAfter: r.after, timeout: r.timeout, error: r.error, workflow: r.workflowId,
         ms: Date.now() - tAtk, ...(Date.now() - tAtk > 20000 ? { slow: "más de 20 s: probablemente una reacción pedida al jugador por Midi" } : {}) });
       const dis2 = (advMode === "ventaja" ? " con ventaja" : advMode === "desventaja" ? " con desventaja" : "")
@@ -3456,10 +3502,16 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
     await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis} (${roll.total} vs CA ${ac}): <b>falla</b>.</p>`);
     return "falla";
   }
+  // v1.1.2 (punto 26): Desviar ataques al impactar, antes de tirar el daño (plan B; con Midi lo hacen sus hooks).
+  const deflect = isPC(targetToken) && v112 ? await v112.deflectOnHit({ attacker: token, target: targetToken, activity, crit, via: "planB", execId: `planB|${token.id}|${targetToken.id}|${Date.now()}` }).catch((err) => { addEvent({ type: "error", where: "deflect-planB", msg: err.message }); return null; }) : null;
   let dmg;
   try { dmg = await activity.rollDamage({ isCritical: crit, ...(spellPrep?.scaling ? { scaling: spellPrep.scaling } : {}) }, { configure: false }, foundry.utils.deepClone(msgFlags)); }
   finally { await planB?.done(); }
   const damages = (dmg ?? []).map((r) => ({ value: r.total, type: r.options?.type, properties: new Set(r.options?.properties ?? []) }));
+  if (deflect) {
+    const res = await v112.deflectApply(deflect, damages.map((d) => ({ type: d.type, value: d.value })));
+    res.parts.forEach((p, i) => { damages[i].value = p.value; });
+  }
   const raw = damages.reduce((s, d) => s + (d.value || 0), 0);
   const before = hpOf(targetToken).value;
   let applied = false;
@@ -3526,6 +3578,23 @@ async function aiPreActions({ scene, combat, key, cbt, token, actor, grid, speed
   const hp = hpOf(token);
   const hpPct = hp.max ? (Number(hp.value) || 0) / Number(hp.max) : 1;
   const int = Math.max(token.getFlag(MOD, "boss") ? 10 : 0, Number(actor.system?.abilities?.int?.value) || 10);
+  // v1.1.2 (punto 16): drenar y curarse (Consumir vida): solo con una criatura a 0 PG a su alcance y si necesita curarse.
+  // Es una acción adicional en las reglas 2024: no sustituye al ataque de su acción (el turno sigue).
+  for (const d of aiActions.drainOptions(actor)) {
+    const downs = pcs.filter((p) => !p.hidden && !p.actor?.statuses?.has?.("dead") && (Number(hpOf(p).value) || 0) <= 0)
+      .map((p) => ({ id: p.id, hp: hpOf(p).value, dead: false, distFt: tokenDistFt(scene, token, p), seen: canSee(scene, token, p).seen }));
+    const cu = V112.traitCanUse("drain-heal", { targets: downs, reachFt: d.params.reachFt ?? 5, moveFt: 0, selfPct: hpPct, healSelfPct: (Number(S1("npcHealSelfPct", 50)) || 50) / 100 });
+    if (!cu.ok) {
+      if (cu.legal) await addEvent({ type: "ai-trait-skip", npc: token.name, trait: d.name, family: "drain-heal", why: cu.why });
+      continue;
+    }
+    const tgt = pcs.find((p) => p.id === cu.target);
+    if (!tgt || !stillMyTurn(combat, key)) continue;
+    if (cbt.hidden) await revealCombatant(combat, cbt, "drena");
+    const r = await aiActions.drainHeal(scene, token, tgt, d, cu);
+    if (d.activation !== "bonus") return r === "drena" ? "cura" : "usa";
+    break;
+  }
   const standing = pcs.filter((p) => !p.hidden && isAlive(p) && !isEscondido(p));
   if (!standing.length) return null;
   // Punto 4: huida.
@@ -4048,20 +4117,27 @@ function findPath(scene, g, start, goals, occ, walls, maxNodes = 40000) {
     if (goals.has(ckey(cur.c, cur.r))) {
       const cells = [];
       let k = ck;
-      while (k) { const [c, r] = k.split(",").map(Number); cells.unshift({ c, r }); k = from.get(k); }
-      return { cells, costFt: +(cur.g * g.distance).toFixed(2), expanded };
+      while (k) { const [c, r] = k.split(",").map(Number); cells.unshift({ c, r, gFt: +((best.get(k) ?? 0) * g.distance).toFixed(2) }); k = from.get(k); }
+      // v1.1.2 (punto 22): con movimiento incorpóreo, el coste acumulado (terreno difícil) y los pasos que cruzan muros.
+      const phaseCells = occ.incorporeal ? cells.filter((x, i) => i > 0 && occ.phaseSteps?.has(`${cells[i - 1].c},${cells[i - 1].r}>${x.c},${x.r}`)) : [];
+      return { cells, costFt: +(cur.g * g.distance).toFixed(2), expanded, ...(occ.incorporeal ? { incorporeal: true, phaseCells } : {}) };
     }
     if (++expanded > maxNodes) return null;
     const a = cellCenter(cur, g);
     for (const [dc, dr] of DIRS) {
       const nc = cur.c + dc, nr = cur.r + dr;
       if (nc < g.minC || nc > g.maxC || nr < g.minR || nr > g.maxR) continue;
-      if (occ.blockPass.has(ckey(nc, nr))) continue;
+      // v1.1.2 (punto 22): movimiento incorpóreo: atraviesa criaturas y muros como terreno difícil (coste doble).
+      let rough = false;
+      if (occ.blockPass.has(ckey(nc, nr))) { if (!occ.incorporeal) continue; rough = true; }
       // v0.5.0: asustado → ningún paso que lo acerque a la fuente de su miedo (occ.fear = casillas de la fuente).
       if (occ.fear && distToCells({ c: nc, r: nr }, occ.fear, g) < distToCells(cur, occ.fear, g) - 1e-6) continue;
       let cost = 1, np = cur.p;
       if (dc && dr) { const st = diagStep(g, cur.p); if (!st) continue; [cost, np] = st; }
-      if (wallsBlock(scene, "move", a, cellCenter({ c: nc, r: nr }, g), null, walls).blocked) continue;
+      let phase = false;
+      if (wallsBlock(scene, "move", a, cellCenter({ c: nc, r: nr }, g), null, walls).blocked) { if (!occ.incorporeal) continue; rough = true; phase = true; }
+      if (rough) cost *= 2;
+      if (phase) (occ.phaseSteps ??= new Set()).add(`${cur.c},${cur.r}>${nc},${nr}`);
       const ng = cur.g + cost;
       const nk = skey(nc, nr, np);
       if (ng >= (best.get(nk) ?? Infinity) - 1e-9) continue;
@@ -4082,6 +4158,14 @@ function truncatePath(path, speedFt, occ, g) {
     for (let i = 1; i < cells.length; i++) if (cells[i].gFt <= speedFt + 1e-6) last = i;
     while (last > 0 && !occ.body.canEnd(cells[last].c, cells[last].r, cells[last].o)) last--;
     return { cells: cells.slice(0, last + 1), costFt: cells[last].gFt ?? 0, reached: last === cells.length - 1, squeeze: !!cells[last].squeeze, endState: cells[last].o, squeezePath: cells.slice(1, last + 1).some((x) => x.squeeze) };
+  }
+  // v1.1.2 (punto 22): con movimiento incorpóreo, el coste del A* (incluye el terreno difícil) y no se termina en un muro.
+  if (path.incorporeal) {
+    let last = 0;
+    for (let i = 1; i < cells.length; i++) if ((cells[i].gFt ?? Infinity) <= speedFt + 1e-6) last = i;
+    while (last > 0 && occ.blockEnd.has(ckey(cells[last].c, cells[last].r))) last--;
+    const phased = (path.phaseCells ?? []).filter((x) => cells.slice(1, last + 1).some((y) => y.c === x.c && y.r === x.r));
+    return { cells: cells.slice(0, last + 1), costFt: cells[last].gFt ?? 0, reached: last === cells.length - 1, phasePath: phased.length > 0, phaseCells: phased };
   }
   let parity = 0, cost = 0, last = 0;
   const costs = [0];
@@ -4476,8 +4560,11 @@ function statblockForLlm(actor) {
     } else if (it.type === "feat") {
       const desc = plainText(it.system?.description?.value, 160);
       const entry = { id: it.id, nombre: it.name, activacion: activation, usos: uses, descripcion: desc, ejecutable: false };
-      if (acts.length && activation && ["acción", "adicional", "reacción", "legendaria"].includes(activation)) acciones.push(entry);
-      else rasgos.push({ nombre: it.name, descripcion: desc });
+      // v1.1.2 (punto 21): el LLM solo recibe como acciones los rasgos que el módulo sabe ejecutar; el resto, como rasgos.
+      const fam = acts.length && aiActions ? aiActions.familyOf(it, acts[0]) : null;
+      const usable = fam && !["reactive", "unsupported", "on-death"].includes(fam.family);
+      if (acts.length && activation && ["acción", "adicional", "legendaria"].includes(activation) && usable) acciones.push({ ...entry, familia: fam.family, ejecutable: fam.family !== "utility" });
+      else rasgos.push({ nombre: it.name, descripcion: desc, ...(fam ? { familia: fam.family } : {}) });
     }
   }
   const espacios = Object.fromEntries(Object.entries(s.spells ?? {})
@@ -4514,9 +4601,25 @@ async function planRegion(scene, regionName, tokens) {
   const user = JSON.stringify(payload);
   // v1.0.1: los backends en pausa (fallaron hace poco) van al final; si no hay otro, se prueban igualmente.
   const ordered = [...backends.filter((b) => !llmPaused(b)), ...backends.filter(llmPaused)];
+  // v1.1.2 (punto 23): intercambio completo con el LLM en el log (sin credenciales; 32 KB por entrada; ajuste llmLog).
+  const logLlm = (() => { try { return game.settings.get(MOD, "llmLog") !== false; } catch (err) { return true; } })();
   for (const b of ordered) {
     const t0 = Date.now();
     const info = {};
+    const llmId = foundry.utils.randomID();
+    if (logLlm) {
+      const sys = V112.llmLogText(LLM_SYSTEM), usr = V112.llmLogText(user);
+      await addEvent({ type: "llm-request", llmId, scene: scene.name, region: regionName, backend: b.name, model: b.model, kind: b.type, url: V112.safeUrl(b.url || LLM_DEFAULT_URL[b.type]),
+        params: { timeoutMs: llmTimeoutMs(b, timeoutMs / 1000), noThink: b.noThink !== false, jsonFormat: !state.llmJsonRejected?.has(b.name), turns },
+        offered: Object.fromEntries([...types.values()].map((v) => [v.tipo, (v.ficha?.acciones ?? []).map((x) => x.id ?? x.nombre ?? x).slice(0, 20)])),
+        system: sys.text, user: usr.text, truncated: sys.truncated || usr.truncated });
+    }
+    const logResponse = async (extra) => {
+      if (!logLlm) return;
+      const raw = V112.llmLogText(info.text ?? "");
+      await addEvent({ type: "llm-response", llmId, backend: b.name, model: b.model, ms: Date.now() - t0, raw: raw.text, truncated: raw.truncated,
+        tokens: info.usage ?? null, repaired: info.repaired ?? null, retriedWithoutNoThink: !!info.retriedWithoutNoThink, ...extra });
+    };
     try {
       const text = await llmChat(b, LLM_SYSTEM, user, llmTimeoutMs(b, timeoutMs / 1000), info);
       info.text = text;
@@ -4542,7 +4645,7 @@ async function planRegion(scene, regionName, tokens) {
           ...(["acercarse", "distancia", "quieto", "flanquear"].includes(s.rol) ? { rol: s.rol } : {}),
           nota: String(s.nota ?? "").slice(0, 80)
         })).sort((x, y) => x.turno - y.turno);
-        updates.push({ _id: t.id, [`flags.${MOD}.rotation`]: { steps, backend: b.name, model: b.model, at: new Date().toISOString() } });
+        updates.push({ _id: t.id, [`flags.${MOD}.rotation`]: { steps, backend: b.name, model: b.model, at: new Date().toISOString(), llmId } });
         summary.push({ criatura: t.name, ok: true, pasos: steps.map((s) => `${s.turno}:${s.accion === "MULTI" ? "MULTI" : t.actor.items.get(s.accion)?.name ?? `?${s.accionPedida}`}→${s.objetivo}`).join(" | "),
           ...(steps.some((s) => s.corregido) ? { corregidos: steps.filter((s) => s.corregido).length } : {}) });
       }
@@ -4550,7 +4653,8 @@ async function planRegion(scene, regionName, tokens) {
       state.setupInProgress = true;
       try { await scene.updateEmbeddedDocuments("Token", updates, { [MOD]: { setup: true } }); } finally { state.setupInProgress = false; }
       llmMarkDown(b, true);
-      await addEvent({ type: "ai-llm-plan", scene: scene.name, region: regionName, backend: b.name, model: b.model, ms: Date.now() - t0, ok: true, criaturas: summary, promptChars: user.length,
+      await logResponse({ ok: true, parsed: summary });
+      await addEvent({ type: "ai-llm-plan", llmId, scene: scene.name, region: regionName, backend: b.name, model: b.model, ms: Date.now() - t0, ok: true, criaturas: summary, promptChars: user.length,
         tokens: info.usage?.completion_tokens ?? null, noThink: info.noThink ?? null, reasoning: info.reasoning ?? null, jsonFormat: info.jsonFormat ?? null, ...(info.repaired ? { repaired: info.repaired } : {}) });
       console.log(`${MOD} | plan del LLM para ${regionName} (${b.name}, ${Date.now() - t0} ms)`);
       console.table(summary);
@@ -4558,7 +4662,8 @@ async function planRegion(scene, regionName, tokens) {
     } catch (err) {
       // v1.1.0: un JSON mal formado no es un backend caído: no se pausa (antes, 10 minutos sin ese backend).
       if (!err.badJson) llmMarkDown(b, false);
-      await addEvent({ type: "ai-llm-plan", scene: scene.name, region: regionName, backend: b.name, model: b.model, ms: Date.now() - t0, ok: false, error: scrub(err.message, b), hint: llmErrorHint(err.message, { url: b.url, pageHttps: globalThis.location?.protocol === "https:" }),
+      await logResponse({ ok: false, error: scrub(err.message, b), badJson: !!err.badJson });
+      await addEvent({ type: "ai-llm-plan", llmId, scene: scene.name, region: regionName, backend: b.name, model: b.model, ms: Date.now() - t0, ok: false, error: scrub(err.message, b), hint: llmErrorHint(err.message, { url: b.url, pageHttps: globalThis.location?.protocol === "https:" }),
         ...(err.badJson ? { badJson: true, tail: String(info.text ?? "").slice(-200) } : {}) });
     }
   }
@@ -5007,6 +5112,8 @@ async function oaAgainstPc(doc, from, options) {
   const mv = options?.movement?.[doc.id];
   const acts = [...(mv?.waypoints ?? []).map((w) => w?.action), mv?.method].filter(Boolean);
   if (acts.some((a) => ["teleport", "blink", "displace"].includes(a))) return;
+  // v1.1.2 (punto 27): movimiento tras un teletransporte (Paso brumoso) marcado por el cliente del PJ: no provoca.
+  if (options?.[MOD]?.teleport) { await addEvent({ type: "ai-oa-skip", target: doc.name, why: "teletransporte" }); return; }
   if (combatApi?.pcDisengaged?.(doc)) return;
   const g = gridInfo(scene);
   if (!g.ok) return;
@@ -5024,8 +5131,10 @@ async function oaAgainstPc(doc, from, options) {
     if (i < 0) continue;
     if (!canSee(scene, h, doc).seen) continue;
     spendReaction(combat, h.id);
-    await addEvent({ type: "ai-oa", npc: h.name, target: doc.name, from: a, to: b, reach });
-    await say(scene, `<p><i>${esc(h.name)} aprovecha que ${esc(doc.name)} se aleja: ataque de oportunidad.</i></p>`);
+    // v1.1.2 (punto 9): el camino del PJ y la casilla donde sale del alcance, en el log y en el chat.
+    const exit = path[i] ?? null;
+    await addEvent({ type: "ai-oa", npc: h.name, target: doc.name, from: a, to: b, reach, path: path.map(cellXY), exitCell: exit ? cellXY(exit) : null, exitIndex: i });
+    await say(scene, `<p><i>${esc(h.name)} aprovecha que ${esc(doc.name)} se aleja: ataque de oportunidad${exit ? ` (al salir de su alcance en ${exit.c},${exit.r})` : ""}.</i></p>`);
     await doAttack(scene, h, doc, pick, {});
     if (!isAlive(doc) || await checkCombatEnd(combat, "oportunidad")) return;
   }
@@ -6447,6 +6556,7 @@ let combatApi = null;
 // v1.1.0: conjuros y rasgos de los hostiles (scripts/ai/). Se crea en "init".
 let aiActions = null;
 let v111 = null; // v1.1.1
+let v112 = null; // v1.1.2
 
 /** v0.7.0: empuja un token N casillas alejándolo del atacante (maestría Empujar), sin cruzar muros ni criaturas. */
 async function pushToken(scene, fromTok, tok, cells = 2) {
@@ -6550,6 +6660,15 @@ async function recalcUntouchedRegions(scene, { level, size, difficultyOffset = 0
 
 const core = {
   MOD, VERSION, state, ext, C, log, pcHpSnapshot,
+  // v1.1.2 (punto 20): ¿se va a jugar en modo alternativo? (en el ejecutor) y preguntas a los jugadores.
+  altModeReasons: () => {
+    const st = midiStatus(MOD);
+    let hiddenTab = "planB";
+    try { hiddenTab = game.settings.get(MOD, "midiHiddenTab") ?? "planB"; } catch (err) { /* sin registrar */ }
+    return V112.altModeReasons({ midiInstalled: st.installed, midiActive: st.active, midiMode: st.mode, tabHidden: globalThis.document?.visibilityState === "hidden", hiddenTabSetting: hiddenTab });
+  },
+  altModeLimits: () => V112.ALT_MODE_LIMITS,
+  askUser: (args) => combatApi?.prompts?.ask(args) ?? Promise.resolve({ answered: false, why: "sin ventanas" }),
   addEvent, say, isPC, hpOf, isAlive, isExecutor, designatedExecutor, configuredExecutorName,
   encounterRegions, parseEncounterRegion, pointInRegion, tokenInRegion, styleKey, freeCellsInRegion, occupiedCells, gridOf,
   MAP_TYPES, MAP_STYLES, resetLog: reset, exportLog, populateScene, onPcDamaged,
@@ -6723,6 +6842,11 @@ Hooks.once("init", () => {
     name: "Tiempo máximo de la petición al LLM por región (s)", hint: "Por backend. La petición se hace al iniciar el mapa y no bloquea el combate.",
     config: true, type: Number, default: 45
   });
+  reg("deflectAttacks", { name: "Desviar ataques del monje (ventana del módulo)", hint: "v1.1.2: al impactar con daño contundente, perforante o cortante, antes de tirar el daño. Con Midi y en el plan B. Midi deja de ofrecer la actividad por su cuenta.", config: true, type: Boolean, default: true });
+  reg("deflectRedirectFt", { name: "Desviar ataques: distancia para redirigir (ft)", hint: "Regla de casa (02/12): 5 ft también contra ataques a distancia (la regla 2024 permite 60 ft).", config: true, type: Number, default: 5, range: { min: 5, max: 60, step: 5 } });
+  reg("escapePrompt", { name: "Ventana para librarse de Agarrado o Apresado", hint: "v1.1.2: al empezar el turno del PJ (gasta su acción) y repetir salvaciones al terminarlo.", config: true, type: Boolean, default: true });
+  reg("endMovableMarks", { name: "Hex y Marca del cazador terminan con el combate", hint: "v1.1.2 (regla de casa): al terminar el combate se termina su concentración; en el siguiente hay que lanzarlo otra vez. Los demás conjuros de concentración siguen.", config: true, type: Boolean, default: true });
+  reg("llmLog", { name: "Registrar el intercambio con el LLM", hint: "v1.1.2: guarda en el log de GM-Auto el prompt enviado y la respuesta del LLM (sin claves ni cabeceras; 32 KB por entrada).", config: true, type: Boolean, default: true });
   reg("llmRotationTurns", { name: "Turnos de rotación que pide el LLM", hint: "Después se repiten en ciclo.", config: true, type: Number, default: 3, range: { min: 1, max: 10, step: 1 } });
   game.settings.register(MOD, "llmBackends", { scope: "client", config: false, type: Array, default: [] });
   initDungeon(core); // v0.6.0: ajustes, hooks y API del ciclo de partida
@@ -6731,7 +6855,7 @@ Hooks.once("init", () => {
   ext.combatRequest = (userId, data) => combatApi.handleRequest(userId, data);
   aiActions = initAiActions({
     MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), hpOf: (t) => hpOf(t), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t),
-    markDefeated: (t) => markDefeated(t), onPcDamaged: (...a) => onPcDamaged(...a), combatApi: () => combatApi,
+    markDefeated: (t) => markDefeated(t), onPcDamaged: (...a) => onPcDamaged(...a), combatApi: () => combatApi, markPcDead: (a, why) => markPcDead(a, why), // v1.1.2
     avgDamage: (a, o) => avgDamage(a, o), checkEndFor: (t) => (t?.actor ? checkEndForActor(t.actor, "conjuro") : null),
     v111: () => v111 // v1.1.1
   });
@@ -6741,6 +6865,13 @@ Hooks.once("init", () => {
     tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b),
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   v111.executorHooks();
+  // v1.1.2: usos por turno, efectos duplicados, marcas movibles, librarse de estados, Desviar ataques.
+  v112 = initV112({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), hpOf: (t) => hpOf(t),
+    isExecutor: () => state.executor, net: () => ext.net, combatApi: () => combatApi, v111: () => v111, turnKey: (c) => turnKey(c),
+    tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), tokensOfActor: (a) => tokensOfActor(a), extendAiDeadline: (id, ms) => (id ? extendAiDeadline(id, ms) : null),
+    canSee: (sc, a, b) => canSee(sc, a, b), markDefeated: (t) => markDefeated(t),
+    combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
+  v112.executorHooks();
   game.settings.registerMenu(MOD, "llmMenu", {
     name: "Backends LLM", label: "Configurar", icon: "fas fa-robot", restricted: true, type: LlmConfigApp,
     hint: "Nombre, tipo (openai_compat / gemini), URL, modelo y API key. Se guardan solo en este navegador: configúralos en el de GM-Servidor."
@@ -6861,6 +6992,7 @@ Hooks.once("ready", () => {
   // v0.7.0: hooks del cliente del combate (economía de acciones, crítico del daño extra, maestrías con Midi).
   combatApi?.clientInit(ext.net);
   v111?.clientInit(ext.net); // v1.1.1
+  v112?.clientInit(ext.net); // v1.1.2
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
   if (game.user.isGM) Object.assign(globalThis, { poc: game.modules.get(MOD).api, npc, enc, llm });
   refreshExecutor(true);

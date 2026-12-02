@@ -16,6 +16,7 @@
 //        combatOfToken, rollPcSave }
 
 import * as V from "../rules/v111.mjs";
+import * as V112 from "../rules/v112.mjs"; // v1.1.2
 import { ownerUserOf } from "./prompt.mjs";
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -348,16 +349,32 @@ export function initV111(ctx) {
     }
   }
 
+  /** v1.1.2 (punto 18): efecto de concentración del actor ligado a un objeto (dnd5e: origin del objeto o flags.dnd5e.item). */
+  function concentrationOf(actor, item) {
+    if (!actor || !item) return null;
+    return list(actor.effects).find((e) => e.statuses?.has?.("concentrating") && (e.origin === item.uuid || String(e.origin ?? "").startsWith(`${item.uuid}.`)
+      || e.flags?.dnd5e?.item?.id === item.id || e.flags?.dnd5e?.itemData?._id === item.id)) ?? null;
+  }
+  /** v1.1.2 (punto 18): olvida las elecciones de una concentración que termina. */
+  function forgetChoices(concId) {
+    if (!concId) return;
+    for (const k of [...choices.keys()]) if (k.endsWith(`|${concId}`)) choices.delete(k);
+  }
+
   /* ======================= Elegir un efecto (15) ======================= */
   async function chooseAlternative(actor, origin, src) {
     const effects = list(actor.effects).filter((e) => e.origin === origin);
     const groups = V.alternativeEffectGroups(effects.map((e) => ({ id: e.id, name: e.name })));
     if (!groups.length) return;
     const scene = watchedToken(actor)?.parent;
+    // v1.1.2 (punto 18): la elección va ligada al LANZAMIENTO (su efecto de concentración), no al actor: un lanzamiento
+    // nuevo (gasta espacio: otra concentración) vuelve a preguntar; mover la marca (misma concentración) la reutiliza.
+    const conc = concentrationOf(src.actor, src.item);
     for (const g of groups) {
-      const key = `${src.actor?.id ?? origin}|${g.root}`;
-      let pick = choices.get(key) ?? null;
-      let how = pick ? "recordada" : null;
+      const key = `${src.actor?.id ?? origin}|${g.root}|${conc?.id ?? "sin-concentracion"}`;
+      const dec = V112.markChoiceDecision({ consumesSlot: !conc || !choices.has(key), remembered: choices.get(key) ?? null });
+      let pick = dec.ask ? null : dec.use;
+      let how = pick ? "recordada (mismo lanzamiento)" : null;
       if (!pick) {
         const owner = src.actor ? ownerUserOf(src.actor, game.users) : null;
         const ans = owner ? await ctx.combatApi().prompts.ask({ userId: owner.id, kind: "choice", title: g.root, timeoutMs: 30000,
@@ -369,7 +386,7 @@ export function initV111(ctx) {
       }
       const drop = g.options.filter((o) => o.label !== pick).map((o) => o.id).filter((id) => actor.effects.get(id));
       if (drop.length) await actor.deleteEmbeddedDocuments("ActiveEffect", drop, { [MOD]: { v111: true } }).catch(() => {});
-      await ctx.addEvent({ type: "effect-choice", actor: actor.name, root: g.root, options: g.options.map((o) => o.label), chosen: pick, how, removed: drop.length });
+      await ctx.addEvent({ type: "effect-choice", actor: actor.name, root: g.root, options: g.options.map((o) => o.label), chosen: pick, how, removed: drop.length, concentration: conc?.id ?? null, why: dec.why });
       if (scene) await ctx.say(scene, `<p><i>${esc(g.root)} sobre ${esc(actor.name)}: ${esc(V.optionLabelEs(pick))}.</i></p>`);
     }
   }
@@ -396,9 +413,15 @@ export function initV111(ctx) {
 
   /* ======================= Registro de los PJ y desglose del daño (1, 3) ======================= */
   const breakdowns = new Map(); // `${attacker}|${target}` → { parts, timer, hpBefore, scene, attacker, target }
+  // v1.1.2 (punto 8): ejecuciones ya procesadas (identificador de ejecución, no ventana de tiempo).
+  const execs = new V112.ExecRegistry();
   async function handlePcRoll(user, data) {
     const actor = await fromUuid(data.actorUuid).catch(() => null);
     if (!actor || !actor.testUserPermission?.(user, "OWNER")) return { ok: false };
+    if (!execs.first(data.execId)) {
+      await ctx.addEvent({ type: "dup-request", op: "pc-roll", kind: data.kind, pc: actor.name, item: data.item ?? null, execId: String(data.execId).slice(0, 120), total: execs.dups });
+      return { ok: true, dup: true };
+    }
     const attacker = data.tokenUuid ? await fromUuid(data.tokenUuid).catch(() => null) : null;
     const atk = attacker?.documentName === "Token" ? attacker : watchedToken(actor);
     if (!atk) return { ok: false };
@@ -412,7 +435,8 @@ export function initV111(ctx) {
       for (const tok of targets) {
         const ac = Number(tok.actor.system?.attributes?.ac?.value) || null;
         const hit = data.fumble ? false : data.crit ? true : ac !== null && Number(data.total) >= ac;
-        await ctx.addEvent({ type: "pc-attack", pc: atk.name, item: data.item, activity: data.activity, target: tok.name, total: data.total, ac, hit, crit: !!data.crit, fumble: !!data.fumble, advMode: data.advMode ?? "normal" });
+        await ctx.addEvent({ type: "pc-attack", pc: atk.name, item: data.item, activity: data.activity, target: tok.name, total: data.total, ac, hit, crit: !!data.crit, fumble: !!data.fumble, advMode: data.advMode ?? "normal",
+          d20: data.d20 ?? null, formula: data.formula ? String(data.formula).slice(0, 80) : null, execId: data.execId ?? null });
         await onAttackResolved({ attacker: atk, target: tok, hit });
       }
       return { ok: true };
@@ -422,22 +446,40 @@ export function initV111(ctx) {
         if (ctx.isPC(tok)) continue;
         const k = `${atk.id}|${tok.id}`;
         let b = breakdowns.get(k);
-        if (!b) { b = { parts: [], scene: tok.parent, attacker: atk, target: tok, hpBefore: ctx.hpOf(tok).value }; breakdowns.set(k, b); }
+        if (!b) { b = { parts: [], scene: tok.parent, attacker: atk, target: tok, hpBefore: ctx.hpOf(tok).value, execIds: [], tries: 0 }; breakdowns.set(k, b); }
+        if (data.execId) b.execIds.push(data.execId);
         for (const p of (data.parts ?? []).slice(0, 10)) b.parts.push({ source: data.item ?? "?", formula: String(p.formula ?? "").replace(/\[[^\]]*\]/g, "").replace(/\s+/g, "").slice(0, 40), total: Number(p.total) || 0, type: p.type ?? null });
         clearTimeout(b.timer);
         b.timer = setTimeout(() => flushBreakdown(k).catch(() => {}), 6000);
       }
       return { ok: true };
     }
+    // v1.1.2 (punto 11): curaciones y PG temporales de los PJ (antes no quedaban en el log).
+    if (data.kind === "heal") {
+      const list = targets.length ? targets : [atk];
+      const before = list.map((t) => ({ t, hp: ctx.hpOf(t).value, temp: Number(t.actor?.system?.attributes?.hp?.temp) || 0 }));
+      const parts = (data.parts ?? []).slice(0, 6).map((p) => ({ formula: String(p.formula ?? "").replace(/\[[^\]]*\]/g, "").slice(0, 40), total: Number(p.total) || 0, type: p.type ?? "healing" }));
+      setTimeout(() => {
+        ctx.addEvent({ type: "pc-heal", pc: atk.name, item: data.item ?? null, activity: data.activity ?? null, execId: data.execId ?? null,
+          parts: parts.map((p) => `${p.formula} ${p.type} = ${p.total}`), total: parts.reduce((s, p) => s + p.total, 0),
+          targets: before.map(({ t, hp, temp }) => `${t.name}: ${hp}${temp ? `+${temp}` : ""} → ${ctx.hpOf(t).value}${Number(t.actor?.system?.attributes?.hp?.temp) ? `+${Number(t.actor?.system?.attributes?.hp?.temp)}` : ""} PG`) }).catch(() => {});
+      }, 3000);
+      return { ok: true };
+    }
     return { ok: false };
   }
   async function flushBreakdown(k) {
     const b = breakdowns.get(k);
-    breakdowns.delete(k);
-    if (!b?.parts.length) return;
+    if (!b?.parts.length) { breakdowns.delete(k); return; }
     const hp = ctx.hpOf(b.target);
+    // v1.1.2 (punto 13): si los PG aún no han cambiado (daño de un área, salvaciones en curso), se espera un poco más.
+    const total = b.parts.reduce((s, p) => s + p.total, 0);
+    const dec = V112.hpAfterDecision({ hpBefore: b.hpBefore, hpNow: hp.value, total, tries: b.tries });
+    if (!dec.flush) { b.tries += 1; b.timer = setTimeout(() => flushBreakdown(k).catch(() => {}), 6000); return; }
+    breakdowns.delete(k);
     const state = V.hpState(hp.value, hp.max);
-    await ctx.addEvent({ type: "pc-damage", pc: b.attacker.name, target: b.target.name, parts: b.parts.map((p) => `${p.source}: ${p.formula} ${p.type ?? ""} = ${p.total}`), total: b.parts.reduce((s, p) => s + p.total, 0), hpBefore: b.hpBefore, hpAfter: hp.value, state });
+    await ctx.addEvent({ type: "pc-damage", pc: b.attacker.name, target: b.target.name, parts: b.parts.map((p) => `${p.source}: ${p.formula} ${p.type ?? ""} = ${p.total}`), total, hpBefore: b.hpBefore, hpAfter: dec.hpAfter, state,
+      ...(dec.note ? { note: dec.note } : {}), execIds: b.execIds.slice(0, 6) });
     await ctx.say(b.scene, `<p><i>${esc(V.breakdownLine({ attacker: b.attacker.name, target: b.target.name, parts: b.parts, state, damageEs: DAMAGE_ES }))}</i></p>`);
   }
 
@@ -455,23 +497,46 @@ export function initV111(ctx) {
       const targets = [...(game.user.targets ?? [])].map((t) => t.document?.uuid).filter(Boolean);
       return { item, actor, tok, targets };
     };
+    // v1.1.2 (punto 8): dnd5e 6 llama a la vez a `dnd5e.rollAttack` y a su alias `dnd5e.rollAttackV2` (y lo mismo con el
+    // daño): cada tirada se enviaba dos veces. Un solo envío por tirada (la misma lista de tiradas en los dos hooks) y un
+    // identificador de ejecución que el ejecutor deduplica.
+    const sentRolls = new WeakSet();
+    const execOf = (rolls, activity, phase) => {
+      const r = rolls?.[0];
+      let use = null;
+      try { use = globalThis.MidiQOL?.Workflow?.workflowFor?.(activity)?.id ?? null; } catch (err) { use = null; }
+      if (r?.options) r.options.dgExec ??= foundry.utils.randomID();
+      return V112.execId({ use: `${use ?? "roll"}:${r?.options?.dgExec ?? "?"}`, phase });
+    };
     const onAttack = (rolls, data) => {
       try {
+        if (!rolls || sentRolls.has(rolls)) return;
+        sentRolls.add(rolls);
         const c = ctxOf(data?.subject);
         if (!c || !c.targets.length) return;
         const r = rolls?.[0];
         if (!r) return;
         const am = Number(r.options?.advantageMode ?? 0);
+        const d20 = r.d20?.results?.map?.((x) => x.result) ?? null;
         send({ kind: "attack", actorUuid: c.actor.uuid, tokenUuid: c.tok?.uuid, item: c.item?.name, activity: data.subject?.name ?? null, targets: c.targets,
-          total: r.total, crit: !!r.isCritical, fumble: !!r.isFumble, advMode: am > 0 ? "ventaja" : am < 0 ? "desventaja" : "normal" });
+          total: r.total, crit: !!r.isCritical, fumble: !!r.isFumble, advMode: am > 0 ? "ventaja" : am < 0 ? "desventaja" : "normal",
+          d20, formula: r.formula ?? null, execId: execOf(rolls, data?.subject, "attack") });
       } catch (err) { /* nada */ }
     };
     const onDamage = (rolls, data) => {
       try {
+        if (!rolls || sentRolls.has(rolls)) return;
+        sentRolls.add(rolls);
         const c = ctxOf(data?.subject);
-        if (!c || !c.targets.length || data?.subject?.type === "heal") return;
+        if (!c) return;
         const parts = (rolls ?? []).map((r) => ({ formula: r.formula, total: r.total, type: r.options?.type ?? null }));
-        if (parts.length) send({ kind: "damage", actorUuid: c.actor.uuid, tokenUuid: c.tok?.uuid, item: c.item?.name, targets: c.targets, parts });
+        if (data?.subject?.type === "heal") {
+          // v1.1.2 (punto 11): curaciones y PG temporales; sin objetivo marcado, el propio PJ.
+          if (parts.length) send({ kind: "heal", actorUuid: c.actor.uuid, tokenUuid: c.tok?.uuid, item: c.item?.name, activity: data.subject?.name ?? null, targets: c.targets, parts, execId: execOf(rolls, data?.subject, "heal") });
+          return;
+        }
+        if (!c.targets.length) return;
+        if (parts.length) send({ kind: "damage", actorUuid: c.actor.uuid, tokenUuid: c.tok?.uuid, item: c.item?.name, targets: c.targets, parts, execId: execOf(rolls, data?.subject, "damage") });
         scheduleTemplateCleanup(data?.subject);
       } catch (err) { /* nada */ }
     };
@@ -517,10 +582,11 @@ export function initV111(ctx) {
 
   /* ======================= Ejecutor: hooks ======================= */
   function executorHooks() {
+    Hooks.on("deleteCombat", () => { if (isExec()) execs.clear(); }); // v1.1.2 (punto 8): el registro dura lo que el combate
     Hooks.on("createActiveEffect", (effect, options) => { onCreateEffect(effect, options).catch((err) => ctx.addEvent({ type: "error", where: "v111-createEffect", msg: err.message })); });
     Hooks.on("deleteActiveEffect", (effect) => {
       if (!isExec()) return;
-      if (effStatuses(effect).includes("concentrating")) { const a = actorOfEffect(effect); if (a) onConcentrationEnded(a, effect).catch(() => {}); }
+      if (effStatuses(effect).includes("concentrating")) { const a = actorOfEffect(effect); forgetChoices(effect.id); if (a) onConcentrationEnded(a, effect).catch(() => {}); }
       starts.delete(effect.uuid);
     });
     Hooks.on("combatTurnChange", (combat, prior, current) => { onTurnChange(combat, prior, current).catch((err) => ctx.addEvent({ type: "error", where: "v111-turn", msg: err.message })); });
@@ -540,7 +606,8 @@ export function initV111(ctx) {
 
   /** Petición del cliente: mover la marca (29). */
   function noteMarkMove(actor) { if (actor) markMoves.set(actor.id, Date.now()); }
+  // v1.1.2 (punto 18): al terminar una concentración se olvidan sus elecciones y su "mover la marca".
 
-  return { V, clientInit, executorHooks, onPreCreateEffect, removeStatus, marksFor, addMark, onAttackResolved, handlePcRoll, noteMarkMove,
+  return { V, clientInit, executorHooks, onPreCreateEffect, removeStatus, marksFor, addMark, onAttackResolved, handlePcRoll, noteMarkMove, concentrationOf, forgetChoices, originOf,
     immunitiesOf, saveRulesOf, releaseGrapplesBy, onHostileDeath, fire, starts };
 }

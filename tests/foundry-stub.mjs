@@ -11,6 +11,59 @@ export class Coll extends Map {
   [Symbol.iterator]() { return this.values(); }
 }
 
+/**
+ * v1.1.2 (punto 28): combates del simulador con la API de documentos que usa el módulo (Combat#createEmbeddedDocuments,
+ * getFlag/setFlag). Las pruebas montan combates como objetos sueltos; al guardarlos en game.combats se completan.
+ */
+export function mkCombatant(data = {}) {
+  const cb = { id: data.id ?? `cbt${Math.random().toString(36).slice(2, 8)}`, flags: {}, ...data };
+  cb.getFlag ??= function (m, k) { return this.flags?.[m]?.[k]; };
+  cb.setFlag ??= async function (m, k, v) { ((this.flags ??= {})[m] ??= {})[k] = v; return this; };
+  cb.unsetFlag ??= async function (m, k) { delete this.flags?.[m]?.[k]; return this; };
+  cb.update ??= async function (d) { Object.assign(this, d); return this; };
+  return cb;
+}
+export class CombatColl extends Coll {
+  set(id, c) {
+    if (c && typeof c === "object") {
+      c.flags ??= {};
+      c.getFlag ??= function (m, k) { return this.flags?.[m]?.[k]; };
+      c.setFlag ??= async function (m, k, v) { ((this.flags ??= {})[m] ??= {})[k] = v; return this; };
+      c.update ??= async function (d) { Object.assign(this, d); return this; };
+      c.createEmbeddedDocuments ??= async function (type, list) {
+        if (type !== "Combatant") throw new Error(`stub: tipo incrustado ${type} no simulado en Combat`);
+        const out = (list ?? []).map((d) => mkCombatant(d));
+        for (const x of out) this.combatants.set(x.id, x);
+        return out;
+      };
+      c.deleteEmbeddedDocuments ??= async function (type, ids) { for (const i of ids ?? []) this.combatants.delete(i); return ids; };
+    }
+    return super.set(id, c);
+  }
+}
+
+/**
+ * v1.1.2 (punto 28): un error inesperado del módulo durante la integración hace fallar la suite (antes solo se veía en la
+ * salida, que `npm test` manda a /dev/null). Las pruebas que provocan un error a propósito lo declaran con `expectError`.
+ */
+export const consoleErrors = [];
+const expected = [];
+export const expectError = (re) => { expected.push(re); };
+const origError = console.error.bind(console);
+console.error = (...a) => {
+  const text = a.map((x) => (x instanceof Error ? `${x.message}` : String(x))).join(" ");
+  const i = expected.findIndex((re) => re.test(text));
+  if (i >= 0) expected.splice(i, 1); else consoleErrors.push(text);
+  origError(...a);
+};
+export function assertNoUnexpectedErrors() {
+  if (consoleErrors.length) {
+    process.stderr.write(`errores inesperados en la integración (${consoleErrors.length}):\n  ${consoleErrors.join("\n  ")}\n`);
+    return false;
+  }
+  return true;
+}
+
 const hooks = new Map();
 let hid = 0;
 globalThis.Hooks = {
@@ -76,7 +129,7 @@ globalThis.game = {
     async set(m, k, v) { settings.set(`${m}.${k}`, v); registered.get(`${m}.${k}`)?.onChange?.(v); return v; }
   },
   socket: { on() {}, emit(ch, msg) { sockets.push(msg); } },
-  actors: new Coll(), scenes: new Coll(), combats: new Coll(), folders: new Coll(), tables: new Coll(), macros: new Coll(), packs: new Coll()
+  actors: new Coll(), scenes: new Coll(), combats: new CombatColl(), folders: new Coll(), tables: new Coll(), macros: new Coll(), packs: new Coll()
 };
 game.users.activeGM = gmUser;
 export const setSetting = (k, v) => settings.set(`mazmorras-diarias.${k}`, v);

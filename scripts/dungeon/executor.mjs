@@ -422,7 +422,61 @@ export class Executor {
     return { runId };
   }
 
-  async reqStart(userId, { runId } = {}) {
+  /**
+   * v1.1.2 (punto 20, decisión del usuario 02/12): si la mazmorra se va a jugar en modo alternativo (sin Midi, o la
+   * pestaña de GM-Auto oculta), se avisa a todos los jugadores de la sala de sus límites duros y se pregunta si quieren
+   * entrar. Quien no entra (o no contesta en 45 s) sale de la sala SIN gastar la partida. Si el creador no entra, la sala
+   * sigue en LOBBY. La escena que mira GM-Auto no cuenta (logs H e I).
+   */
+  async confirmAltMode(userId, runId, reasons) {
+    const run = this.store.run(runId);
+    if (!run || run.phase !== PHASE.LOBBY) return;
+    this.event({ type: "alt-mode", run: runId, reasons, members: run.members.map((m) => this.userName(m.userId)) });
+    const limits = this.core.altModeLimits?.() ?? [];
+    const html = `<p>La mazmorra se jugará en <b>modo alternativo</b>: ${reasons.join("; ")}.</p><p>Límites duros:</p><ul>${limits.map((l) => `<li>${l}</li>`).join("")}</ul><p>¿Quieres entrar igualmente? Si no entras, <b>no gastas la partida de hoy</b>.</p>`;
+    const gms = this.g.users.filter((u) => u.isGM && u.active && u.id !== this.g.user.id).map((u) => u.id);
+    if (gms.length) this.notice(gms, `Sala de ${this.userName(run.creatorId)}: modo alternativo (${reasons.join("; ")}). Se pregunta a los jugadores si entran.`, "warn");
+    const answers = await Promise.all(run.members.map(async (m) => {
+      const a = await this.core.askUser({ userId: m.userId, kind: "alt-mode", title: "Modo alternativo", html, timeoutMs: 45000,
+        buttons: [{ id: "enter", label: "Entrar" }, { id: "leave", label: "No entrar" }] });
+      const answer = a.answered ? a.button : a.timedOut ? "plazo" : a.why ?? "sin respuesta";
+      this.event({ type: "alt-mode-answer", run: runId, user: this.userName(m.userId), answer, ms: a.ms ?? null });
+      return { userId: m.userId, enter: a.answered && a.button === "enter" };
+    }));
+    const out = answers.filter((x) => !x.enter).map((x) => x.userId);
+    if (out.includes(run.creatorId)) {
+      this.notice(run.members.map((m) => m.userId), "El creador no entra en modo alternativo: la sala sigue abierta. Nadie ha gastado la partida.", "warn");
+      this.event({ type: "alt-mode-cancel", run: runId, why: "el creador no entra" });
+      return;
+    }
+    if (out.length) {
+      await this.store.mutate((s) => {
+        const r = s.runs[runId];
+        if (!r || r.phase !== PHASE.LOBBY) return;
+        r.members = r.members.filter((m) => !out.includes(m.userId));
+        renumber(r);
+      });
+      this.notice(out, "No has entrado en la mazmorra (modo alternativo). No has gastado la partida de hoy.", "info");
+    }
+    if (!this.store.run(runId)?.members?.length) return;
+    try { await this.reqStart(userId, { runId }, { altConfirmed: true }); } catch (err) {
+      this.event({ type: "alt-mode-start-error", run: runId, msg: err.message });
+      this.notice([userId], `No se pudo iniciar la mazmorra: ${err.message}`, "warn");
+    }
+  }
+
+  async reqStart(userId, { runId } = {}, { altConfirmed = false } = {}) {
+    // v1.1.2 (punto 20): confirmación del modo alternativo antes de crear nada ni gastar.
+    if (!altConfirmed) {
+      const run0 = this.store.run(runId);
+      if (!run0 || run0.phase !== PHASE.LOBBY) throw new DgError("room-started");
+      if (run0.creatorId !== userId) throw new DgError("not-creator");
+      const reasons = this.core.altModeReasons?.() ?? [];
+      if (reasons.length) {
+        this.confirmAltMode(userId, runId, reasons).catch((err) => this.event({ type: "alt-mode-error", run: runId, msg: err.message }));
+        return { runId, altMode: reasons };
+      }
+    }
     const templates = await this.refreshTemplates();
     const removed = [];
     let summary = null;

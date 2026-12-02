@@ -2,6 +2,98 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.2] - 2026-12-02
+
+Backlog 1.1.2 completo (28 puntos): consola F12 y logs G, H e I. Reconocimiento con el orden de la fundación §4 (datos →
+`system.identifier` → tabla `rules/*-rules.js` → texto acotado) y validación por el log (regla de trabajo 8): cada punto
+deja eventos para comprobarlo. Fuentes: repo en `v1.1.1` (`f250eed`) y Midi-QOL `v14.7.1` (rama `dnd5e-6.1`).
+
+### Fixed
+- **Cobertura: tras *Atacar* no se atacaba (3).** La ventana usaba `net`, que solo existía dentro de `clientInit`: el
+  `ReferenceError` se tragaba en el `.then` y no llegaba ni la nota ni el ataque (por eso el log G no tenía ningún evento
+  de cobertura). Con cobertura total, el mismo error dejaba atacar. Ahora la nota se envía y el uso se relanza sobre la
+  **actividad real** del actor (no la copia de trabajo de dnd5e/Midi); si falla, aviso al jugador y `pc-cover` con el error.
+  Lo mismo para los relanzamientos de la economía y de la comprobación de alcance.
+- **Peticiones de los PJ duplicadas (8).** dnd5e 6 llama a la vez a `dnd5e.rollAttack` y a su alias `rollAttackV2` (y a
+  `rollDamage`/`rollDamageV2`): cada tirada se enviaba dos veces y el desglose sumaba el doble. Un envío por tirada e
+  **identificador de ejecución** (workflow o tirada + fase) que el ejecutor deduplica (`dup-request`). Las maestrías,
+  una por impacto.
+- **Látigo de espinas (6):** la validación usa el alcance de la **actividad** (30 ft) antes que el cuerpo a cuerpo.
+- **PJ en la casilla de otro (7):** se atraviesa, pero no se termina en ella (cadáveres, NPC a 0 PG, incapacitados y
+  Diminutos no ocupan). `move-blocked` con "ocupada".
+- **Hex (18):** la característica se pregunta solo al lanzar (otra concentración); mover la marca la reutiliza. La
+  elección va ligada a la concentración y se olvida al terminarla. Antes se recordaba entre mazmorras.
+- **`ai-immune-swap` con motivo falso (17):** sin tipo de daño ya no dice "inmune".
+- **`pc-damage` con `hpAfter` viejo (13):** espera a que cambien los PG (hasta 3 × 6 s); si no, `hpAfter: null` y nota.
+- **Avisos de API obsoleta (1, 2):** `EDGE_SENSE_TYPES` / `EDGE_DIRECTIONS`; `resultUuid` no toca los getters viejos de
+  `TableResult` (filas de texto → `null`).
+- **Error del stub de integración (28):** el simulador tiene `Combat#createEmbeddedDocuments`; un error inesperado del
+  módulo en la integración **hace fallar** la suite.
+- **Efecto duplicado (15):** el mismo uso (origen + momento, o workflow de Midi) no crea dos efectos (`effect-dedup`).
+- **Regiones con círculos o anillos (24):** las formas circulares de Foundry 14 se ignoraban al poblar.
+
+### Added
+- **Motor de rasgos de las criaturas (21; con 10, 12, 16 y 17):** cada actividad tiene familia (`attack`, `save-damage`,
+  `save-condition`, `drain-heal`, `heal`, `on-death`, `reactive`, `utility`, `unsupported`) con `detect` / `canUse` en
+  `rules/v112.mjs` y tabla `rules/trait-rules.js`. Los reactivos (*Cubo de moco*) y los no soportados no se ofrecen a la
+  IA (`ai-trait-filter`, `ai-trait-unsupported`); el LLM solo recibe como acciones los rasgos ejecutables.
+  *Encantar* (salvación con estado en el texto) se resuelve con la salvación del PJ en su navegador y el estado con
+  inmunidades. *Consumir vida* (`drain-heal`) solo con un PJ a 0 PG a 5 ft y si necesita curarse; acción adicional (no
+  sustituye al ataque); evento `ai-drain`.
+- **Concesiones de la economía (4):** *Ráfaga de golpes* da dos golpes (tres a nivel 10) por una acción adicional y un
+  punto; el segundo no cuenta ni consume. Tabla `rules/grant-rules.js`; evento `pc-grant`.
+- **Atacante salvaje (5):** ventana en cada impacto con arma mientras no se haya usado en el turno (con Midi, antes del
+  daño); dobla los dados del arma y aplica el mayor (`{1d8,1d8}kh`). Los usos "una vez por turno" mal importados se
+  devuelven al empezar el turno del PJ (`uses-per-turn`).
+- **Desviar ataques (26):** reacción del módulo al impactar, **antes del daño**, con Midi (`AttackRollComplete` /
+  `DamageRollComplete` + `setDamageRolls`) y en el plan B. Reduce antes de resistencias; nunca cura. Si queda en 0 y hay
+  puntos y criaturas a 5 ft (regla de casa), ventana de redirigir con la lista (preselección solo si el objetivo marcado
+  está en ella). Midi deja de ofrecer la actividad por su cuenta (`midi-qol.ReactionFilter`). Eventos `pc-reaction`,
+  `pc-redirect`.
+- **Librarse de estados (25):** al empezar el turno, ventana para escapar de Agarrado/Apresado con Atletismo o
+  Acrobacias (gasta la acción; `pc-escape`); al terminarlo, repetir la salvación de los estados que lo permiten
+  (`pc-repeat-save`).
+- **Modo alternativo al entrar (20):** si no hay Midi o la pestaña de GM-Auto está oculta, cada jugador de la sala
+  confirma si entra (45 s); quien no entra no gasta la partida. Eventos `dg-alt-mode`, `dg-alt-mode-answer`.
+- **Movimiento incorpóreo (22):** la IA atraviesa criaturas y muros como terreno difícil (`ai-move-trait`).
+- **Reparto por zonas (24):** las criaturas de la reserva se reparten entre las zonas conectadas de la región (formas
+  separadas, anillos, trozos partidos por muros); `encounter-populate` lista formas y zonas.
+- **Registro (9, 11, 19, 23):** `ai-oa` con el camino y la casilla de salida; `pc-heal` (curaciones y PG temporales);
+  `ai-attack` con Midi lleva `d20` y `formula`; `llm-request` / `llm-response` con el prompt y la respuesta (sin
+  credenciales, 32 KB por entrada, ajuste `llmLog`), enlazados con `ai-target` / `ai-substitute` por `llmId`.
+- **Paso brumoso (27):** el movimiento tras un teletransporte no provoca AO del hostil (`ai-oa-skip`).
+- Ajustes nuevos: `deflectAttacks`, `deflectRedirectFt` (5), `escapePrompt`, `endMovableMarks`, `llmLog`.
+
+### Changed (reglas de casa)
+- Hex y Marca del cazador terminan con el combate (`concentration-ended-combat`); los demás conjuros de concentración no.
+- Redirigir de Desviar ataques a 5 ft también contra ataques a distancia.
+
+### Cómo se valida en el log
+| Punto | Evento | Qué esperar |
+|---|---|---|
+| 3 | `pc-cover` | `decision: "atacar"`, `launched: true` y después el `pc-attack` del mismo PJ |
+| 4 | `pc-grant` | Ráfaga: `used 1/2` y `2/2`, `consumed: false` en el segundo |
+| 5 | `pc-on-hit`, `uses-per-turn` | `option: "usado"` con `formulaAfter` `{XdY,XdY}kh`; usos devueltos al empezar turno |
+| 6 | `pc-use-blocked` | motivo, `distFt`, `reachFt` y `reachSource` (Látigo de espinas ya no sale) |
+| 7 | `move-blocked` | "ocupada" con la casilla |
+| 8 | `pc-attack`, `dup-request` | un `pc-attack` por tirada; `dup-request` si llega repetida |
+| 9 | `ai-oa` | `path`, `exitCell` |
+| 11 | `pc-heal` | partes, total y PG antes → después |
+| 13 | `pc-damage` | `hpAfter` distinto de `hpBefore` o `null` con nota |
+| 15 | `effect-dedup` | el segundo efecto del mismo uso no se crea |
+| 16 | `ai-drain`, `ai-trait-skip` | solo con un PJ a 0 PG |
+| 17 | `ai-immune-swap` | motivo "sin tipo de daño" o "inmune" de verdad |
+| 18 | `effect-choice`, `concentration-ended-combat` | `how: "jugador"` al lanzar, `recordada (mismo lanzamiento)` al mover |
+| 19 | `ai-attack` (`via: "midi"`) | `d20` y `formula` |
+| 20 | `dg-alt-mode`, `dg-alt-mode-answer` | respuesta de cada jugador; quien no entra sin `spend` |
+| 21, 10, 12 | `ai-trait-filter`, `ai-trait-unsupported`, `ai-use` (`family`) | familia y motivo |
+| 22 | `ai-move-trait` | casillas cruzadas |
+| 23 | `llm-request`, `llm-response` | mismo `llmId` en `ai-target` |
+| 24 | `encounter-populate` | `formas`, `zonas` con criaturas en varias |
+| 25 | `pc-escape`, `pc-repeat-save` | CD, tirada, resultado y `actionSpent` |
+| 26 | `pc-reaction`, `pc-redirect` | `damageBefore`, `reduction`, `damageAfter`; objetivo y salvación |
+| 27 | `ai-oa-skip` | `why: "teletransporte"` |
+
 ## [1.1.1] - 2026-12-01
 
 Arreglos de los registros D, E y F (30/11 y 01/12) y las funciones aprobadas el 01/12: marcas de ventaja, elegir un

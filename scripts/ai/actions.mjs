@@ -10,6 +10,7 @@
 
 import { optionValue, castLevel, saveDamage, acReactionBonus } from "./tactics.mjs";
 import { isDeathTrait, effectSleeps, immunityBlocks, conditionImmunities } from "../rules/v111.mjs"; // v1.1.1
+import { classifyTrait, traitCanUse } from "../rules/v112.mjs"; // v1.1.2 (punto 21)
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -24,6 +25,31 @@ export function initAiActions(ctx) {
     if (units === "mi") return n * 5280;
     return n;
   };
+
+  /**
+   * v1.1.2 (punto 21): familia de una actividad (motor de rasgos en código; la IA solo elige entre lo que se puede usar).
+   * Orden de reconocimiento: datos → identificador → tabla (rules/trait-rules.js) → texto acotado (original de Babele).
+   */
+  const textOf = (item) => {
+    const bp = item?.flags?.babele?.originalPayload ?? {};
+    return `${typeof bp.description === "string" ? bp.description : bp.system?.description?.value ?? ""} ${item?.system?.description?.value ?? ""}`;
+  };
+  function familyOf(item, a, { isDeath = false } = {}) {
+    return classifyTrait({
+      itemType: item?.type, identifier: item?.system?.identifier ?? "", activityType: a?.type, activationType: a?.activation?.type ?? "",
+      hasDamage: (a?.damage?.parts?.length ?? 0) > 0, effectStatuses: statusesOf(a), hasEffects: list(a?.effects).length > 0, isDeath,
+      text: textOf(item), siblingTypes: list(item?.system?.activities).filter((x) => x !== a).map((x) => x.type)
+    });
+  }
+  // Un aviso por criatura y rasgo (no en cada turno).
+  const filtered = new Set();
+  function noteFiltered(actor, item, a, fam) {
+    const k = `${actor?.id}|${item?.id}|${a?.id}`;
+    if (filtered.has(k)) return;
+    filtered.add(k);
+    ctx.addEvent({ type: fam.family === "unsupported" ? "ai-trait-unsupported" : "ai-trait-filter", npc: actor?.name, trait: `${item?.name}${a?.name ? ` / ${a.name}` : ""}`,
+      family: fam.family, source: fam.source, why: fam.why }).catch?.(() => {});
+  }
 
   /** Espacios libres por nivel { 1: n, … } (y el de pacto como su nivel). */
   function freeSlots(actor) {
@@ -114,6 +140,10 @@ export function initAiActions(ctx) {
         const death = isDeathTrait({ activationType: a.activation?.type ?? "", name: `${item.name} ${a.name ?? ""}`, description: `${item.flags?.babele?.originalPayload?.description ?? ""} ${item.system?.description?.value ?? ""}`, itemType: item.type });
         if (death !== deathOnly) continue;
         if (!deathOnly && SKIP_ACTIVATION.has(a.activation?.type)) continue;
+        // v1.1.2 (puntos 10, 16, 21): rasgos reactivos o pasivos (Cubo de moco), drenar y curarse (Consumir vida, va por
+        // drainOptions) y rasgos sin mecánica no se ofrecen como acciones.
+        const fam = death ? { family: "on-death", source: "datos", params: {}, why: "rasgo al morir" } : familyOf(item, a);
+        if (!death && ["reactive", "unsupported", "drain-heal"].includes(fam.family)) { if (fam.family !== "drain-heal") noteFiltered(actor, item, a, fam); continue; }
         // Los ataques de arma y los trucos de ataque ya los da attackOptions; aquí solo los conjuros de ataque con nivel.
         if (a.type === "attack" && !(item.type === "spell" && level > 0)) continue;
         if (item.type === "consumable" && a.type !== "heal") continue; // de los consumibles, solo pociones de curación
@@ -130,7 +160,8 @@ export function initAiActions(ctx) {
           mode: rg.touch || (rg.rangeFt || 0) <= 5 ? (rg.self && area ? "ranged" : "melee") : "ranged", reachFt: rg.touch ? 5 : 5,
           rangeFt: rg.self ? 0 : rg.rangeFt || 5, longFt: rg.self ? 0 : rg.rangeFt || 5, self: !!rg.self,
           onSave: a.damage?.onSave ?? "half", recharge: !!a.uses?.recovery?.some?.((r) => r?.period === "recharge"),
-          noDisadvantage: kind !== "attack", forcePlanB: true
+          noDisadvantage: kind !== "attack", forcePlanB: true,
+          family: fam.family, familyWhy: fam.why, conditions: fam.params?.conditions ?? [] // v1.1.2 (punto 21)
         };
         base.avg = avgAt(a);
         base.value = optionValue({ avg: base.avg, kind: kind === "attack" ? "attack" : "save", slotLevel: cost?.type === "slot" ? level : 0, slotsLeft: cost?.type === "slot" ? (cost.slots?.[level] ?? 0) : 0 });
@@ -138,6 +169,51 @@ export function initAiActions(ctx) {
       }
     }
     return out;
+  }
+
+  /**
+   * v1.1.2 (punto 16): rasgos de drenar y curarse (Consumir vida). Solo se ofrecen por esta vía, con canUse (una criatura a
+   * 0 PG a su alcance) y la preferencia táctica (necesita curarse). [{ item, heal, save, params, cost, activation }]
+   */
+  function drainOptions(actor) {
+    const out = [];
+    for (const item of list(actor?.items)) {
+      const acts = list(item.system?.activities);
+      const heal = acts.find((a) => a.type === "heal");
+      if (!heal) continue;
+      const fam = familyOf(item, heal);
+      if (fam.family !== "drain-heal") continue;
+      const save = acts.find((a) => a.type === "save") ?? null;
+      const cost = costOf(actor, item, heal);
+      if (cost?.unavailable) continue;
+      out.push({ item, heal, save, params: { ...fam.params, dc: Number(save?.save?.dc?.value) || fam.params.dc || 10, ability: [...(save?.save?.ability ?? [])][0] ?? fam.params.ability ?? "con" },
+        cost, activation: heal.activation?.type ?? "action", name: item.name, label: item.name, why: fam.why, source: fam.source });
+    }
+    return out;
+  }
+
+  /** Ejecuta un drenaje: salvación del objetivo (PJ en su navegador); si falla, muere y el hostil se cura. */
+  async function drainHeal(scene, token, targetTok, d, canUse) {
+    const combatApi = ctx.combatApi();
+    const actor = token.actor;
+    const { dc, ability } = d.params;
+    const sv = ctx.isPC(targetTok) && combatApi?.rollPcSave
+      ? await combatApi.rollPcSave(targetTok.actor, targetTok, { ability, dc, what: d.name, source: token }).catch((err) => ({ total: null, by: `error: ${err.message}` }))
+      : await npcSaveRoll(targetTok.actor, ability, dc).catch(() => ({ total: null }));
+    const success = sv?.total !== null && sv?.total !== undefined && sv.total >= dc;
+    let healed = 0, before = ctx.hpOf(token).value;
+    if (!success) {
+      if (ctx.isPC(targetTok)) await ctx.markPcDead?.(targetTok.actor, `${token.name}: ${d.name}`).catch?.(() => {});
+      else await ctx.markDefeated(targetTok).catch(() => {});
+      const rolls = await d.heal.rollDamage({}, { configure: false }, { create: true });
+      healed = (rolls ?? []).reduce((s, r) => s + (Number(r.total) || 0), 0);
+      await actor.applyDamage([{ value: healed, type: "healing", properties: new Set() }]);
+    }
+    await payCost(actor, { cost: d.cost, item: d.item, activity: d.heal }, 0).catch(() => null);
+    await ctx.addEvent({ type: "ai-drain", npc: token.name, trait: d.name, family: "drain-heal", canUse: canUse?.why ?? null, target: targetTok.name, ability, dc,
+      save: sv?.total ?? null, saved: success, healed, hp: `${before} → ${ctx.hpOf(token).value}`, activation: d.activation });
+    await ctx.say(scene, `<p>${esc(token.name)} usa <b>${esc(d.name)}</b> sobre ${esc(targetTok.name)}: ${ability.toUpperCase()} ${sv?.total ?? "?"} vs CD ${dc} → ${success ? "salva" : `falla${healed ? ` y ${esc(token.name)} recupera ${healed} PG` : ""}`}.</p>`);
+    return success ? "salva" : "drena";
   }
 
   /** Nivel al que se lanza (espacio) y escalado; null si no hay espacio. */
@@ -214,7 +290,7 @@ export function initAiActions(ctx) {
     const a = pick.activity;
     // v1.1.1 (puntos 17 y 23): no se cuenta a quien ya tiene todos los estados del efecto o es inmune a él (Dormir sobre un
     // PJ dormido o con "Sleep" en sus inmunidades). Si no queda nadie, no se lanza (y no se gasta).
-    const applied = statusesOf(a);
+    const applied = statusesOf(a).length ? statusesOf(a) : [...(pick.conditions ?? [])]; // v1.1.2 (punto 12): estados del texto
     const sleeps = effectSleeps({ statuses: applied, name: list(a.effects).map((ref) => (ref?.effect ?? pick.item?.effects?.get?.(ref?._id ?? ref?.id))?.name ?? "").join(" "), sourceName: pick.name });
     if ((applied.length || sleeps) && !(a.damage?.parts?.length)) {
       const useful = targets.filter((t) => {
@@ -246,7 +322,7 @@ export function initAiActions(ctx) {
         await t.actor.applyDamage([{ value: total, type: "healing", properties: new Set() }]);
         results.push(`${t.name}: ${before} → ${ctx.hpOf(t).value} PG`);
       }
-      await ctx.addEvent({ type: "ai-heal", npc: token.name, spell: pick.label, level: prep.slotLevel, paid, total, targets: results, reason });
+      await ctx.addEvent({ type: "ai-heal", npc: token.name, family: pick.family ?? "heal", spell: pick.label, level: prep.slotLevel, paid, total, targets: results, reason });
       await ctx.say(scene, `<p>${esc(token.name)} usa <b>${esc(pick.name)}</b>${lvTxt}: cura ${total} PG (${esc(results.join("; "))}).</p>`);
       return "cura";
     }
@@ -282,14 +358,46 @@ export function initAiActions(ctx) {
         const extraFlags = { ...(conc ? { concOf: conc.uuid } : {}), ...(sleeps ? { sleep: { stage: 1, dc, ability } } : {}) };
         effs = await combatApi.activityEffects(a, t.actor, { success: pick.kind === "save" && success, why: `${token.name}: ${pick.name}`, extraFlags }).catch(() => []);
       }
+      // v1.1.2 (punto 12): salvación con estado que solo está en el texto (Encantar): si falla, el estado (con inmunidades).
+      if (!effs.length && !success && pick.kind === "save" && !list(a.effects).length && (pick.conditions ?? []).length) effs = await applyConditions(t, pick.conditions, `${token.name}: ${pick.name}`);
       const svTxt = sv ? `${ability} ${sv.total ?? "?"}${dc ? ` vs CD ${dc}` : ""}${sv.by === "plazo" ? " (sola)" : ""} → ${success ? "salva" : "falla"}` : "";
       results.push(`${t.name}: ${[svTxt, hasDamage ? `${dmg} de daño` : "", effs.length ? effs.join(", ") : ""].filter(Boolean).join(", ")}`);
     }
-    await ctx.addEvent({ type: "ai-cast", npc: token.name, spell: pick.label, kind: pick.kind, level: prep.slotLevel, scaling: prep.scaling, paid, area: areaInfo ?? null,
+    await ctx.addEvent({ type: "ai-cast", npc: token.name, spell: pick.label, kind: pick.kind, family: pick.family ?? null, familyWhy: pick.familyWhy ?? null, level: prep.slotLevel, scaling: prep.scaling, paid, area: areaInfo ?? null,
       dc, ability: pick.kind === "save" ? ability : null, total, types, targets: results, reason, concentration: !!pick.concentration });
     await ctx.say(scene, `<p>${esc(token.name)} usa <b>${esc(pick.name)}</b>${lvTxt}${areaInfo ? ` (área: ${names.length} objetivo${names.length > 1 ? "s" : ""})` : ""}${hasDamage ? `, ${total} de daño${types.length ? ` ${esc([...new Set(types)].join("/"))}` : ""}` : ""}: ${esc(results.join("; "))}.</p>`);
     for (const t of targets) { try { await ctx.checkEndFor?.(t); } catch (err) { /* nada */ } }
     return "lanza";
+  }
+
+  /** v1.1.2 (punto 12): aplica estados (sin efecto en la actividad) respetando las inmunidades. Devuelve los aplicados. */
+  async function applyConditions(t, conditions, why) {
+    const out = [];
+    const imm = conditionImmunities(t.actor?.system?.traits?.ci ?? {}, list(t.actor?.items).filter((i) => i.type === "feat").map((i) => textOf(i)));
+    for (const st of conditions) {
+      if (immunityBlocks(imm, { statuses: [st], name: "", sourceName: why })) { out.push(`${st}: inmune`); continue; }
+      if (t.actor?.statuses?.has?.(st)) continue;
+      try { await t.actor.toggleStatusEffect(st, { active: true }); out.push(st); } catch (err) { out.push(`${st}: error ${err.message}`); }
+    }
+    return out;
+  }
+
+  /** v1.1.2 (puntos 12 y 21): rasgo de utilidad con salvación y estado en el texto (Encantar). null si no lo es. */
+  function textConditionTrait(item) {
+    const a = list(item?.system?.activities)[0] ?? null;
+    const fam = familyOf(item, a ?? { type: "utility" });
+    return fam.family === "save-condition" && fam.params?.dc ? { ...fam.params, family: fam.family, why: fam.why } : { family: fam.family, why: fam.why, unsupported: fam.family !== "save-condition" };
+  }
+  async function useConditionTrait(scene, token, t, item, info) {
+    const combatApi = ctx.combatApi();
+    const sv = ctx.isPC(t) && combatApi?.rollPcSave
+      ? await combatApi.rollPcSave(t.actor, t, { ability: info.ability, dc: info.dc, what: item.name, source: token, conditions: info.conditions }).catch((err) => ({ total: null, by: `error: ${err.message}` }))
+      : await npcSaveRoll(t.actor, info.ability, info.dc, info.conditions).catch(() => ({ total: null }));
+    const success = sv?.total !== null && sv?.total !== undefined && sv.total >= info.dc;
+    const effs = success ? [] : await applyConditions(t, info.conditions, `${token.name}: ${item.name}`);
+    await ctx.addEvent({ type: "ai-use", npc: token.name, trait: item.name, family: "save-condition", why: info.why, target: t.name, ability: info.ability, dc: info.dc, save: sv?.total ?? null, saved: success, applied: effs });
+    await ctx.say(scene, `<p>${esc(token.name)} usa <b>${esc(item.name)}</b> sobre ${esc(t.name)}: ${info.ability.toUpperCase()} ${sv?.total ?? "?"} vs CD ${info.dc} → ${success ? "salva" : `falla${effs.length ? ` (${esc(effs.join(", "))})` : ""}`}.</p>`);
+    return success ? "salva" : "estado";
   }
 
   /**
@@ -319,5 +427,6 @@ export function initAiActions(ctx) {
       && /\b(disengage|retirar(?:se)?|destrabarse)\b/i.test(`${a.name ?? ""} ${it.name ?? ""} ${it.system?.description?.value ?? ""}`)));
   }
 
-  return { castOptions, prepareCast, payCost, beginConcentration, cast, freeSlots, areaOf, rangeOf, costOf, defenseOptions, hasBonusDisengage };
+  return { castOptions, prepareCast, payCost, beginConcentration, cast, freeSlots, areaOf, rangeOf, costOf, defenseOptions, hasBonusDisengage,
+    familyOf, drainOptions, drainHeal, textConditionTrait, useConditionTrait, traitCanUse }; // v1.1.2
 }

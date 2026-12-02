@@ -229,6 +229,9 @@ export async function npcAttackMidi(ctx, { token, targetToken, activity, advanta
   }
   return {
     hit, crit, fumble, total, raw, applied, appliedBy, before: before.value, after: after.value,
+    // v1.1.2 (punto 19): el d20 (los dos con ventaja o desventaja) y la fórmula del workflow, como en el plan B.
+    d20: (() => { try { const r = wf?.attackRoll?.d20?.results; return r ? r.map((x) => x.result) : null; } catch (err) { return null; } })(),
+    formula: wf?.attackRoll?.formula ?? null,
     saves: docsOf(wf?.saves).length + docsOf(wf?.failedSaves).length, workflowId: wf?.id ?? null, timeout, error, abortedWorkflow, attackMode, dialogsClicked,
     advMode: wf?.attackRoll?.hasAdvantage ? "ventaja" : wf?.attackRoll?.hasDisadvantage ? "desventaja" : "normal"
   };
@@ -279,7 +282,7 @@ export function registerMidiClientHooks({ MOD, send, masteryOf, isWeaponAttack, 
       const targets = docsOf(wf.targets).map((d) => ({ uuid: d.uuid, hit: docsOf(wf.hitTargets).some((h) => h.id === d.id) }));
       if (!targets.length) return;
       send({ op: "mastery", attackerUuid: (wf.token?.document ?? wf.token)?.uuid ?? null, actorUuid: actor.uuid, itemUuid: item?.uuid ?? null,
-        activityUuid: activity?.uuid ?? null, mastery, crit: !!wf.isCritical, targets, via: "midi" }).catch(() => {});
+        activityUuid: activity?.uuid ?? null, mastery, crit: !!wf.isCritical, targets, via: "midi", execId: wf.id ? `${wf.id}|mastery` : null }).catch(() => {}); // v1.1.2 (punto 8)
     } catch (err) {
       console.warn(`${MOD} | midi RollComplete`, err);
     }

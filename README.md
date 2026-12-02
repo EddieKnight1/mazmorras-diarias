@@ -132,6 +132,25 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   portador que el módulo gasta y hace caducar (no hace falta Times Up).
 - El módulo comprueba las **inmunidades a estados** de la ficha (y rasgos como *Ascendencia feérica*) antes de aplicar un
   efecto, no duplica estados (derribado, agarrado…) y suelta el agarre cuando el agarrador cae.
+- **Ráfaga de golpes (1.1.2):** el primer golpe gasta la acción adicional y el punto de concentración; el segundo (y el
+  tercero a nivel 10) no cuenta en la economía ni consume. No combines *Artes marciales* con la Ráfaga: son dos acciones
+  adicionales distintas.
+- **Atacante salvaje (1.1.2):** en cada impacto con un arma, mientras no lo hayas usado en el turno, se te pregunta si lo
+  usas. Si dices que sí, los dados del arma se tiran dos veces y se aplica el total mayor.
+- **Desviar ataques (1.1.2):** cuando un hostil te impacta con daño contundente, perforante o cortante y tienes la
+  reacción, sale una ventana **antes de tirar el daño** (20 s): *Desviar* tira 1d10 + Des + nivel de monje y lo resta.
+  Si el daño queda en 0, te quedan puntos de concentración y hay criaturas a 5 ft, puedes redirigirlo (1 punto) a una de
+  ellas: la lista sale marcada con tu objetivo solo si está a 5 ft. Funciona con Midi y en el modo alternativo.
+- **Librarte de un estado (1.1.2):** si empiezas tu turno *Agarrado* o *Apresado*, una ventana te ofrece liberarte con
+  Atletismo o Acrobacias contra la CD de escape (gasta tu acción). Al terminar tu turno, si un estado permite repetir la
+  salvación, se te pide la tirada.
+- **No puedes terminar tu movimiento** en la casilla de otra criatura (sí atravesarla). Los cadáveres no ocupan.
+- **Hex y Marca del cazador (regla de casa 1.1.2):** terminan con el combate. En el siguiente combate hay que lanzarlos
+  otra vez (gasta espacio y vuelve a preguntar la característica); mover la marca no pregunta.
+- **Modo alternativo (1.1.2):** si al iniciar la sala el ejecutor no puede usar Midi-QOL (no está activo, está
+  desactivado en el módulo o la pestaña de GM-Auto está oculta), cada jugador recibe un aviso con los límites y decide si
+  entra. Quien no entra (o no responde en 45 s) sale de la sala sin gastar la partida. Si el creador no entra, la sala
+  sigue abierta.
 - Tu turno tiene un límite (por defecto 180 s, con aviso a los 120 s). Si se agota, pasa al siguiente.
 - Algunos encuentros tienen un **jefe**, que se anuncia al empezar. Derrotarlo no completa la mazmorra.
 
@@ -154,6 +173,10 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
 
 ### Chrome y la pestaña del ejecutor
 
+Lo que decide el modo alternativo (plan B) es que la **pestaña de GM-Auto esté oculta**, no la escena que mire (logs H e
+I). Déjala en su propia ventana sin minimizar, o arranca Chrome con `--disable-backgrounding-occluded-windows
+--disable-background-timer-throttling --disable-renderer-backgrounding`, o usa un equipo dedicado.
+
 Chrome ralentiza las pestañas en segundo plano. El módulo ya no depende de sus temporizadores, pero va mejor si la
 ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si en `chrome://flags` se desactiva
 *Throttle Javascript timers in background* y, en *Rendimiento*, se excluye el servidor de Foundry del ahorro de memoria.
@@ -161,6 +184,10 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
 ## Ajustes principales
 
 *Configurar ajustes → Mazmorras diarias*:
+
+- **Nuevos en la 1.1.2:** *Desviar ataques del monje* (activado), *distancia para redirigir* (5 ft, regla de casa),
+  *ventana para librarse de Agarrado o Apresado* (activado), *Hex y Marca del cazador terminan con el combate*
+  (activado) y *registrar el intercambio con el LLM* (activado; sin claves ni cabeceras, 32 KB por entrada).
 
 - **Partidas diarias:**
   - *partidas por día* (0 = sin límite);

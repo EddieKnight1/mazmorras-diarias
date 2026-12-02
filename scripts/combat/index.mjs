@@ -17,6 +17,7 @@ import { midiStatus, useMidi, midiConfig, npcAttackMidi, registerMidiClientHooks
 import RIDERS from "../rules/rider-rules.js";
 import { Prompts, ownerUserOf } from "./prompt.mjs";
 import * as G from "../rules/generic.mjs";
+import * as V112 from "../rules/v112.mjs"; // v1.1.2
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -25,6 +26,28 @@ const DAMAGE_ES = { acid: "ácido", bludgeoning: "contundente", cold: "frío", f
   piercing: "perforante", poison: "veneno", psychic: "psíquico", radiant: "radiante", slashing: "cortante", thunder: "trueno" };
 
 export function initCombat(ctx) {
+  // v1.1.2 (punto 3): la red del cliente. Antes la ventana de cobertura usaba `net`, que solo existía dentro de
+  // clientInit: el ReferenceError se tragaba en el .then y tras "Atacar" no pasaba nada (ni nota ni ataque).
+  let netRef = null;
+  const masteryExecs = new V112.ExecRegistry(); // v1.1.2 (punto 8)
+  const netOf = () => netRef ?? ctx.net?.() ?? null;
+  const clientNote = (kind, data) => { try { netOf()?.request?.("dg.combat", { op: "pc-note", kind, ...data }, 10000).catch(() => {}); } catch (err) { /* sin red */ } };
+  /**
+   * v1.1.2 (punto 3): relanza un uso cancelado por una ventana del módulo sobre la actividad REAL del actor (la que llega
+   * al hook es una copia de trabajo de dnd5e/Midi). Devuelve { ok, error }.
+   */
+  async function relaunch(activity, why) {
+    const item = itemOf(activity);
+    const actor = activity?.actor ?? item?.actor;
+    const live = actor?.items?.get?.(item?.id)?.system?.activities?.get?.(activity?.id) ?? activity;
+    try {
+      const r = await live.use();
+      return { ok: r !== false && r !== undefined && r !== null, error: r ? null : "el uso no se completó (cancelado o sin resultado)" };
+    } catch (err) {
+      console.warn(`${MOD} | relanzar ${why}`, err);
+      return { ok: false, error: err.message };
+    }
+  }
   const MOD = ctx.MOD;
   const S = (k, d = null) => { try { return game.settings.get(MOD, k); } catch (err) { return d; } };
 
@@ -536,8 +559,25 @@ export function initCombat(ctx) {
       if (actor?.testUserPermission?.(user, "OWNER")) ctx.v111?.()?.noteMarkMove(actor);
       return { ok: true };
     }
+    // v1.1.2 (regla de trabajo 8): notas del cliente para el log (solo tipos conocidos, campos recortados, sin datos ajenos).
+    if (data.op === "pc-note") {
+      const KINDS = { "use-blocked": "pc-use-blocked", "cover-error": "pc-cover-error", grant: "pc-grant", savage: "pc-on-hit", heal: "pc-heal",
+        "deflect-skip": "pc-reaction", "mark-choice": "pc-mark-choice", "relaunch-error": "pc-relaunch-error" };
+      const type = KINDS[data.kind];
+      if (!type) err("bad-request", "Nota desconocida.");
+      const clean = {};
+      for (const [k, v] of Object.entries(data)) {
+        if (k === "op" || k === "kind") continue;
+        if (v === null || typeof v === "number" || typeof v === "boolean") clean[k] = v;
+        else if (typeof v === "string") clean[k] = v.slice(0, 200);
+        else if (Array.isArray(v)) clean[k] = v.slice(0, 12).map((x) => (typeof x === "object" ? JSON.parse(JSON.stringify(x)) : x));
+      }
+      await ctx.addEvent({ type, user: user?.name ?? null, ...clean, via: "cliente" });
+      return { ok: true };
+    }
     if (data.op === "cover-note") {
-      await ctx.addEvent({ type: "pc-cover", user: user?.name ?? null, pc: String(data.pc ?? "").slice(0, 60), target: String(data.target ?? "").slice(0, 60), level: data.level, decision: data.decision });
+      await ctx.addEvent({ type: "pc-cover", user: user?.name ?? null, pc: String(data.pc ?? "").slice(0, 60), target: String(data.target ?? "").slice(0, 60), level: data.level, decision: data.decision,
+        item: data.item ? String(data.item).slice(0, 60) : null, ...(data.decision === "atacar" ? { launched: !!data.launched, bonusBy: data.bonusBy ?? null, error: data.error ? String(data.error).slice(0, 200) : null } : {}) });
       return { ok: true };
     }
     if (data.op === "cover") {
@@ -563,6 +603,11 @@ export function initCombat(ctx) {
     if (data.op === "mastery") {
       const actor = await fromUuid(data.actorUuid).catch(() => null);
       if (!actor || !actor.testUserPermission?.(user, "OWNER")) err("not-allowed");
+      // v1.1.2 (punto 8): una maestría por impacto (identificador del ataque).
+      if (!masteryExecs.first(data.execId)) {
+        await ctx.addEvent({ type: "dup-request", op: "mastery", pc: actor.name, execId: String(data.execId).slice(0, 120), total: masteryExecs.dups });
+        return { notes: [], dup: true };
+      }
       const attacker = data.attackerUuid ? await fromUuid(data.attackerUuid).catch(() => null) : null;
       const item = data.itemUuid ? await fromUuid(data.itemUuid).catch(() => null) : null;
       const activity = data.activityUuid ? await fromUuid(data.activityUuid).catch(() => null) : null;
@@ -625,19 +670,23 @@ export function initCombat(ctx) {
         foundry.applications.api.DialogV2.wait({ window: { title: "Cobertura total" }, rejectClose: false,
           content: `<p><b>${esc(worst.t.name)}</b> tiene <b>cobertura total</b>: no puedes elegirlo como objetivo de un ataque.</p><p>No se gasta tu acción.</p>`,
           buttons: [{ action: "cancel", label: "Cancelar", default: true }] }).catch(() => {});
-        net?.request?.("dg.combat", { op: "cover-note", pc: actor.name, target: worst.t.name, level: "total", decision: "cancelar" }, 10000).catch(() => {});
+        netOf()?.request?.("dg.combat", { op: "cover-note", pc: actor.name, target: worst.t.name, level: "total", decision: "cancelar", item: item?.name ?? null }, 10000).catch(() => {});
         return false;
       }
       foundry.applications.api.DialogV2.wait({ window: { title: "Cobertura" }, rejectClose: false,
         content: `<p><b>${esc(worst.t.name)}</b> tiene <b>${esc(label)}</b>: +${worst.c.ac} a su CA (y a sus salvaciones de Destreza).</p><p>¿Atacas igualmente? Si cancelas, no se gasta tu acción.</p>`,
         buttons: [{ action: "attack", label: "Atacar", default: true }, { action: "cancel", label: "Cancelar" }] })
         .then(async (choice) => {
-          net?.request?.("dg.combat", { op: "cover-note", pc: actor.name, target: worst.t.name, level: worst.c.level, decision: choice === "attack" ? "atacar" : "cancelar" }, 10000).catch(() => {});
-          if (choice !== "attack") return;
-          try { await net?.request?.("dg.combat", { op: "cover", targetUuid: worst.t.uuid, level: worst.c.level, ac: worst.c.ac }, 10000); } catch (err) { /* sin bono: se ataca igual */ }
+          const note = { pc: actor.name, target: worst.t.name, level: worst.c.level, decision: choice === "attack" ? "atacar" : "cancelar", item: item?.name ?? null };
+          if (choice !== "attack") { netOf()?.request?.("dg.combat", { op: "cover-note", ...note }, 10000).catch(() => {}); return; }
+          let bonus = null;
+          try { bonus = await netOf()?.request?.("dg.combat", { op: "cover", targetUuid: worst.t.uuid, level: worst.c.level, ac: worst.c.ac }, 10000); } catch (err) { bonus = { ok: false, error: err.message }; }
           bypass.add(`c:${activity.uuid}`);
-          activity.use();
-        }).catch(() => {});
+          const r = await relaunch(activity, "cobertura");
+          bypass.delete(`c:${activity.uuid}`);
+          if (!r.ok) ui.notifications.warn(`${item?.name ?? "Ataque"}: no se pudo lanzar el ataque tras la cobertura (${r.error}).`);
+          netOf()?.request?.("dg.combat", { op: "cover-note", ...note, bonusBy: bonus?.by ?? null, launched: r.ok, error: r.error }, 10000).catch(() => {});
+        }).catch((err) => { console.warn(`${MOD} | cobertura`, err); clientNote("cover-error", { pc: actor.name, error: err?.message ?? String(err) }); });
       return false;
     } catch (err) {
       console.warn(`${MOD} | cobertura`, err);
@@ -645,7 +694,7 @@ export function initCombat(ctx) {
     }
   }
 
-  function onPreUse(activity) {
+  function onPreUse(activity, usage = null) {
     try {
       const mode = S("economyMode", "soft");
       if (mode === "off" || game.user.isGM) return undefined;
@@ -669,18 +718,20 @@ export function initCombat(ctx) {
         if (mode === "strict") { ui.notifications.warn(`${item?.name ?? "Acción"}: ${why}.`); return false; }
         foundry.applications.api.DialogV2.confirm({ window: { title: "Economía de acciones" }, rejectClose: false,
           content: `<p><b>${esc(item?.name ?? "Esta acción")}</b>: ${esc(why)}.</p><p>¿Usarla igualmente?</p>` })
-          .then((yes) => { if (yes) { bypass.add(`i:${activity.uuid}`); activity.use(); } }).catch(() => {});
+          .then((yes) => { if (yes) { bypass.add(`i:${activity.uuid}`); relaunch(activity, "incapacitado"); } }).catch(() => {});
         return false;
       }
       bypass.delete(`i:${activity.uuid}`);
       // v1.1.0 (punto 13): alcance, objetivo aliado y número de objetivos (mismo ajuste que la economía).
       const vc = useCheck(activity, item, actor);
       if (vc && !vc.ok) {
+        // v1.1.2 (punto 6): el aviso deja rastro en el log (motivo, distancia y de dónde sale el alcance).
+        clientNote("use-blocked", { pc: actor.name, item: item?.name ?? null, activity: activity?.name ?? activity?.type, why: vc.why, distFt: vc.distFt ?? null, reachFt: vc.reach?.ft ?? null, reachSource: vc.reach?.source ?? null, mode });
         if (mode === "strict") { ui.notifications.warn(`${item?.name ?? "Acción"}: ${vc.why}.`); return false; }
         if (!bypass.has(`v:${activity.uuid}`)) {
           foundry.applications.api.DialogV2.confirm({ window: { title: "Comprobación de la acción" }, rejectClose: false,
             content: `<p><b>${esc(item?.name ?? "Esta acción")}</b>: ${esc(vc.why)}.</p><p>¿Usarla igualmente?</p>` })
-            .then((yes) => { if (yes) { bypass.add(`v:${activity.uuid}`); activity.use(); } }).catch(() => {});
+            .then((yes) => { if (yes) { bypass.add(`v:${activity.uuid}`); relaunch(activity, "comprobación"); } }).catch(() => {});
           return false;
         }
         bypass.delete(`v:${activity.uuid}`);
@@ -688,7 +739,12 @@ export function initCombat(ctx) {
       const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
       const use = { activation: activity.activation?.type, isWeaponAttack: isWeaponAttack(activity, item), isLight: isLight(item), identifier: identifierOf(item) };
       const apa = P.attacksPerAction(actorFeatureIds(actor));
-      const chk = P.economyCheck(eco, use, { isTurn: ec.isTurn, attacksPerAction: apa, nick: masteryOf(item, actor) === "nick" });
+      // v1.1.2 (punto 4): concesiones (Ráfaga de golpes: dos golpes por una acción adicional y un punto).
+      const classLevels = Object.fromEntries(Object.entries(actor.classes ?? {}).map(([k, c]) => [k, Number(c?.system?.levels) || 0]));
+      const grantRule = V112.grantRuleFor({ identifier: identifierOf(item), activationType: activity.activation?.type ?? "", text: `${item?.flags?.babele?.originalPayload?.description ?? ""} ${item?.system?.description?.value ?? ""}`, classLevels });
+      const chk = V112.economyWithGrants(eco, { ...use, grantKey: `${item?.id}|${activity.id}`, grantRule, label: item?.name }, { isTurn: ec.isTurn, attacksPerAction: apa, nick: masteryOf(item, actor) === "nick" }, P.economyCheck);
+      if (chk.ok && chk.noConsume && usage && typeof usage === "object") usage.consume = { ...(typeof usage.consume === "object" ? usage.consume : {}), resources: false, spellSlot: false };
+      if (chk.grant) clientNote("grant", { pc: actor.name, item: item?.name ?? null, used: chk.grant.used, total: chk.grant.total, created: !!chk.grant.created, consumed: !chk.noConsume, source: grantRule?.source ?? "registrada" });
       if (chk.ok) {
         pending.set(activity.uuid, { combatId: ec.combat.id, combatantId: ec.cbt.id, next: chk.next, note: chk.note, kind: chk.kind,
           lightExtra: !!chk.next?.lightExtraUsed && !eco.lightExtraUsed });
@@ -704,7 +760,7 @@ export function initCombat(ctx) {
         bypass.add(activity.uuid);
         const next = { ...eco, overrides: (eco.overrides || 0) + 1 };
         pending.set(activity.uuid, { combatId: ec.combat.id, combatantId: ec.cbt.id, next, override: chk.why });
-        activity.use();
+        relaunch(activity, "economía");
       }).catch(() => {});
       return false;
     } catch (err) {
@@ -731,9 +787,12 @@ export function initCombat(ctx) {
     const melee = activity.type === "attack" && (activity.attack?.type?.value ?? "melee") === "melee" && !(item?.system?.attackModes ?? []).length && !has("thr");
     const friendly = targets.some((tt) => tt.disposition === CONST.TOKEN_DISPOSITIONS.FRIENDLY || tt.actor?.type === "character");
     const maxTargets = Number(activity.target?.affects?.count) || null;
-    return G.validateUseProxy({ kind: activity.type, melee, reachFt: Number(item?.system?.range?.reach) || (has("rch") ? 10 : 5),
-      rangeFt: Number(r?.value) || null, longFt: Number(r?.long) || null, distFt, targets: targets.length, maxTargets: activity.target?.template?.type ? null : maxTargets,
+    // v1.1.2 (punto 6): alcance de la ACTIVIDAD primero (Látigo de espinas: ataque cuerpo a cuerpo de conjuro a 30 ft).
+    const reach = V112.useReachFt({ activityRange: activity.range, itemRange: item?.system?.range, melee, reachProp: has("rch"), isWeapon: item?.type === "weapon" });
+    const res = G.validateUseProxy({ kind: activity.type, melee, reachFt: melee ? reach.ft ?? 5 : 5,
+      rangeFt: melee ? null : Number(r?.value) || null, longFt: melee ? null : Number(r?.long) || null, distFt, targets: targets.length, maxTargets: activity.target?.template?.type ? null : maxTargets,
       friendlyTarget: friendly, heals: activity.type === "heal" });
+    return { ...res, distFt: Math.round(distFt), reach };
   }
 
   async function onPostUse(activity) {
@@ -894,6 +953,27 @@ export function initCombat(ctx) {
   }
 
   /** Antes de mover (síncrono, en el cliente que mueve). null = sin control; { block, why } si no puede. */
+  /** v1.1.2 (punto 7): ¿la casilla final la ocupa otra criatura? Los muertos, los NPC a 0 PG, los incapacitados y los Diminutos no ocupan. */
+  function endOccupied(doc, changes) {
+    const scene = doc.parent;
+    if (!scene?.getFlag?.(MOD, "watch")) return null;
+    const size = scene.grid?.size ?? 100;
+    const x = changes.x ?? doc.x, y = changes.y ?? doc.y;
+    const c0 = Math.round(x / size), r0 = Math.round(y / size);
+    const cells = [];
+    for (let i = 0; i < Math.max(1, Math.round(doc.width)); i++) for (let j = 0; j < Math.max(1, Math.round(doc.height)); j++) cells.push({ c: c0 + i, r: r0 + j });
+    const INC = ["incapacitated", "unconscious", "paralyzed", "stunned", "petrified"];
+    const occupants = scene.tokens.filter((t) => t.id !== doc.id && !t.hidden && t.actor).map((t) => {
+      const tc = Math.round(t.x / size), tr = Math.round(t.y / size), out = [];
+      for (let i = 0; i < Math.max(1, Math.round(t.width)); i++) for (let j = 0; j < Math.max(1, Math.round(t.height)); j++) out.push({ c: tc + i, r: tr + j });
+      const hp = Number(t.actor.system?.attributes?.hp?.value) || 0;
+      return { id: t.id, name: t.name, cells: out, dead: !!t.actor.statuses?.has?.("dead") || INC.some((st) => t.actor.statuses?.has?.(st)),
+        npcDown: t.actor.type !== "character" && hp <= 0, size: t.actor.system?.traits?.size ?? "med" };
+    });
+    const r = V112.endCellCheck(cells, occupants, { selfId: doc.id });
+    return r.ok ? null : { ...r, cell: `${c0},${r0}` };
+  }
+
   function movementCheck(doc, changes, options) {
     try {
       const mode = S("movementMode", "soft");
@@ -901,6 +981,11 @@ export function initCombat(ctx) {
       if (!["x", "y"].some((k) => k in (changes ?? {}))) return null;
       const actor = doc.actor;
       if (!actor || actor.type !== "character") return null;
+      // v1.1.2 (punto 7, regla 2024): se atraviesa a otra criatura, pero no se termina el movimiento en su espacio.
+      const occ = endOccupied(doc, changes);
+      if (occ) {
+        return { why: `No puedes terminar tu movimiento en la casilla de ${occ.by}; puedes atravesarla (ocupada, ${occ.cell}).`, occupied: true };
+      }
       const ec = economyContext(actor);
       if (!ec?.isTurn || !ec.combat.started) return null;
       const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: true });
@@ -912,6 +997,7 @@ export function initCombat(ctx) {
         const tp = straightFt(doc, changes);
         if (tp !== null && tp <= eco.teleportFt + 0.01) {
           pendingMove.set(doc.id, { cost: 0, teleport: true, ft: tp, at: Date.now() });
+          if (options && typeof options === "object") options[MOD] = { ...(options[MOD] ?? {}), teleport: true }; // v1.1.2 (punto 27): el ejecutor no hace AO
           return null;
         }
       }
@@ -1077,6 +1163,7 @@ export function initCombat(ctx) {
   }
 
   function clientInit(net) {
+    netRef = net; // v1.1.2 (punto 3)
     // v1.0.0: registrados aquí (en "ready"), después de los de Midi-QOL: se ejecutan los últimos.
     Hooks.on("dnd5e.preUseActivity", (activity) => onPreUseMode(activity));
     Hooks.on("dnd5e.preRollAttack", (config, dialog) => onPreRollMode(config, dialog));
@@ -1084,7 +1171,7 @@ export function initCombat(ctx) {
     Hooks.on("dnd5e.preRollDamage", (config, dialog) => { try { if (aiRollOf(config?.subject) && dialog && typeof dialog === "object") dialog.configure = false; } catch (err) { /* nada */ } });
     registerAiRollGuard(MOD);
     Hooks.on("dnd5e.preUseActivity", (activity) => onPreUseCover(activity)); // v1.1.1 (punto 7)
-    Hooks.on("dnd5e.preUseActivity", (activity) => onPreUse(activity));
+    Hooks.on("dnd5e.preUseActivity", (activity, usage) => onPreUse(activity, usage)); // v1.1.2 (punto 4): usage para no consumir
     Hooks.on("dnd5e.postUseActivity", (activity) => { onPostUse(activity); });
     Hooks.on("createChatMessage", (msg) => { try { rememberAttack(msg); } catch (err) { /* nada */ } });
     Hooks.on("dnd5e.preRollDamage", (config, dialog) => bonusCritDefault(config, dialog));
@@ -1138,6 +1225,56 @@ export function initCombat(ctx) {
     }
     // v1.1.1 (punto 5): rasgos "una vez en cada uno de tus turnos, al impactar" con varias opciones (Enjambre reunido):
     // tras un impacto en tu turno, se pregunta cuál usar (o ninguno). Por la característica (descripción), no por el nombre.
+    // v1.1.2 (punto 5): Atacante salvaje. Decisión del usuario (01/12): se pregunta en cada impacto con un arma mientras no
+    // se haya usado en el turno; si lo usa, los dados del arma se tiran dos veces y se aplica el total mayor.
+    const savageUsed = new Set(); // `${turnKey}|${actorId}`
+    const savagePending = new Map(); // actorId → { activityId, turnKey, feat }
+    const savageFeat = (actor) => list(actor?.items).find((i) => V112.isSavageAttacker({ identifier: i.system?.identifier ?? "", text: `${i.flags?.babele?.originalPayload?.description ?? ""} ${i.system?.description?.value ?? ""}` })) ?? null;
+    async function savageOffer(actor, act, turnKey, feat, targetName) {
+      const k = `${turnKey}|${actor.id}`;
+      if (savageUsed.has(k) || savagePending.has(actor.id)) return false;
+      const yes = await foundry.applications.api.DialogV2.confirm({ window: { title: feat.name }, rejectClose: false,
+        content: `<p>Has impactado${targetName ? ` a <b>${esc(targetName)}</b>` : ""}. ¿Usas <b>${esc(feat.name)}</b>? Se tiran dos veces los dados de daño del arma y se aplica el total mayor (una vez por turno).</p>` }).catch(() => false);
+      if (!yes) { clientNote("savage", { pc: actor.name, feature: feat.name, option: "no" }); return false; }
+      savageUsed.add(k);
+      savagePending.set(actor.id, { activityId: act?.id ?? null, turnKey, feat });
+      if (Number(feat.system?.uses?.max) > 0) await feat.update({ "system.uses.spent": (Number(feat.system.uses.spent) || 0) + 1 }).catch(() => {});
+      return true;
+    }
+    // Con Midi el daño puede tirarse solo justo tras el impacto: se pregunta en midi-qol.preDamageRoll (Midi lo espera).
+    if (useMidi(MOD)) {
+      Hooks.on("midi-qol.preDamageRoll", async (wf) => {
+        try {
+          const act = wf?.activity, item = itemOf(act), actor = wf?.actor;
+          if (!actor?.isOwner || actor.type !== "character" || game.user.isGM || !isWeaponAttack(act, item)) return true;
+          const hits = wf.hitTargets?.size ?? wf.hitTargets?.length ?? 0;
+          if (!hits) return true;
+          const feat = savageFeat(actor);
+          const ec = economyContext(actor);
+          if (!feat || !ec?.isTurn) return true;
+          const tgt = [...(wf.hitTargets ?? [])][0];
+          await savageOffer(actor, act, ec.turnKey, feat, tgt?.name ?? tgt?.document?.name ?? null);
+        } catch (err) { console.warn(`${MOD} | Atacante salvaje (Midi)`, err); }
+        return true;
+      });
+    }
+    Hooks.on("dnd5e.preRollDamage", (config) => {
+      try {
+        const act = config?.subject;
+        const actor = act?.actor ?? itemOf(act)?.actor;
+        const p = actor ? savagePending.get(actor.id) : null;
+        if (!p || (p.activityId && p.activityId !== act?.id) || !Array.isArray(config?.rolls) || !config.rolls.length) return;
+        savagePending.delete(actor.id);
+        const r0 = config.rolls[0];
+        const parts = [...(r0.parts ?? [])];
+        const i = parts.findIndex((f) => V112.savageFormula(f));
+        if (i < 0) { clientNote("savage", { pc: actor.name, feature: p.feat.name, option: "sin dados de arma" }); return; }
+        const before = parts[i];
+        parts[i] = V112.savageFormula(before);
+        r0.parts = parts;
+        clientNote("savage", { pc: actor.name, feature: p.feat.name, option: "usado", formulaBefore: before, formulaAfter: parts[i], rule: "dados del arma dos veces, el mayor (regla de casa aprobada)" });
+      } catch (err) { console.warn(`${MOD} | Atacante salvaje`, err); }
+    });
     const ONHIT_RE = /once on each of your turns when you hit|once per turn when you hit|una vez en cada uno de tus turnos,? cuando (?:impactas|golpeas|aciertas)|una vez por turno,? cuando (?:impactas|golpeas|aciertas)/i;
     const onHitUsed = new Set();
     Hooks.on("dnd5e.rollAttack", (rolls, data) => {
@@ -1153,7 +1290,10 @@ export function initCombat(ctx) {
         const ac = Number(tgt?.actor?.system?.attributes?.ac?.value) || null;
         const hit = !!r && !r.isFumble && (!!r.isCritical || (ac !== null && r.total >= ac));
         if (!hit || !tgt) return;
-        const feats = list(actor.items).filter((i) => i.type === "feat" && list(i.system?.activities).length
+        // v1.1.2 (punto 5): Atacante salvaje no va en esta ventana (su actividad no automatiza nada): lo pregunta savageOffer.
+        const savage = savageFeat(actor);
+        if (savage && !useMidi(MOD) && isWeaponAttack(act, item)) savageOffer(actor, act, ec.turnKey, savage, tgt.name).catch(() => {});
+        const feats = list(actor.items).filter((i) => i.type === "feat" && list(i.system?.activities).length && i !== savage
           && ONHIT_RE.test(`${i.flags?.babele?.originalPayload?.description ?? ""} ${i.system?.description?.value ?? ""}`.replace(/<[^>]+>/g, " ")));
         for (const f of feats) {
           const key = `${ec.turnKey}|${f.id}`;

@@ -118,10 +118,17 @@ export class Prompts {
     }
     const counter = `<p class="dg-ask-left">Te quedan <b data-dg-left>${secondsLeft(ask.deadline)}</b> s.</p>`;
     let answered = false;
+    // v1.1.2 (punto 26): `preselectFrom` (lista de ids): por defecto, el objetivo marcado por el jugador SOLO si está en la
+    // lista; si no, el último botón ("No"), para que tenga que elegir.
+    let defId = ask.buttons?.[0]?.id ?? null;
+    if (Array.isArray(ask.data?.preselectFrom)) {
+      const mine = [...(globalThis.game?.user?.targets ?? [])].map((t) => t.document?.id ?? t.id);
+      defId = ask.data.preselectFrom.find((id) => mine.includes(id)) ?? ask.buttons?.at?.(-1)?.id ?? null;
+    }
     const dlg = new DialogV2({
       window: { title: ask.title ?? "Mazmorra" },
       content: `<div class="dg-ask">${ask.html ?? ""}${counter}</div>`,
-      buttons: (ask.buttons ?? []).map((b, i) => ({ action: b.id, label: b.label, default: i === 0,
+      buttons: (ask.buttons ?? []).map((b, i) => ({ action: b.id, label: b.label, default: b.id === defId,
         callback: () => { answered = true; send(b.id); return b.id; } })),
       rejectClose: false
     });

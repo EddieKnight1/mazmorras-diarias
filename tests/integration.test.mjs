@@ -775,4 +775,4 @@ await t("V102-9 informe: versiones del módulo y de Midi", async () => {
 });
 
 console.log(`\n${n - fail}/${n} pruebas de integración`);
-process.exit(fail ? 1 : 0);
+process.exit(fail || !F.assertNoUnexpectedErrors() ? 1 : 0);
