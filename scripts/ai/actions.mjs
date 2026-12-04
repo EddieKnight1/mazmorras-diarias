@@ -11,6 +11,7 @@
 import { optionValue, castLevel, saveDamage, acReactionBonus } from "./tactics.mjs";
 import { isDeathTrait, effectSleeps, immunityBlocks, conditionImmunities } from "../rules/v111.mjs"; // v1.1.1
 import { classifyTrait, traitCanUse } from "../rules/v112.mjs"; // v1.1.2 (punto 21)
+import * as V114 from "../rules/v114.mjs"; // v1.1.4
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -134,8 +135,14 @@ export function initAiActions(ctx) {
     for (const item of list(actor?.items)) {
       if (!["spell", "feat", "consumable", "weapon", "equipment"].includes(item.type)) continue;
       const level = item.type === "spell" ? Number(item.system?.level) || 0 : 0;
-      for (const a of list(item.system?.activities)) {
+      const acts = list(item.system?.activities);
+      for (const a of acts) {
         if (!["attack", "save", "damage", "heal"].includes(a.type)) continue;
+        // v1.1.4 (#15): la actividad de seguimiento (Basilisco: "Mirada petrificante / Second Save") nunca es una acción.
+        if (V114.isFollowUpActivity({ name: a.name ?? "", activationType: a.activation?.type ?? "", siblings: acts.length, isFirst: acts.indexOf(a) === 0 })) {
+          noteFiltered(actor, item, a, { family: "follow-up", source: "datos", why: "actividad de seguimiento (la programa la primera)" });
+          continue;
+        }
         // v1.1.1 (punto 20, log E): los rasgos "al morir" (Estallido mortal…) no son acciones; los lanza el ejecutor al morir.
         const death = isDeathTrait({ activationType: a.activation?.type ?? "", name: `${item.name} ${a.name ?? ""}`, description: `${item.flags?.babele?.originalPayload?.description ?? ""} ${item.system?.description?.value ?? ""}`, itemType: item.type });
         if (death !== deathOnly) continue;
@@ -160,7 +167,7 @@ export function initAiActions(ctx) {
           mode: rg.touch || (rg.rangeFt || 0) <= 5 ? (rg.self && area ? "ranged" : "melee") : "ranged", reachFt: rg.touch ? 5 : 5,
           rangeFt: rg.self ? 0 : rg.rangeFt || 5, longFt: rg.self ? 0 : rg.rangeFt || 5, self: !!rg.self,
           onSave: a.damage?.onSave ?? "half", recharge: !!a.uses?.recovery?.some?.((r) => r?.period === "recharge"),
-          noDisadvantage: kind !== "attack", forcePlanB: true,
+          noDisadvantage: kind !== "attack", forcePlanB: true, activation: a.activation?.type ?? "action", // v1.1.4 (#9, #15)
           family: fam.family, familyWhy: fam.why, conditions: fam.params?.conditions ?? [] // v1.1.2 (punto 21)
         };
         base.avg = avgAt(a);

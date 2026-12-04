@@ -519,7 +519,15 @@ export function speedExplain(sb = {}) {
   if (st.length) parts.push(`estados: ${st.join(", ")}`);
   // v1.1.0 (log del 30/11: Pulga con 0 ft y solo Envenenado): efectos activos que cambian la velocidad.
   for (const e of sb.effects ?? []) parts.push(`efecto «${e.name}»${e.text ? ` (${e.text})` : ""}`);
-  if (base && now < base) return `Tu velocidad es ${now} ft (ficha: ${base} ft${parts.length ? `; ${parts.join("; ")}` : ""}).`;
+  // v1.1.4 (#10): agotamiento (2024: −5 ft por nivel) y la parte que no explica ninguna causa conocida.
+  const exh = Number(sb.exhaustion) || 0;
+  if (exh > 0) parts.push(`Agotamiento ${exh}: −${5 * exh} ft`);
+  if (base && now < base) {
+    const known = (sb.armor && sb.armorStr > 0 && sb.str !== null && sb.str < sb.armorStr && !sb.ignoreArmor ? 10 : 0) + (sb.exceeding ? base : sb.heavilyEncumbered ? 20 : sb.encumbered ? 10 : 0)
+      + 5 * exh + (st.length || (sb.effects ?? []).length ? base : 0);
+    const left = base - now - known;
+    return `Tu velocidad es ${now} ft (ficha: ${base} ft${parts.length ? `; ${parts.join("; ")}` : ""}).${left > 0 ? ` −${left} ft sin causa conocida: revisa la ficha.` : ""}`;
+  }
   if (parts.length) return `Tu velocidad es ${now} ft (${parts.join("; ")}).`;
   return null;
 }

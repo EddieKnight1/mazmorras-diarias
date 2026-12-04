@@ -2,6 +2,75 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.4] - 2026-12-04
+
+Backlog 1.1.4: logs del 02/12, 03/12 y 04/12 (1.1.2 y 1.1.3, dnd5e 6.1.2, Midi-QOL 14.7.1), comentarios de los jugadores
+(tito1512, xajmar, byorj), los JSON de la pistola *Duelo*, *Demoralizing Shout*, *Booming Blade* y *Green-Flame Blade*, y
+la ficha de Xandor. Reglas puras en `rules/v114.mjs` (Node, `tests/v114.test.mjs`) y tablas nuevas `zone-rules.js`,
+`maneuver-rules.js` y `rider-damage-rules.js`; hooks y peticiones en `combat/v114.mjs`.
+
+### Fixed
+- **Efectos alternativos (2):** *Hex* en español ("Maleficio: Fuerza", sin espacio antes de los dos puntos) volvía a
+  aplicar las seis características. Se reconoce cualquier separador. Las criaturas (Sombra, *Draining Swipe*) tiran el
+  dado y aplican solo esa opción (`effect-variant`).
+- **Curación a un hostil (3):** beber una poción cura a quien la bebe; curar a un hostil pide confirmación; el ejecutor
+  deshace una curación a un hostil sin confirmar (`pc-heal-reverted`).
+- **Atacar fuera de combate (4):** el uso se cancela y empieza el combate (`trigger: "pc-attack"`); los hostiles que no
+  detectaban al PJ tiran la iniciativa con desventaja. Atacar a un muerto se cancela. Ajuste *Atacar inicia el combate*.
+- **Escondido (5):** atacar lo termina en el ejecutor (con y sin Midi) y el hostil atacado recuerda la posición.
+- **Daños sueltos sin impacto (6, 29):** Ataque furtivo, Marca del cazador, Hex, Castigo divino, maniobras… solo tras un
+  impacto del PJ a ese objetivo en el mismo turno; una vez por turno los que lo dicen; nunca al propio token o a un
+  aliado. Hex y Marca del cazador, además, solo con su concentración viva (y mover la marca también: regla de casa).
+- **Tácticas de manada (7)** en la ventaja de la IA.
+- **Estados "hasta el final de su siguiente turno" (8) y marcas (19):** Foundry 14 los caducaba al empezar el turno
+  siguiente (caducidad `turnStart` del núcleo). Los caduca el módulo; una marca borrada por otra fuente se restaura una
+  vez; no se crean marcas fuera de combate ni sobre muertos. `effect-created/deleted` registran la duración y las
+  opciones de quien los borra.
+- **Multiataque (9, 17):** un rasgo de área del multiataque (Semblante inquietante) ya no cierra el turno; un ataque
+  suelto que forma parte del multiataque sube a multiataque; con el objetivo adyacente, cuerpo a cuerpo.
+- **Velocidad (10):** el aviso de llegada dice el agotamiento y la parte sin causa conocida; `pc-speed` con el desglose.
+- **Duplicados (11):** el mismo efecto y origen en menos de 2 s, y las maestrías no apilables (Debilitar), no se repiten.
+- **Vigilante (12):** un turno que termina con el combate ya no se cierra como `vigilante` (`ai-turn-closed`).
+- **Registro (13):** `pc-cast`, `pc-economy`, `diff` entre la tirada y lo que aplicó Midi, `targetDead`, `hpSeen` de las
+  curaciones desde el inicio del uso, texto de `uses-per-turn`.
+- **Efectos condicionados (14):** el Familiar vampírico y la Araña de fase paralizan solo si el daño deja a 0 PG (con
+  Midi y en el plan B); entonces el PJ queda estable.
+- **Basilisco (15):** la actividad de seguimiento (*Second Save*) ya no es una acción; la Mirada (acción adicional) no
+  cierra el turno; la segunda salvación se pide al final del siguiente turno del objetivo (`follow-up-save`).
+- **Frustración (16):** nunca descarta a un PJ adyacente; solo cuentan los turnos sin llegar; la IA no se aleja de un PJ
+  adyacente (ataque de oportunidad) salvo para rematar (`ai-oa-avoid`).
+- **Concentración de los PJ (18):** el módulo pide la salvación (CD 10 o la mitad del daño) con el daño de la IA, con
+  Midi y en el plan B; otra fuente no la quita mientras tanto (`concentration-kept/lost`).
+- **Ventana del modo alternativo (20):** texto más claro, motivo al cancelar y aviso al GM si la pestaña de GM-Auto
+  lleva más de 10 min oculta (`executor-hidden-long`). Sin respuesta sigue siendo no entrar (decisión del usuario).
+- **Plan del LLM (21):** claves repetidas o pasos que faltan → `llm-bad-shape` y pasos del motor básico.
+- **Armas con cargador (22):** disparar no gasta la munición del inventario; tambor vacío → no dispara; macro
+  *Mazmorra: recargar*.
+- **Thirsting Blade y Eldritch Blast (23, 30):** dos ataques solo con el arma del pacto; los rayos por nivel en una sola
+  acción (también con una copia del conjuro).
+- **War Caster (24):** conjuros de una acción y un objetivo en la ventana del ataque de oportunidad.
+- **Trucos de hoja (25):** el ataque con el arma forma parte del lanzamiento; daño del truco al impactar; *Booming Blade*
+  al moverse; salpicadura de *Green-Flame Blade* a la criatura elegida.
+- **Ataques de oportunidad entre desniveles (26):** solo si el que reacciona podría atacar (sin muro ni desnivel fuera de
+  alcance). La plantilla de Peñaverde nv 3 queda pendiente de la decisión del usuario.
+- **Maniobras (27):** *Feinting Attack* (ventaja y dado al siguiente impacto), *Goading Attack* (salvación de Sabiduría
+  y Provocado), *Demoralizing Shout* (−dado al siguiente impacto cuerpo a cuerpo contra otro), resto en la tabla.
+- **Curse Magic (30):** daño psíquico = competencia al atacante maldito con Hex que impacta, una vez por turno.
+
+### Added
+- **Zonas de conjuro (1):** *Web*, *Entangle*, *Grease*, *Sleet Storm*, *Stinking Cloud*…: salvación al empezar el turno
+  o al entrar, Apresado mientras siga dentro, la IA intenta liberarse si no tiene a quién atacar, y la zona termina con
+  la concentración (`pc-cast-zone`, `zone-save`, `ai-escape`). Ajuste *Zonas de conjuro de los PJ*.
+- **Integridad de la partida (28):** los cambios a mano de un jugador en su PJ dentro de la mazmorra (PG, efectos
+  impuestos, objetos, espacios, iniciativa, descanso largo, dados de golpe fuera de un descanso corto) se guardan en el
+  registro (`integrity`) y el chat anuncia "Se ha guardado la actividad de X para un análisis posterior". No se bloquea
+  nada. Descansos cortos permitidos (`pc-rest`). Macros *Mazmorra: descanso corto* y *Mazmorra: reportar un fallo*.
+
+### Pendiente (anotado en el backlog)
+- Zonas: coste doble del terreno difícil en el camino de la IA y del PJ, y que la IA rodee las zonas dañinas.
+- Desglose "salva: 0" en `pc-damage` de los conjuros de salvación con Midi (13).
+- Plantilla *Nivel de los Peñaverde (nivel 3)*: decidir si el saliente permite el cuerpo a cuerpo entre niveles (26).
+
 ## [1.1.3] - 2026-12-02
 
 Backlog 1.1.3: logs J y K del 02/12 (Laker, Aren y Yago con dnd5e 6.1.2 y Midi-QOL 14.7.1), JSON de las dagas de Yago y

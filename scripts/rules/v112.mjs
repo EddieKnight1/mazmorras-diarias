@@ -64,7 +64,9 @@ export function grantRuleFor({ identifier = "", activationType = "", text = "", 
   const r = ruleById(GRANT_RULES, identifier);
   if (r) {
     let count = r.count;
-    for (const [lv, n] of r.byLevel ?? []) if ((Number(classLevels?.[r.classId]) || 0) >= lv) count = n;
+    // v1.1.4 (#23): classId "*" = nivel de personaje (suma de las clases; los trucos escalan con él).
+    const lvl = r.classId === "*" ? Object.values(classLevels ?? {}).reduce((s, v) => s + (Number(v) || 0), 0) : Number(classLevels?.[r.classId]) || 0;
+    for (const [lv, n] of r.byLevel ?? []) if (lvl >= lv) count = n;
     return { kind: r.kind, count, source: "tabla", label: r.label, id: r.id };
   }
   // Paso 4: texto acotado ("make two Unarmed Strikes as a Bonus Action"). Negativo: "make one Unarmed Strike".

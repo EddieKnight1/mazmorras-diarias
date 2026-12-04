@@ -119,6 +119,13 @@ export const MACROS = [
   // v1.1.3: soltar una criatura adherida (Estirge) de tu PJ o de otro a 5 ft (acción)
   { name: "Mazmorra: soltar criatura adherida", who: "jugador", img: "icons/svg/net.svg",
     command: `await ${API}.combat.detach();` },
+  // v1.1.4: recargar un arma con cargador (una acción en combate), reportar un fallo del módulo y descanso corto
+  { name: "Mazmorra: recargar", who: "jugador", img: "icons/svg/sword.svg",
+    command: `await ${API}.reload();` },
+  { name: "Mazmorra: reportar un fallo", who: "jugador", img: "icons/svg/hazard.svg",
+    command: `await ${API}.reportIssue();` },
+  { name: "Mazmorra: descanso corto", who: "jugador", img: "icons/svg/sleep.svg",
+    command: `await ${API}.shortRest();` },
   // GM-Servidor
   { name: "Mazmorras GM · Borrar registro", who: "gm", img: "icons/svg/trash.svg",
     command: `await ${API}.reset(); ui.notifications.info("Registro borrado");` },

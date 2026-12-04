@@ -69,7 +69,7 @@ export function initV112(ctx) {
       await item.update({ "system.uses.spent": 0 }, { [MOD]: { v112: "uses-per-turn" } }).catch(() => {});
       fixed.push(`${item.name} (${r.why})`);
     }
-    if (fixed.length) await ctx.addEvent({ type: "uses-per-turn", pc: actor.name, items: fixed, note: "usos devueltos al empezar su turno (recuperación mal importada)" });
+    if (fixed.length) await ctx.addEvent({ type: "uses-per-turn", pc: actor.name, items: fixed, note: "usos devueltos al empezar su turno (rasgo de una vez por turno: el motivo de cada uno va entre paréntesis)" }); // v1.1.4 (#13)
     return fixed;
   }
 

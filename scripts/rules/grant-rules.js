@@ -12,5 +12,10 @@ export default [
   {
     id: "flurry-of-blows", aliases: ["flurry"], kind: "pack", count: 2, classId: "monk", byLevel: [[10, 3]],
     label: "Ráfaga de golpes", origin: "regla D&D 2024 (monje nv 2; Heightened Focus nv 10: tres golpes)"
+  },
+  // v1.1.4 (backlog 1.1.4 #23): rayos de un truco por nivel de PERSONAJE (classId "*"): un lanzamiento = una acción.
+  {
+    id: "eldritch-blast", aliases: ["deflagracion-sobrenatural", "descarga-sobrenatural"], kind: "pack", count: 1, classId: "*", byLevel: [[5, 2], [11, 3], [17, 4]],
+    label: "Eldritch Blast (rayos)", origin: "regla D&D 2024 (truco: 2 rayos a nv 5, 3 a 11, 4 a 17)"
   }
 ];

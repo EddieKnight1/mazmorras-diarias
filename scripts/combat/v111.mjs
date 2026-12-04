@@ -18,6 +18,7 @@
 import * as V from "../rules/v111.mjs";
 import * as V112 from "../rules/v112.mjs"; // v1.1.2
 import * as V113 from "../rules/v113.mjs"; // v1.1.3
+import * as V114 from "../rules/v114.mjs"; // v1.1.4
 import { ownerUserOf } from "./prompt.mjs";
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -164,7 +165,8 @@ export function initV111(ctx) {
       if (removed.length) await ctx.addEvent({ type: "mark-moved", by: src.actor.name, to: actor.name, from: removed });
     }
     // 15: efectos alternativos del mismo origen (Hex): se agrupan y se elige uno.
-    if (effect.origin && /\s[-–—:]\s/.test(effect.name ?? "")) {
+    // v1.1.4 (#2): "Maleficio: Fuerza" (sin espacio antes de los dos puntos) también es una opción.
+    if (effect.origin && V114.looksAlternative(effect.name ?? "")) {
       const k = `${actor.id}|${effect.origin}`;
       clearTimeout(groupTimers.get(k));
       groupTimers.set(k, setTimeout(() => { groupTimers.delete(k); chooseAlternative(actor, effect.origin, src).catch((err) => ctx.addEvent({ type: "error", where: "effect-choice", msg: err.message })); }, 600));
@@ -172,6 +174,12 @@ export function initV111(ctx) {
     // 1: marca de ventaja leída de la descripción (efecto sin datos).
     if (!effect.flags?.[MOD]?.edge && !V.effectHasEdgeData(effChanges(effect)) && src.item) {
       const mark = V.edgeFromText(descOf(src.item));
+      // v1.1.4 (#19): ninguna marca sobre una criatura muerta ni fuera de un combate del módulo.
+      if (mark && !effChanges(effect).length && (!info.combat || !ctx.isAlive(info.token))) {
+        await info.token.actor.deleteEmbeddedDocuments("ActiveEffect", [effect.id], { [MOD]: { v111: true, why: "marca sin combate o sobre una criatura muerta" } }).catch(() => {});
+        await ctx.addEvent({ type: "mark-skipped", effect: effect.name, bearer: info.token.name, why: !info.combat ? "fuera de combate" : "objetivo muerto" });
+        return;
+      }
       if (mark && !effChanges(effect).length) await makeMark(effect, mark, src, info).catch((err) => ctx.addEvent({ type: "error", where: "edge-mark", msg: err.message }));
     }
   }
@@ -182,7 +190,7 @@ export function initV111(ctx) {
     const srcTok = src.actor ? ctx.tokensOfActor(src.actor).find((t) => t.parent?.id === scene.id) : null;
     const text = markText(mark, srcTok?.name ?? src.actor?.name);
     const key = effect._source?.system?.changes !== undefined ? "system.changes" : "changes";
-    await info.token.actor.updateEmbeddedDocuments?.("ActiveEffect", [{ _id: effect.id, [key]: [...effChanges(effect), ...V.midiChangesFor(mark)], name: `${src.item.name}: ${text}`,
+    await info.token.actor.updateEmbeddedDocuments?.("ActiveEffect", [{ _id: effect.id, [key]: [...effChanges(effect), ...V.midiChangesFor(mark)], name: `${src.item.name}: ${text}`, ...V114.noCoreExpiry(), // v1.1.4 (#19): solo la caduca el módulo
       [`flags.${MOD}.edge`]: { mark, bearerId: info.token.id, sourceId: srcTok?.id ?? null, startRound: info.round, item: src.item.name } }], { [MOD]: { v111: true } });
     await ctx.addEvent({ type: "edge-mark", effect: effect.name, item: src.item.name, bearer: info.token.name, source: srcTok?.name ?? null, mark });
     await ctx.say(scene, `<p><i>${esc(info.token.name)}: ${esc(text)} (${esc(src.item.name)}).</i></p>`);
@@ -201,7 +209,7 @@ export function initV111(ctx) {
     if (!bearerTok?.actor) return null;
     const c = ctx.combatOfToken(bearerTok);
     const [e] = await bearerTok.actor.createEmbeddedDocuments("ActiveEffect", [{ name: `${name}: ${markText(mark, sourceTok?.name)}`, img, origin: sourceTok?.actor?.uuid ?? null,
-      changes: V.midiChangesFor(mark), flags: { [MOD]: { edge: { mark, bearerId: bearerTok.id, sourceId: sourceTok?.id ?? null, startRound: c?.round ?? 0, item: name } } } }], { [MOD]: { v111: true } }).catch(() => []);
+      changes: V.midiChangesFor(mark), duration: { value: null, expiry: null }, flags: { [MOD]: { edge: { mark, bearerId: bearerTok.id, sourceId: sourceTok?.id ?? null, startRound: c?.round ?? 0, item: name } } } }], { [MOD]: { v111: true } }).catch(() => []);
     return e ?? null;
   }
 
@@ -387,6 +395,15 @@ export function initV111(ctx) {
       const dec = V112.markChoiceDecision({ consumesSlot: !conc || !choices.has(key), remembered: choices.get(key) ?? null });
       let pick = dec.ask ? null : dec.use;
       let how = pick ? "recordada (mismo lanzamiento)" : null;
+      // v1.1.4 (#2): una criatura no pregunta a nadie: tira el dado de tantas caras como opciones (Sombra: 1d4 de Fuerza).
+      if (!pick && src.actor && src.actor.type !== "character") {
+        const roll = 1 + Math.floor(Math.random() * g.options.length);
+        const np = V114.npcAlternativePick(g.options, roll);
+        if (np) {
+          pick = np.label; how = `dado 1d${g.options.length} = ${roll}`;
+          await ctx.addEvent({ type: "effect-variant", actor: actor.name, source: src.actor.name, root: g.root, die: `1d${g.options.length}`, roll, chosen: pick, dropped: g.options.filter((o) => o.label !== pick).map((o) => o.label) });
+        }
+      }
       if (!pick) {
         const owner = src.actor ? ownerUserOf(src.actor, game.users) : null;
         const ans = owner ? await ctx.combatApi().prompts.ask({ userId: owner.id, kind: "choice", title: g.root, timeoutMs: 30000,
@@ -447,10 +464,14 @@ export function initV111(ctx) {
       for (const tok of targets) {
         const ac = Number(tok.actor.system?.attributes?.ac?.value) || null;
         const hit = data.fumble ? false : data.crit ? true : ac !== null && Number(data.total) >= ac;
+        const targetDead = !ctx.isAlive(tok); // v1.1.4 (#13)
         await ctx.addEvent({ type: "pc-attack", pc: atk.name, item: data.item, activity: data.activity, target: tok.name, total: data.total, ac, hit, crit: !!data.crit, fumble: !!data.fumble, advMode: data.advMode ?? "normal",
+          ...(targetDead ? { targetDead: true } : {}), ...(data.grant ? { grant: data.grant } : {}), ...(data.ammo ? { ammo: data.ammo } : {}),
           d20: data.d20 ?? null, formula: data.formula ? String(data.formula).slice(0, 80) : null, execId: data.execId ?? null,
           ...(data.attackMode ? { attackMode: data.attackMode } : {}), ...(data.itemId ? { itemId: data.itemId } : {}), ...(data.critImmune ? { critCancelled: data.critImmune } : {}) });
         await onAttackResolved({ attacker: atk, target: tok, hit });
+        // v1.1.4 (#5, #6, #25, #27): fin del Escondido, impactos del turno (daños acompañantes), trucos de hoja y maniobras.
+        await ctx.onPcAttack?.({ attacker: atk, target: tok, hit, crit: !!data.crit, data }).catch?.((err) => ctx.addEvent({ type: "error", where: "v114-pc-attack", msg: err.message }));
       }
       return { ok: true };
     }
@@ -474,6 +495,7 @@ export function initV111(ctx) {
       // (si Midi ya aplicó la curación cuando llega la petición, el del ejecutor sería el "después").
       const before = list.map((t) => ({ t, hp: V113.healHpBefore(data.hpSeen?.[t.uuid], ctx.hpOf(t).value), temp: Number(t.actor?.system?.attributes?.hp?.temp) || 0 }));
       const parts = (data.parts ?? []).slice(0, 6).map((p) => ({ formula: String(p.formula ?? "").replace(/\[[^\]]*\]/g, "").slice(0, 40), total: Number(p.total) || 0, type: p.type ?? "healing" }));
+      ctx.onPcHeal?.({ attacker: atk, targets: list, before })?.catch?.(() => {}); // v1.1.4 (#3): curación a un hostil sin confirmar
       setTimeout(() => {
         ctx.addEvent({ type: "pc-heal", pc: atk.name, item: data.item ?? null, activity: data.activity ?? null, execId: data.execId ?? null,
           parts: parts.map((p) => `${p.formula} ${p.type} = ${p.total}`), total: parts.reduce((s, p) => s + p.total, 0),
@@ -516,6 +538,7 @@ export function initV111(ctx) {
     // daño): cada tirada se enviaba dos veces. Un solo envío por tirada (la misma lista de tiradas en los dos hooks) y un
     // identificador de ejecución que el ejecutor deduplica.
     const sentRolls = new WeakSet();
+    const preHealSeen = new Map(); // v1.1.4 (#13): actorId → { at, hp: { uuid: PG } }
     const execOf = (rolls, activity, phase) => {
       const r = rolls?.[0];
       let use = null;
@@ -550,8 +573,11 @@ export function initV111(ctx) {
           // v1.1.2 (punto 11): curaciones y PG temporales; sin objetivo marcado, el propio PJ.
           // v1.1.3 (backlog 1.1.3 #2): los PG que ve el jugador al tirar, antes de que Midi aplique la curación.
           const hpSeen = {};
+          // v1.1.4 (#13): los PG vistos al empezar el uso (antes de que Midi aplique la curación), si los hay.
+          const pre = preHealSeen.get(c.actor.id);
           for (const u of (c.targets.length ? c.targets : [c.tok?.uuid].filter(Boolean))) {
             try { const d = fromUuidSync(u); const v = Number((d?.actor ?? d)?.system?.attributes?.hp?.value); if (Number.isFinite(v)) hpSeen[u] = v; } catch (err) { /* nada */ }
+            if (pre && Date.now() - pre.at < 30000 && Number.isFinite(pre.hp[u])) hpSeen[u] = Math.min(hpSeen[u] ?? Infinity, pre.hp[u]);
           }
           if (parts.length) send({ kind: "heal", actorUuid: c.actor.uuid, tokenUuid: c.tok?.uuid, item: c.item?.name, activity: data.subject?.name ?? null, targets: c.targets, parts, hpSeen, execId: execOf(rolls, data?.subject, "heal") });
           return;
@@ -561,6 +587,19 @@ export function initV111(ctx) {
         scheduleTemplateCleanup(data?.subject);
       } catch (err) { /* nada */ }
     };
+    // v1.1.4 (#13): PG de los objetivos de una curación al empezar el uso.
+    Hooks.on("dnd5e.preUseActivity", (activity) => {
+      try {
+        if (activity?.type !== "heal") return;
+        const c = ctxOf(activity);
+        if (!c) return;
+        const hp = {};
+        for (const u of (c.targets.length ? c.targets : [c.tok?.uuid].filter(Boolean))) {
+          try { const d = fromUuidSync(u); const v = Number((d?.actor ?? d)?.system?.attributes?.hp?.value); if (Number.isFinite(v)) hp[u] = v; } catch (err) { /* nada */ }
+        }
+        preHealSeen.set(c.actor.id, { at: Date.now(), hp });
+      } catch (err) { /* nada */ }
+    });
     Hooks.on("dnd5e.rollAttack", onAttack);
     Hooks.on("dnd5e.rollAttackV2", onAttack);
     Hooks.on("dnd5e.rollDamage", onDamage);

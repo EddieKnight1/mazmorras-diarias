@@ -19,6 +19,7 @@ import { Prompts, ownerUserOf } from "./prompt.mjs";
 import * as G from "../rules/generic.mjs";
 import * as V112 from "../rules/v112.mjs"; // v1.1.2
 import * as V113 from "../rules/v113.mjs"; // v1.1.3
+import * as V114 from "../rules/v114.mjs"; // v1.1.4
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -96,6 +97,9 @@ export function initCombat(ctx) {
     if (cls) return cls === "weapon" || cls === "unarmed";
     return item?.type === "weapon";
   };
+  // v1.1.4 (#23): arma del pacto (dato del objeto si existe; si no, la que ataca con Carisma o se llama "del pacto").
+  const isPactWeapon = (item, activity = null) => !!(item?.system?.properties?.has?.("pac") || item?.flags?.dnd5e?.pactWeapon || item?.flags?.[MOD]?.pactWeapon
+    || (activity?.attack?.ability ?? activity?.ability) === "cha" || /\b(pact|pacto)\b/i.test(item?.name ?? ""));
   const isLight = (item) => !!(item?.system?.properties?.has?.("lgt") || (Array.isArray(item?.system?.properties) && item.system.properties.includes("lgt")));
   const abilityModOf = (actor, activity, item) => {
     let ab = activity?.ability ?? activity?.attack?.ability ?? null;
@@ -229,9 +233,15 @@ export function initCombat(ctx) {
     // v1.1.0 (punto 21): guarda contra resultados tardíos (log del 30/11: Envenenado aplicado 8 h después).
     const ok = () => !guard || guard.ok();
     try {
-      if (!midi?.used && ok()) {
+      // v1.1.4 (#14): efectos con condición en el texto ("si el ataque deja al objetivo a 0 PG": Familiar vampírico, Araña
+      // de fase). Con los PG reales tras el daño; sin condición, como antes.
+      const cond = V114.riderConditionOf(`${activity?.description?.chatFlavor ?? ""} ${descriptionOf(item)}`);
+      const condOk = V114.riderConditionMet(cond, { hp: Number(tActor.system?.attributes?.hp?.value), size: tActor.system?.traits?.size ?? null });
+      if (!midi?.used && ok() && !condOk) notes.push(`condición no cumplida (${cond.kind === "zeroHp" ? `objetivo a ${tActor.system?.attributes?.hp?.value} PG` : `tamaño ${tActor.system?.traits?.size ?? "?"}`}): sin efectos`);
+      if (!midi?.used && ok() && condOk) {
         const made = await activityEffects(activity, tActor, { why: `${token.name}: ${item.name}` });
         if (made.length) notes.push(`efectos: ${made.join(", ")}`);
+        if (made.length && cond?.kind === "zeroHp" && ctx.isPC(targetToken)) { await tActor.setFlag(MOD, "stable", true).catch(() => {}); notes.push("estable"); }
       }
       // Salvaciones del mismo ataque (otra actividad de tipo salvación del objeto). Con Midi solo si no las tiró.
       if (!midi?.used || !midi.saves) {
@@ -563,7 +573,9 @@ export function initCombat(ctx) {
     // v1.1.2 (regla de trabajo 8): notas del cliente para el log (solo tipos conocidos, campos recortados, sin datos ajenos).
     if (data.op === "pc-note") {
       const KINDS = { "use-blocked": "pc-use-blocked", "cover-error": "pc-cover-error", grant: "pc-grant", savage: "pc-on-hit", heal: "pc-heal",
-        "deflect-skip": "pc-reaction", "mark-choice": "pc-mark-choice", "relaunch-error": "pc-relaunch-error" };
+        "deflect-skip": "pc-reaction", "mark-choice": "pc-mark-choice", "relaunch-error": "pc-relaunch-error",
+        economy: "pc-economy", "pc-cast": "pc-cast", "heal-retarget": "pc-heal-retarget", "damage-ignored": "pc-damage-ignored", "mark-move-denied": "mark-move-denied",
+        "use-cancelled": "pc-use-cancelled", ammo: "pc-ammo", maneuver: "pc-maneuver-use", "blade-cantrip": "pc-blade-cantrip" }; // v1.1.4
       const type = KINDS[data.kind];
       if (!type) err("bad-request", "Nota desconocida.");
       const clean = {};
@@ -739,11 +751,21 @@ export function initCombat(ctx) {
       }
       const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
       const use = { activation: activity.activation?.type, isWeaponAttack: isWeaponAttack(activity, item), isLight: isLight(item), identifier: identifierOf(item) };
-      const apa = P.attacksPerAction(actorFeatureIds(actor));
       // v1.1.2 (punto 4): concesiones (Ráfaga de golpes: dos golpes por una acción adicional y un punto).
       const classLevels = Object.fromEntries(Object.entries(actor.classes ?? {}).map(([k, c]) => [k, Number(c?.system?.levels) || 0]));
+      // v1.1.4 (#23, #30): Hoja sedienta da Ataque extra solo con el arma del pacto (también si la importación añadió un
+      // rasgo "Extra Attack" aparte y el PJ no tiene nivel 5 de una clase marcial).
+      const feats = actorFeatureIds(actor);
+      let apa = P.attacksPerAction(feats);
+      if (feats.includes?.("thirsting-blade") && use.isWeaponAttack) {
+        const martial = ["fighter", "paladin", "ranger", "barbarian", "monk"].some((k) => (classLevels[k] || 0) >= 5);
+        apa = V114.attacksWithWeapon({ base: Math.max(apa, 2), thirstingOnly: !martial, isPactWeapon: isPactWeapon(item, activity) });
+      }
       const grantRule = V112.grantRuleFor({ identifier: identifierOf(item), activationType: activity.activation?.type ?? "", text: `${item?.flags?.babele?.originalPayload?.description ?? ""} ${item?.system?.description?.value ?? ""}`, classLevels });
-      const chk = V112.economyWithGrants(eco, { ...use, grantKey: `${item?.id}|${activity.id}`, grantRule, label: item?.name }, { isTurn: ec.isTurn, attacksPerAction: apa, nick: masteryOf(item, actor) === "nick" }, P.economyCheck);
+      // v1.1.4 (#23): los rayos de un mismo conjuro comparten la concesión aunque se tiren con una copia del objeto
+      // (misma clave por identificador): la copia ya no cuenta como "otro conjuro".
+      const gKey = grantRule?.kind === "pack" && identifierOf(item) ? `id:${identifierOf(item)}` : `${item?.id}|${activity.id}`;
+      const chk = V112.economyWithGrants(eco, { ...use, grantKey: gKey, grantRule, label: item?.name }, { isTurn: ec.isTurn, attacksPerAction: apa, nick: masteryOf(item, actor) === "nick" }, P.economyCheck);
       if (chk.ok && chk.noConsume && usage && typeof usage === "object") usage.consume = { ...(typeof usage.consume === "object" ? usage.consume : {}), resources: false, spellSlot: false };
       if (chk.grant) clientNote("grant", { pc: actor.name, item: item?.name ?? null, used: chk.grant.used, total: chk.grant.total, created: !!chk.grant.created, consumed: !chk.noConsume, source: grantRule?.source ?? "registrada" });
       if (chk.ok) {
@@ -822,6 +844,9 @@ export function initCombat(ctx) {
     }
     try { await cbt.setFlag(MOD, "economy", p.next); } catch (err) { console.warn(`${MOD} | economía: no se pudo anotar`, err); }
     const item = itemOf(activity);
+    // v1.1.4 (#13): cada uso deja en el log el hueco gastado (acción, ataque n/N, adicional, reacción, concesión).
+    { const n = p.next ?? {}; clientNote("economy", { pc: cbt.name, item: item?.name ?? null, activity: activity?.name ?? activity?.type ?? null, kind: p.kind ?? null, note: p.note ?? null, override: p.override ?? null,
+      actions: n.actions ?? null, attacks: n.attacks ?? null, bonus: n.bonus ?? null, reaction: n.reaction ?? null, extraActions: n.extraActions ?? null }); }
     if (p.override) {
       ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: `<p><i>${esc(cbt.name)} usa ${esc(item?.name ?? "una acción")} aunque ${esc(p.override)}.</i></p>` });
     } else if (p.note) ui.notifications.info(p.note);
@@ -927,6 +952,8 @@ export function initCombat(ctx) {
       encumbered: has("encumbered"), heavilyEncumbered: has("heavilyEncumbered"), exceeding: has("exceedingCarryingCapacity"),
       armor: armor?.name ?? null, armorStr: Number(armor?.system?.strength) || 0, str: Number(actor?.system?.abilities?.str?.value) || null,
       ignoreArmor: !!actor?.flags?.dnd5e?.ignoreArmorSpeedReduction,
+      exhaustion: Number(actor?.system?.attributes?.exhaustion) || 0, // v1.1.4 (#10)
+      raw: { movement: { ...(src.speeds ?? {}), walk: src.walk ?? src.speeds?.walk ?? null }, prepared: m[action] ?? m.speeds?.[action] ?? null },
       statuses: [...st].filter((x) => !["encumbered", "heavilyEncumbered", "exceedingCarryingCapacity"].includes(x)),
       // v1.1.0 (log del 30/11: Pulga con velocidad 0 y solo Envenenado): efectos activos que cambian la velocidad.
       effects: G.movementEffects(list(actor?.appliedEffects ?? actor?.effects).filter((e) => e.active !== false && !e.disabled), action)
@@ -1223,11 +1250,40 @@ export function initCombat(ctx) {
       // v1.1.1 (punto 2, logs D–E: 5 de 5 "Atacar" sin ataque): el ataque lo lanza el módulo con el arma elegida, cuenta
       // como reacción y el resultado se manda al ejecutor (op "oa-result"), que sigue en cuanto llega.
       prompts.onKind("oa", async (ask, button) => {
-        if (!String(button ?? "").startsWith("atacar")) return { attack: false };
+        if (!/^(atacar|conjuro)/.test(String(button ?? ""))) return { attack: false };
         const tok = await fromUuid(ask.data?.targetUuid).catch(() => null);
         const actor = await fromUuid(ask.data?.pcUuid).catch(() => null);
         try { game.user.updateTokenTargets?.([tok?.id].filter(Boolean)); } catch (err) { /* nada */ }
         const itemId = String(button).split(":")[1] ?? null;
+        // v1.1.4 (#24): War Caster: el conjuro elegido contra esa criatura sola, como reacción.
+        if (String(button).startsWith("conjuro")) {
+          const sp = actor?.items?.get(itemId);
+          const sact = sp ? list(sp.system?.activities).find((a) => ["attack", "save", "damage"].includes(a.type)) : null;
+          const done2 = (res) => net.request("dg.combat", { op: "oa-result", id: ask.id, item: sp?.name ?? null, ...res }, 15000).catch(() => {});
+          if (!sact || !tok) { done2({ error: "conjuro no disponible" }); return { attack: false }; }
+          ui.notifications.info(`War Caster: ${sp.name} contra ${tok.name} (reacción).`);
+          (async () => {
+            try {
+              oaUses.add(sact.uuid);
+              if (useMidi(MOD) && globalThis.MidiQOL?.completeActivityUse) {
+                const wf = await globalThis.MidiQOL.completeActivityUse(sact, { midiOptions: { targetUuids: [tok.uuid] } }, { configure: false }, {});
+                done2({ hit: sact.type === "attack" ? (wf?.hitTargets?.size ?? 0) > 0 : null, total: wf?.attackTotal ?? null });
+              } else {
+                await sact.use({}, { configure: false }, {});
+                if (sact.type === "attack") {
+                  const rolls = await sact.rollAttack({}, { configure: false }, {});
+                  const r = rolls?.[0];
+                  const ac = Number(tok.actor?.system?.attributes?.ac?.value) || 10;
+                  const hit = !!r && !r.isFumble && (!!r.isCritical || r.total >= ac);
+                  if (hit) await sact.rollDamage({ isCritical: !!r.isCritical }, { configure: false }, {});
+                  done2({ hit, total: r?.total ?? null });
+                } else done2({ hit: null, total: null });
+              }
+            } catch (err) { done2({ error: err.message }); }
+            finally { oaUses.delete(sact.uuid); }
+          })();
+          return { attack: true, item: sp.name };
+        }
         const isMelee = (it) => it?.type === "weapon" && list(it.system?.activities).some((a) => a.type === "attack" && (a.attack?.type?.value ?? "melee") === "melee");
         const item = (itemId ? actor?.items?.get(itemId) : null) ?? list(actor?.items).find((it) => isMelee(it) && it.system?.equipped) ?? list(actor?.items).find(isMelee);
         const act = item ? list(item.system?.activities).find((a) => a.type === "attack") : null;
@@ -1589,6 +1645,7 @@ export function initCombat(ctx) {
     useMidi: () => useMidi(MOD), npcAttack, npcAttackMode, npcPlanBRoll, npcRiders, pcAttackResolved, applyMastery, turnStart, activityEffects, handleRequest,
     prompts, rollPcSave, masteryInfo, speedBreakdown, // v1.1.0
     waitOaResult, // v1.1.1
+    commitUse: (activity) => onPostUse(activity), economyBypass: (uuid) => { if (uuid) bypass.add(uuid); }, // v1.1.4 (#25)
     clientInit, ensureArt, masteryOf, isWeaponAttack, itemOf, api, P, attackModesOf, movementCheck, movementRecord, moveCostFt
   };
 }

@@ -1,0 +1,1229 @@
+// v1.1.4 – resolución en Foundry de los puntos del backlog 1.1.4 que tienen estado o hooks (claude/backlog-1.1.4.md).
+// Las reglas puras están en ../rules/v114.mjs (probadas en Node: tests/v114.test.mjs). Aquí: hooks, peticiones y escrituras.
+//
+//   1  zonas de conjuro de los PJ (Telaraña y familia): salvación al empezar el turno o al entrar, Apresado, liberarse
+//   3  curaciones de los PJ: la poción cura a quien la bebe; curar a un hostil pregunta; red de seguridad en el ejecutor
+//   4  atacar a un hostil fuera de combate empieza el combate (op "start-by-attack"); atacar a un muerto se cancela
+//   5  atacar termina el Escondido en el ejecutor (con Midi y sin Midi) y el atacado recuerda desde dónde le atacaron
+//   6  daños sueltos que acompañan a un impacto (Ataque furtivo, Marca del cazador, Hex…): solo tras un impacto del turno
+//   7  Tácticas de manada (ventaja de la IA)          8  estados "hasta el final de su siguiente turno" los caduca el módulo
+//  11  efectos duplicados (maestrías no apilables)    14  efectos condicionados ("si queda a 0 PG")
+//  18  salvación de concentración de los PJ con el daño de la IA (una sola fuente: el módulo)
+//  19  marcas borradas por otra fuente: se restauran
+//  22  armas con cargador: disparar no gasta la munición del inventario; recargar (macro) sí
+//  25  trucos de hoja: el ataque con el arma forma parte del lanzamiento
+//  27  maniobras (Feinting Attack, Goading Attack, Demoralizing Shout…)
+//  28  integridad de la partida: registrar y anunciar cambios sospechosos (sin bloquear); descansos cortos
+//  29  mover la marca (Hex, Marca del cazador) solo con su concentración viva
+//  30  Curse Magic (Shadowmoor Hexer)
+//
+// Autoridad (regla de trabajo 6): el cliente del jugador decide antes del uso (cancelar, retargetear, avisar) y pide al
+// ejecutor lo que escribe en documentos ajenos (dg.combat). El ejecutor escribe en los tokens y actores de la instancia.
+//
+// ctx: { MOD, addEvent, say, isPC, hpOf, isAlive, isExecutor, tokensOfActor, tokenDistFt, combatOfToken, combatApi(),
+//        v111(), turnKey(c), canSee(sc,a,b), markDefeated(t), checkCombatEnd(c, via), endStealth(t, why, extra),
+//        rememberAttacker(npc, pc), startByAttack(scene, pcTok, targets, user), tokenInRegion(t, region), notice(userIds, text) }
+
+import * as V114 from "../rules/v114.mjs";
+import { ownerUserOf } from "./prompt.mjs";
+
+const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const itemOf = (activity) => activity?.item ?? activity?.parent?.parent ?? null;
+const textOf = (item) => {
+  const bp = item?.flags?.babele?.originalPayload ?? {};
+  return `${typeof bp.description === "string" ? bp.description : bp.system?.description?.value ?? ""} ${item?.system?.description?.value ?? ""}`;
+};
+const originalName = (item) => item?.flags?.babele?.originalName ?? item?.flags?.babele?.originalPayload?.name ?? "";
+const docsOf = (set) => (set ? (set.documents ? [...set.documents] : [...set]).map((t) => t?.document ?? t).filter(Boolean) : []);
+const INCAP = ["incapacitated", "paralyzed", "petrified", "stunned", "unconscious", "dead"];
+const DAMAGE_ES = { thunder: "de trueno", fire: "de fuego", psychic: "psíquico", force: "de fuerza", necrotic: "necrótico", radiant: "radiante", piercing: "perforante", slashing: "cortante", bludgeoning: "contundente" };
+const HEX_IDS = ["maleficio", "hex", "hunters-mark", "hunter-s-mark", "favored-enemy"];
+
+/** Objeto de origen de un efecto ("Actor.x.Item.y[.ActiveEffect.z]" o con Scene/Token delante). */
+function originItemOf(effect) {
+  const o = String(effect?.origin ?? "");
+  const m = o.match(/Item\.([^.]+)/);
+  if (!m) return null;
+  try {
+    const doc = fromUuidSync(o.replace(/\.(ActiveEffect|Activity)\..*$/, ""));
+    if (doc?.documentName === "Item") return doc;
+    return doc?.items?.get?.(m[1]) ?? null;
+  } catch (err) { return null; }
+}
+const originActorIdOf = (effect) => String(effect?.origin ?? "").match(/Actor\.([^.]+)/)?.[1] ?? null;
+
+export function initV114(ctx) {
+  const MOD = ctx.MOD;
+  const isExec = () => !!ctx.isExecutor();
+  const S = (k, d = null) => { try { return game.settings.get(MOD, k); } catch (err) { return d; } };
+  let netRef = null;
+  const request = (op, data, ms = 15000) => { try { return netRef?.request?.("dg.combat", { op, ...data }, ms) ?? Promise.resolve(null); } catch (err) { return Promise.resolve(null); } };
+  const note = (kind, data) => request("pc-note", { kind, ...data }, 10000).catch(() => {});
+  const report = (ev) => { if (isExec()) ctx.addEvent(ev).catch?.(() => {}); else netRef?.request?.("dg.trace", { step: ev.type, ...ev }).catch?.(() => {}); };
+  const sceneOfCombat = (c) => game.scenes.get(c?._source?.scene ?? c?.scene?.id);
+  const tokenOfActor = (actor, scene = canvas?.scene) => (actor?.isToken ? actor.token : null) ?? scene?.tokens?.find?.((t) => t.actor?.id === actor?.id) ?? null;
+  const hostileTok = (t) => !!t && !ctx.isPC(t) && t.disposition === CONST.TOKEN_DISPOSITIONS.HOSTILE;
+  const inModuleCombat = (t) => game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id));
+  const turnKeyOf = (tok) => { const c = tok ? ctx.combatOfToken(tok) : null; return c ? ctx.turnKey(c) : null; };
+  const charLevel = (actor) => Number(actor?.system?.details?.level) || Object.values(actor?.classes ?? {}).reduce((s, c) => s + (Number(c?.system?.levels) || 0), 0) || 1;
+
+  /* ======================= Ajustes ======================= */
+  function registerSettings() {
+    const reg = (key, data) => game.settings.register(MOD, key, { scope: "world", config: true, ...data });
+    reg("attackStartsCombat", { name: "Atacar inicia el combate", hint: "v1.1.4: si un PJ ataca (o lanza un conjuro) contra un hostil que no está en combate, el uso se cancela y empieza el combate (el hostil que no le detectaba tira la iniciativa con desventaja). El límite de distancia de los avistamientos no lo impide.", type: Boolean, default: true });
+    reg("riderDamageNeedsHit", { name: "Daños acompañantes solo tras un impacto", hint: "v1.1.4: Ataque furtivo, Marca del cazador, Hex, Castigo divino, maniobras… solo se pueden usar contra un objetivo al que el PJ ha impactado este turno (y los de una vez por turno, una vez).", type: Boolean, default: true });
+    reg("integrityAnnounce", { name: "Integridad: anunciar en el chat", hint: "v1.1.4 (decisión del usuario 04/12): ante un cambio sospechoso de un jugador en su PJ dentro de la mazmorra no se bloquea nada; se guarda en el registro y se anuncia «Se ha guardado la actividad de X para un análisis posterior».", type: Boolean, default: true });
+    reg("spellZones", { name: "Zonas de conjuro de los PJ (Telaraña…)", hint: "v1.1.4: salvación al empezar el turno o al entrar, Apresado mientras siga dentro y liberarse con una acción.", type: Boolean, default: true });
+  }
+
+  /* =================================================================================================================
+   *                                                  CLIENTE
+   * ================================================================================================================= */
+
+  const bypass = new Set(); // activity.uuid relanzadas por este módulo
+  const lastHits = new Map(); // `${actorId}|${targetTokenId}` → { hit, crit, turnKey, at, damageType }
+  const riderUsed = new Set(); // `${turnKey}|${actorId}|${ruleId}`
+  const zeroDamage = new Set(); // activity.uuid cuyo daño no se aplica (maniobras con el dado en el siguiente impacto)
+  const bladePending = new Map(); // actorId → { blade, cantrip, targetId, turnKey, at, spellMod }
+  const magazineShots = new Map(); // actorId → { itemId, ammo: [{ id, qty }], at }
+  const recentUse = new Map(); // actorId → ms (integridad: cambios por un uso legítimo)
+  const restWindow = new Map(); // actorId → { long, until }
+  let reportedAt = 0;
+
+  function weaponDamageType(item) {
+    const t = item?.system?.damage?.base?.types;
+    return (t?.first?.() ?? [...(t ?? [])][0]) ?? null;
+  }
+
+  function concentrationsOf(actor) {
+    return list(actor?.effects).filter((e) => e.statuses?.has?.("concentrating")).map((e) => {
+      const it = originItemOf(e) ?? (e.flags?.dnd5e?.item?.id ? actor.items.get(e.flags.dnd5e.item.id) : null);
+      return { effect: e, identifier: it?.system?.identifier ?? "", originItemId: it?.id ?? null, item: it };
+    });
+  }
+  const isMarkSpell = (item) => HEX_IDS.includes(String(item?.system?.identifier ?? "").toLowerCase()) || /\b(hex|maleficio|hunter'?s mark|marca del cazador)\b/i.test(`${item?.name ?? ""} ${originalName(item)}`);
+
+  /** ¿El objetivo lleva una marca viva (Hex, Marca del cazador) de este actor? */
+  function markActiveOn(actor, targetTok, item) {
+    const conc = concentrationsOf(actor);
+    const ids = new Set([String(item?.system?.identifier ?? "").toLowerCase()].filter(Boolean));
+    const alive = V114.markConcentrationAlive({ concentrations: conc, identifier: item?.system?.identifier ?? "", itemId: item?.id }) || conc.some((c) => isMarkSpell(c.item) && isMarkSpell(item));
+    if (!alive) return false;
+    return list(targetTok?.actor?.effects).some((e) => originActorIdOf(e) === actor.id && (() => { const it = originItemOf(e); return it && (ids.has(String(it.system?.identifier ?? "").toLowerCase()) || isMarkSpell(it)); })());
+  }
+
+  function warn(text) { try { ui.notifications.warn(text); } catch (err) { /* nada */ } }
+
+  async function relaunch(activity) {
+    const item = itemOf(activity);
+    const actor = activity?.actor ?? item?.actor;
+    const live = actor?.items?.get?.(item?.id)?.system?.activities?.get?.(activity?.id) ?? activity;
+    bypass.add(live.uuid);
+    try { return await live.use(); } catch (err) { console.warn(`${MOD} | v1.1.4 relanzar`, err); return null; } finally { setTimeout(() => bypass.delete(live.uuid), 2000); }
+  }
+
+  /** Antes de usar una actividad (solo PJ del jugador en una escena de la mazmorra). false = se cancela el uso. */
+  function onPreUse(activity, usage) {
+    try {
+      if (game.user.isGM) return undefined;
+      const item = itemOf(activity);
+      const actor = activity?.actor ?? item?.actor;
+      if (!actor || actor.type !== "character" || !actor.isOwner) return undefined;
+      const scene = canvas?.scene;
+      if (!scene?.getFlag?.(MOD, "watch")) return undefined;
+      const tok = tokenOfActor(actor, scene);
+      if (!tok) return undefined;
+      recentUse.set(actor.id, Date.now());
+      if (bypass.has(activity.uuid)) return undefined;
+      const targets = [...(game.user?.targets ?? [])].map((t) => t.document).filter((t) => t?.parent?.id === scene.id);
+      const kind = activity.type;
+
+      // 22: arma con cargador vacía.
+      const mag = magazineOfItem(item, activity);
+      if (mag && kind === "attack") {
+        const left = (Number(item.system?.uses?.max) || mag.size) - (Number(item.system?.uses?.spent) || 0);
+        if (left <= 0) { warn(`${item.name} está vacía: recarga (macro «Mazmorra: recargar», una acción).`); note("ammo", { pc: actor.name, item: item.name, empty: true }); return false; }
+        magazineShots.set(actor.id, { itemId: item.id, ammo: ammoItems(actor, mag).map((a) => ({ id: a.id, qty: Number(a.system?.quantity) || 0 })), at: Date.now(), left: left - 1, size: mag.size });
+      }
+
+      // 4: atacar a un hostil fuera de combate empieza el combate; atacar a un muerto se cancela.
+      if (["attack", "save", "damage"].includes(kind) && targets.length) {
+        const dec = V114.attackStartDecision({ kind, enabled: S("attackStartsCombat", true),
+          targets: targets.map((t) => ({ id: t.id, hostile: hostileTok(t), inCombat: inModuleCombat(t), dead: !ctx.isAlive(t) })) });
+        if (dec.action === "dead") { warn(`${targets.map((t) => t.name).join(", ")} ya está derrotado.`); note("use-cancelled", { pc: actor.name, item: item?.name ?? null, why: "objetivo muerto" }); return false; }
+        if (dec.action === "start") {
+          request("start-by-attack", { tokenUuid: tok.uuid, targetUuids: targets.filter((t) => dec.ids.includes(t.id)).map((t) => t.uuid) }).catch(() => {});
+          ui.notifications.info("Empieza el combate: tira iniciativa y ataca en tu turno.");
+          return false;
+        }
+      }
+
+      // 3: curaciones.
+      if (kind === "heal") return healCheck(activity, item, actor, tok, targets);
+
+      // 29: mover la marca sin la concentración del conjuro (regla de casa: Hex y Marca del cazador terminan con el combate).
+      if (isMarkSpell(item) && kind !== "damage") {
+        const leveled = item.type === "spell" && Number(item.system?.level) > 0;
+        const consumes = leveled && activity.consumption?.spellSlot !== false && !(usage?.consume?.spellSlot === false);
+        if (!consumes && !V114.markConcentrationAlive({ concentrations: concentrationsOf(actor), identifier: item.system?.identifier ?? "", itemId: item.id })
+          && !concentrationsOf(actor).some((c) => isMarkSpell(c.item))) {
+          warn(`${item.name} terminó al acabar el combate anterior (regla de la mazmorra). Lánzalo de nuevo (gasta un espacio).`);
+          note("mark-move-denied", { pc: actor.name, item: item.name, activity: activity.name ?? kind });
+          return false;
+        }
+      }
+
+      // 27: maniobras.
+      const man = V114.maneuverRuleOf({ identifier: item?.system?.identifier ?? "", name: item?.name ?? "", originalName: originalName(item) });
+      if (man) return maneuverCheck(activity, item, actor, tok, targets, man);
+
+      // 25: trucos de hoja (el ataque con el arma forma parte del lanzamiento).
+      const blade = item?.type === "spell" && kind !== "attack" ? V114.bladeCantripOf({ identifier: item.system?.identifier ?? "", text: textOf(item), level: charLevel(actor) }) : null;
+      if (blade) return bladeStart(activity, item, actor, tok, targets, blade);
+
+      // 6 y 29: daños sueltos que acompañan a un impacto.
+      if (kind === "damage" && targets.length && S("riderDamageNeedsHit", true)) {
+        const rule = V114.riderDamageRule({ identifier: item?.system?.identifier ?? "", name: item?.name ?? "", originalName: originalName(item), text: textOf(item), itemType: item?.type ?? "" });
+        if (rule) {
+          const tk = turnKeyOf(tok);
+          for (const t of targets) {
+            const last = lastHits.get(`${actor.id}|${t.id}`) ?? null;
+            const dec = V114.riderDamageDecision(rule, { last, turnKey: tk, usedThisTurn: riderUsed.has(`${tk}|${actor.id}|${rule.id ?? item.id}`),
+              markActive: rule.needsMark ? markActiveOn(actor, t, item) : true, selfOrAlly: t.id === tok.id || ctx.isPC(t) });
+            if (dec.action === "ignore" || dec.action === "wait") {
+              const why = dec.action === "wait" ? "tira primero el ataque: se aplica si impacta en este turno" : dec.why;
+              warn(`${item.name}: ${why}.`);
+              note("damage-ignored", { pc: actor.name, item: item.name, target: t.name, why, client: true });
+              return false;
+            }
+          }
+          if (rule.oncePerTurn) riderUsed.add(`${tk}|${actor.id}|${rule.id ?? item.id}`);
+        } else if (targets.some((t) => t.id === tok.id || ctx.isPC(t)) && !activity.target?.template?.type) {
+          warn("Has marcado tu propio token o el de un aliado: el daño no se aplica.");
+          note("damage-ignored", { pc: actor.name, item: item?.name ?? null, target: targets.map((t) => t.name).join(", "), why: "objetivo propio o aliado", client: true });
+          return false;
+        }
+      }
+    } catch (err) { console.warn(`${MOD} | v1.1.4 antes del uso`, err); }
+    return undefined;
+  }
+
+  /* ---------- 3: curaciones ---------- */
+  function healCheck(activity, item, actor, tok, targets) {
+    const potion = item?.type === "consumable" && (item.system?.type?.value === "potion" || /poci[oó]n|potion/i.test(item.name ?? ""));
+    const others = targets.filter((t) => t.id !== tok.id);
+    if (!others.length) return undefined;
+    const hostile = others.filter(hostileTok);
+    const near = (t) => (ctx.tokenDistFt(tok.parent, tok, t) ?? 99) <= 5.01;
+    // Administrar una poción a un aliado a 5 ft sigue siendo posible.
+    if (potion && !hostile.length && others.every(near)) return undefined;
+    const dec = V114.healTargetDecision({ potion, activityName: activity.name ?? "", targets: others.map((t) => ({ hostile: hostileTok(t), self: false })) });
+    if (dec.action === "ok") return undefined;
+    if (potion) {
+      try { game.user.updateTokenTargets?.([tok.id]); } catch (err) { /* nada */ }
+      ui.notifications.info("La poción te cura a ti. Para dársela a otro, acércate (5 ft) y marca a un aliado.");
+      note("heal-retarget", { pc: actor.name, item: item.name, from: others.map((t) => t.name), why: dec.why });
+      relaunch(activity);
+      return false;
+    }
+    foundry.applications.api.DialogV2.wait({ window: { title: "Curación" }, rejectClose: false,
+      content: `<p>Vas a curar a <b>${esc(hostile.map((t) => t.name).join(", "))}</b> (hostil). ¿Seguro?</p>`,
+      buttons: [{ action: "heal", label: "Curar igualmente" }, { action: "self", label: "Curarme a mí" }, { action: "cancel", label: "Cancelar", default: true }] })
+      .then(async (choice) => {
+        if (choice === "heal") { await request("heal-confirm", { actorUuid: actor.uuid, targetUuids: hostile.map((t) => t.uuid) }).catch(() => {}); relaunch(activity); }
+        else if (choice === "self") { try { game.user.updateTokenTargets?.([tok.id]); } catch (err) { /* nada */ } note("heal-retarget", { pc: actor.name, item: item.name, from: others.map((t) => t.name), why: "elige curarse" }); relaunch(activity); }
+        else note("use-cancelled", { pc: actor.name, item: item.name, why: "curar a un hostil: cancelado" });
+      }).catch(() => {});
+    return false;
+  }
+
+  /* ---------- 27: maniobras ---------- */
+  function maneuverCheck(activity, item, actor, tok, targets, man) {
+    const tk = turnKeyOf(tok);
+    const t = targets.find((x) => !ctx.isPC(x)) ?? null;
+    if (man.trigger === "onHit") {
+      if (!t) { warn(`${item.name}: marca al objetivo al que has impactado.`); return false; }
+      const last = lastHits.get(`${actor.id}|${t.id}`) ?? null;
+      const dec = V114.riderDamageDecision({ id: man.id, oncePerTurn: false }, { last, turnKey: tk });
+      if (dec.action !== "apply") { warn(`${item.name}: solo al impactar (${dec.action === "wait" ? "aún no has impactado este turno" : dec.why}).`); note("damage-ignored", { pc: actor.name, item: item.name, target: t.name, why: dec.why, client: true }); return false; }
+    }
+    if (man.id === "feinting-attack") {
+      if (!t || (ctx.tokenDistFt(tok.parent, tok, t) ?? 99) > 5.01) { warn(`${item.name}: elige una criatura a 5 ft.`); return false; }
+      if (activity.type === "damage" || (activity.damage?.parts ?? []).length) zeroDamage.add(activity.uuid); // el dado va al siguiente impacto
+    }
+    request("maneuver", { actorUuid: actor.uuid, tokenUuid: tok.uuid, maneuver: man.id, item: item.name, targetUuids: targets.map((x) => x.uuid), turnKey: tk }).catch(() => {});
+    note("maneuver", { pc: actor.name, item: item.name, maneuver: man.id, targets: targets.map((x) => x.name) });
+    return undefined;
+  }
+
+  /* ---------- 25: trucos de hoja ---------- */
+  function bladeStart(activity, item, actor, tok, targets, blade) {
+    const t = targets.find((x) => hostileTok(x));
+    if (!t || targets.length !== 1) { warn(`${item.name}: marca a una criatura hostil a tu alcance.`); return false; }
+    const melee = list(actor.items).filter((i) => i.type === "weapon" && i.system?.equipped && list(i.system?.activities).some((a) => a.type === "attack" && (a.attack?.type?.value ?? "melee") === "melee"));
+    if (!melee.length) { warn(`${item.name}: necesitas un arma cuerpo a cuerpo equipada.`); return false; }
+    (async () => {
+      // La acción la gasta el truco (Magia): se anota en la economía como el uso del truco.
+      try { await ctx.combatApi()?.commitUse?.(activity); } catch (err) { /* sin economía */ }
+      let weapon = melee[0];
+      if (melee.length > 1) {
+        const pact = melee.find((w) => /\b(pact|pacto)\b/i.test(w.name) || w.system?.properties?.has?.("pac"));
+        const pick = await foundry.applications.api.DialogV2.wait({ window: { title: item.name }, rejectClose: false, content: `<p>¿Con qué arma haces el ataque de ${esc(item.name)}?</p>`,
+          buttons: melee.slice(0, 4).map((w) => ({ action: w.id, label: w.name, default: w.id === (pact ?? melee[0]).id })) }).catch(() => null);
+        weapon = melee.find((w) => w.id === pick) ?? pact ?? melee[0];
+      }
+      const act = list(weapon.system?.activities).find((a) => a.type === "attack");
+      if (!act) return;
+      const mod = Number(actor.system?.abilities?.[actor.system?.attributes?.spellcasting || "cha"]?.mod) || 0;
+      bladePending.set(actor.id, { blade, cantrip: item.name, cantripId: item.id, targetId: t.id, turnKey: turnKeyOf(tok), at: Date.now(), spellMod: mod, weapon: weapon.name, damageType: weaponDamageType(weapon) });
+      note("blade-cantrip", { pc: actor.name, item: item.name, weapon: weapon.name, target: t.name, dice: blade.onHitDice, moveDice: blade.moveDice ?? 0 });
+      ctx.combatApi()?.economyBypass?.(act.uuid); // no gasta otra acción ni cuenta como la acción de Atacar
+      bypass.add(act.uuid);
+      try { await act.use(); } catch (err) { console.warn(`${MOD} | truco de hoja`, err); } finally { setTimeout(() => bypass.delete(act.uuid), 2000); }
+    })();
+    return false;
+  }
+
+  /** Resultado de un ataque del PJ en su cliente: impactos del turno, truco de hoja pendiente y munición. */
+  async function onClientAttack({ actor, item, targets, hit, crit }) {
+    const tok = tokenOfActor(actor);
+    const tk = turnKeyOf(tok);
+    for (const t of targets) lastHits.set(`${actor.id}|${t.id}`, { hit: !!hit.get(t.id), crit: !!crit, turnKey: tk, at: Date.now(), damageType: weaponDamageType(item) });
+    const bp = bladePending.get(actor.id);
+    if (bp && item?.type === "weapon" && Date.now() - bp.at < 120000) {
+      bladePending.delete(actor.id);
+      const t = targets.find((x) => x.id === bp.targetId) ?? targets[0];
+      if (!t || !hit.get(t.id)) { note("blade-cantrip", { pc: actor.name, item: bp.cantrip, result: "falla: el truco se gasta" }); return; }
+      let splashUuid = null;
+      if (bp.blade.splash) {
+        const cands = t.parent.tokens.filter((x) => x.id !== t.id && x.id !== tok?.id && x.actor && ctx.isAlive(x) && !x.hidden && (ctx.tokenDistFt(t.parent, t, x) ?? 99) <= 5.01);
+        if (cands.length) {
+          const pick = await foundry.applications.api.DialogV2.wait({ window: { title: bp.cantrip }, rejectClose: false, content: `<p>¿A qué otra criatura a 5 ft de ${esc(t.name)} salta el fuego?</p>`,
+            buttons: [...cands.slice(0, 5).map((x) => ({ action: x.id, label: x.name })), { action: "none", label: "A ninguna" }] }).catch(() => null);
+          splashUuid = cands.find((x) => x.id === pick)?.uuid ?? null;
+        }
+      }
+      request("blade-hit", { actorUuid: actor.uuid, targetUuid: t.uuid, splashUuid, cantrip: bp.cantrip, id: bp.blade.id, crit: !!crit, onHitDice: bp.blade.onHitDice, moveDice: bp.blade.moveDice ?? 0,
+        splashDice: bp.blade.splashDice ?? 0, spellMod: bp.spellMod, damageType: bp.blade.damageType ?? null, tokenUuid: tok?.uuid ?? null }).catch(() => {});
+    }
+  }
+
+  /* ---------- 22: armas con cargador ---------- */
+  function magazineOfItem(item, activity = null) {
+    if (item?.type !== "weapon") return null;
+    const props = [...(item.system?.properties ?? [])];
+    const acts = activity ? [activity] : list(item.system?.activities).filter((a) => a.type === "attack");
+    const consumesUses = acts.some((a) => list(a.consumption?.targets).some((c) => c?.type === "itemUses" && (!c.target || c.target === item.id)));
+    return V114.magazineOf({ properties: props, usesMax: Number(item.system?.uses?.max) || 0, attackConsumesUses: consumesUses, ammoType: item.system?.ammunition?.type ?? null, text: textOf(item) });
+  }
+  function ammoItems(actor, mag) {
+    return list(actor?.items).filter((i) => i.type === "consumable" && i.system?.type?.value === "ammo" && (!mag?.ammoType || i.system?.type?.subtype === mag.ammoType));
+  }
+  /** Tras disparar: la bala sale del tambor (usos del arma), no del inventario. Se deja la munición como estaba. */
+  function keepAmmo(actor, data) {
+    const shot = magazineShots.get(actor?.id);
+    if (!shot || Date.now() - shot.at > 15000) return;
+    magazineShots.delete(actor.id);
+    if (data?.ammoUpdate) {
+      const it = actor.items.get(data.ammoUpdate.id);
+      if (it) { data.ammoUpdate.quantity = Number(it.system?.quantity) || 0; data.ammoUpdate.destroy = false; }
+    }
+    setTimeout(async () => {
+      const fixed = [];
+      for (const a of shot.ammo) {
+        const it = actor.items.get(a.id);
+        const now = Number(it?.system?.quantity) || 0;
+        if (it && now < a.qty) { await it.update({ "system.quantity": a.qty }, { [MOD]: { v114: "magazine" } }).catch(() => {}); fixed.push(it.name); }
+      }
+      const inv = ammoItems(actor, null).reduce((s, i) => s + (Number(i.system?.quantity) || 0), 0);
+      note("ammo", { pc: actor.name, item: actor.items.get(shot.itemId)?.name ?? null, magazine: `${shot.left}/${shot.size}`, inventory: inv, restored: fixed });
+    }, 1500);
+  }
+
+  /** Macro «Mazmorra: recargar»: llena el tambor con las balas del inventario (una acción en combate). */
+  async function reload(itemName = null) {
+    const actor = game.user.character ?? canvas?.tokens?.controlled?.[0]?.actor ?? null;
+    if (!actor) { warn("Selecciona tu token."); return null; }
+    const weapons = list(actor.items).filter((i) => magazineOfItem(i) && (!itemName || i.name === itemName));
+    const w = weapons.find((i) => (Number(i.system?.uses?.spent) || 0) > 0) ?? weapons[0];
+    if (!w) { warn("No tienes ningún arma con cargador."); return null; }
+    const mag = magazineOfItem(w);
+    const ammo = ammoItems(actor, mag);
+    const have = ammo.reduce((s, i) => s + (Number(i.system?.quantity) || 0), 0);
+    const plan = V114.reloadPlan({ size: mag.size, spent: Number(w.system?.uses?.spent) || 0, ammo: have });
+    if (!plan.load) { ui.notifications.info(`${w.name}: ${have ? "ya está cargada" : "no te quedan balas"}.`); return null; }
+    const res = await request("reload", { actorUuid: actor.uuid, item: w.name, activation: mag.reloadActivation }).catch((err) => ({ ok: false, error: err.message }));
+    if (res && res.ok === false) { warn(`${w.name}: ${res.error ?? "no se pudo recargar"}.`); return null; }
+    let left = plan.load;
+    for (const a of ammo) {
+      if (!left) break;
+      const q = Number(a.system?.quantity) || 0;
+      const take = Math.min(q, left);
+      await a.update({ "system.quantity": q - take }, { [MOD]: { v114: "reload" } });
+      left -= take;
+    }
+    await w.update({ "system.uses.spent": plan.spentAfter }, { [MOD]: { v114: "reload" } });
+    ui.notifications.info(`${w.name} recargada: ${mag.size - plan.spentAfter}/${mag.size} (te quedan ${plan.ammoAfter} balas).`);
+    note("ammo", { pc: actor.name, item: w.name, reload: true, loaded: plan.load, magazine: `${mag.size - plan.spentAfter}/${mag.size}`, inventory: plan.ammoAfter });
+    return plan;
+  }
+
+  /** Macro «Mazmorra: reportar»: el jugador avisa de un fallo del módulo antes de corregirlo a mano. */
+  async function reportIssue(text = "") {
+    const actor = game.user.character ?? canvas?.tokens?.controlled?.[0]?.actor ?? null;
+    let msg = String(text ?? "").trim();
+    if (!msg) {
+      msg = await foundry.applications.api.DialogV2.prompt({ window: { title: "Reportar un fallo del módulo" }, rejectClose: false,
+        content: `<p>¿Qué ha pasado? (por ejemplo: «me han paralizado sin motivo»). Después puedes corregirlo a mano.</p><input type="text" name="txt" style="width:100%" autofocus>`,
+        ok: { callback: (ev, btn) => btn.form?.elements?.txt?.value ?? "" } }).catch(() => "");
+    }
+    if (!msg) return null;
+    reportedAt = Date.now();
+    await request("report", { actorUuid: actor?.uuid ?? null, text: String(msg).slice(0, 300), statuses: [...(actor?.statuses ?? [])], hp: actor?.system?.attributes?.hp?.value ?? null }).catch(() => {});
+    ui.notifications.info("Gracias: queda en el registro. Ya puedes corregirlo a mano.");
+    return true;
+  }
+
+  /** Macro «Mazmorra: descanso corto»: abre el descanso corto de dnd5e a tu PJ. */
+  async function shortRest() {
+    const actor = game.user.character ?? canvas?.tokens?.controlled?.[0]?.actor ?? null;
+    if (!actor) { warn("Selecciona tu token."); return null; }
+    if (canvas?.scene?.getFlag?.(MOD, "watch") && game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.actor?.id === actor.id))) { warn("No puedes descansar en combate."); return null; }
+    return actor.shortRest?.();
+  }
+
+  /* ---------- 28: integridad (cliente: los hooks pre* solo se llaman en quien hace el cambio) ---------- */
+  function inDungeon(actor) {
+    if (!actor || actor.type !== "character" || game.user.isGM) return false;
+    return !!tokenOfActor(actor)?.parent?.getFlag?.(MOD, "watch");
+  }
+  const inRest = (actor) => { const r = restWindow.get(actor?.id); return !!r && Date.now() < r.until; };
+  const pcInCombat = (actor) => game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.actor?.id === actor?.id));
+  const viaActivity = (actor) => Date.now() - (recentUse.get(actor?.id) ?? 0) < 6000;
+  function integritySend(actor, ch, detail = {}) {
+    try {
+      if (ch?.[MOD] || detail.options?.[MOD]) return;
+      request("integrity", { actorUuid: actor.uuid, change: { ...ch, inRest: inRest(actor), inCombat: pcInCombat(actor), viaActivity: viaActivity(actor), reported: Date.now() - reportedAt < 120000 }, detail: { ...detail, options: undefined } }, 10000).catch(() => {});
+    } catch (err) { /* sin red */ }
+  }
+  function registerIntegrityClient() {
+    Hooks.on("preUpdateActor", (actor, changes, options, userId) => {
+      try {
+        if (userId !== game.user.id || options?.[MOD] || !inDungeon(actor)) return;
+        const flat = foundry.utils.flattenObject(changes ?? {});
+        const paths = Object.keys(flat).filter((k) => !k.startsWith("flags.") && k !== "_id" && !k.startsWith("_stats"));
+        if (!paths.length) return;
+        // PG: solo las subidas (bajar los propios PG no da ventaja).
+        const hpPaths = paths.filter((p) => /^system\.attributes\.hp\.(value|temp|max|tempmax)$/.test(p));
+        const up = hpPaths.filter((p) => Number(flat[p]) > (Number(foundry.utils.getProperty(actor, p)) || 0));
+        const rest = paths.filter((p) => !hpPaths.includes(p) && !/^system\.attributes\.(death|exhaustion|inspiration|movement)/.test(p));
+        const use = [...up, ...rest];
+        if (!use.length) return;
+        integritySend(actor, { doc: "actor", op: "update", paths: use }, { before: Object.fromEntries(use.map((p) => [p, foundry.utils.getProperty(actor, p)])), after: Object.fromEntries(use.map((p) => [p, flat[p]])) });
+      } catch (err) { /* nada */ }
+    });
+    Hooks.on("preUpdateItem", (item, changes, options, userId) => {
+      try {
+        const actor = item?.parent;
+        if (userId !== game.user.id || options?.[MOD] || !inDungeon(actor)) return;
+        const flat = foundry.utils.flattenObject(changes ?? {});
+        const paths = Object.keys(flat).filter((k) => !k.startsWith("_stats") && k !== "_id");
+        if (!paths.length) return;
+        const spentNow = Number(item.system?.uses?.spent) || 0;
+        const usesUp = "system.uses.spent" in flat && Number(flat["system.uses.spent"]) >= spentNow;
+        const quantityDown = "system.quantity" in flat && Number(flat["system.quantity"]) <= (Number(item.system?.quantity) || 0);
+        // Las clases (dados de golpe gastados) cuentan como descanso.
+        const hdPaths = item.type === "class" && paths.some((p) => /hd\.spent|hitDiceUsed/.test(p));
+        integritySend(actor, hdPaths ? { doc: "actor", op: "update", paths: ["system.attributes.hd.spent"] } : { doc: "item", op: "update", paths, usesUp, quantityDown, nameHint: item.name },
+          { item: item.name, before: Object.fromEntries(paths.slice(0, 6).map((p) => [p, foundry.utils.getProperty(item, p)])), after: Object.fromEntries(paths.slice(0, 6).map((p) => [p, flat[p]])) });
+      } catch (err) { /* nada */ }
+    });
+    Hooks.on("preCreateItem", (item, data, options, userId) => {
+      try { const actor = item?.parent; if (userId === game.user.id && !options?.[MOD] && inDungeon(actor)) integritySend(actor, { doc: "item", op: "create", nameHint: data?.name ?? item.name }, { item: data?.name ?? item.name }); } catch (err) { /* nada */ }
+    });
+    Hooks.on("preDeleteItem", (item, options, userId) => {
+      try {
+        const actor = item?.parent;
+        if (userId !== game.user.id || options?.[MOD] || !inDungeon(actor)) return;
+        const consumed = item.type === "consumable" && (Number(item.system?.quantity) || 0) <= 1 && viaActivity(actor);
+        integritySend(actor, { doc: "item", op: "delete", consumed }, { item: item.name });
+      } catch (err) { /* nada */ }
+    });
+    Hooks.on("preDeleteActiveEffect", (effect, options, userId) => {
+      try {
+        const actor = effect?.parent;
+        if (userId !== game.user.id || options?.[MOD] || actor?.documentName !== "Actor" || !inDungeon(actor)) return;
+        const st = [...(effect.statuses ?? [])];
+        const ownConc = st.includes("concentrating");
+        const hostileOrigin = !!effect.origin && originActorIdOf(effect) !== actor.id;
+        if (!st.length && !hostileOrigin) return;
+        integritySend(actor, { doc: "effect", op: "delete", statuses: st, hostileOrigin, ownConcentration: ownConc }, { effect: effect.name });
+      } catch (err) { /* nada */ }
+    });
+    Hooks.on("preCreateActiveEffect", (effect, data, options, userId) => {
+      try {
+        const actor = effect?.parent;
+        if (userId !== game.user.id || options?.[MOD] || actor?.documentName !== "Actor" || !inDungeon(actor)) return;
+        const changes = list(data?.changes ?? data?.system?.changes ?? effect.changes);
+        if (!changes.length || viaActivity(actor)) return;
+        integritySend(actor, { doc: "effect", op: "create", fromActivity: false }, { effect: data?.name ?? effect.name, changes: changes.slice(0, 4).map((c) => `${c.key} ${c.value}`) });
+      } catch (err) { /* nada */ }
+    });
+    Hooks.on("preUpdateCombatant", (cbt, changes, options, userId) => {
+      try {
+        if (userId !== game.user.id || game.user.isGM || !("initiative" in (changes ?? {})) || cbt.initiative === null || cbt.initiative === undefined) return;
+        if (!cbt.parent?.getFlag?.(MOD, "encounter") || !cbt.actor || cbt.actor.type !== "character") return;
+        request("integrity", { actorUuid: cbt.actor.uuid, change: { doc: "initiative" }, detail: { before: cbt.initiative, after: changes.initiative } }, 10000).catch(() => {});
+      } catch (err) { /* nada */ }
+    });
+    // Descansos (dnd5e 6): el corto se permite; el largo no.
+    const restStart = (actor, long) => {
+      if (!inDungeon(actor) || !actor.isOwner) return;
+      restWindow.set(actor.id, { long, until: Date.now() + 10 * 60 * 1000 });
+      request("rest", { actorUuid: actor.uuid, phase: "start", long, hp: actor.system?.attributes?.hp?.value ?? null }).catch(() => {});
+    };
+    Hooks.on("dnd5e.preShortRest", (actor) => restStart(actor, false));
+    Hooks.on("dnd5e.preLongRest", (actor) => restStart(actor, true));
+    Hooks.on("dnd5e.restCompleted", (actor, result, config) => {
+      try {
+        if (!inDungeon(actor) || !actor.isOwner) return;
+        const long = !!(result?.longRest ?? config?.type === "long");
+        const r = restWindow.get(actor.id);
+        if (r) r.until = Date.now() + 5000;
+        request("rest", { actorUuid: actor.uuid, phase: "end", long, dhp: result?.dhp ?? null, dhd: result?.dhd ?? null, hp: actor.system?.attributes?.hp?.value ?? null }).catch(() => {});
+      } catch (err) { /* nada */ }
+    });
+    const onHitDie = (roll, data) => {
+      try {
+        const actor = data?.subject ?? data?.actor ?? null;
+        if (!inDungeon(actor) || !actor.isOwner) return;
+        request("rest", { actorUuid: actor.uuid, phase: "hit-die", inRest: inRest(actor), total: Number(roll?.total ?? roll?.[0]?.total) || null }).catch(() => {});
+      } catch (err) { /* nada */ }
+    };
+    Hooks.on("dnd5e.rollHitDieV2", onHitDie);
+  }
+
+  /* ---------- 11 y 14: efectos (en el cliente que los crea: el ejecutor con Midi y el plan B) ---------- */
+  const condBlocked = new Map(); // targetActorId → { data, at, item }
+  function onPreCreateEffect(effect, data, options) {
+    try {
+      if (options?.[MOD]) return undefined;
+      const actor = effect?.parent;
+      if (actor?.documentName !== "Actor" || effect.transfer) return undefined;
+      const tok = tokenOfActor(actor, null) ?? ctx.tokensOfActor(actor)?.[0];
+      if (!tok?.parent?.getFlag?.(MOD, "watch")) return undefined;
+      const name = data?.name ?? effect.name ?? "";
+      const origin = data?.origin ?? effect.origin ?? null;
+      const statuses = [...(data?.statuses ?? effect.statuses ?? [])];
+      // 14: efecto con condición en el texto del ataque de una criatura (solo si el objetivo queda a 0 PG…).
+      const src = origin ? originItemOf({ origin }) : null;
+      if (src && src.parent?.type !== "character") {
+        const cond = V114.riderConditionOf(textOf(src));
+        if (cond) {
+          const hp = Number(actor.system?.attributes?.hp?.value);
+          if (!V114.riderConditionMet(cond, { hp, size: actor.system?.traits?.size ?? null })) {
+            const copy = foundry.utils.deepClone(data ?? effect.toObject());
+            delete copy._id;
+            condBlocked.set(actor.id, { data: copy, at: Date.now(), item: src.name, cond });
+            report({ type: "ai-riders", target: actor.name, item: src.name, effect: name, skipped: `condición no cumplida (${cond.kind === "zeroHp" ? `objetivo a ${hp} PG` : `tamaño ${actor.system?.traits?.size ?? "?"}`})`, via: "efecto" });
+            return false;
+          }
+        }
+      }
+      // 11: el mismo efecto (nombre y origen) dos veces en menos de 2 s, o una maestría no apilable (Debilitar).
+      if (!statuses.includes("concentrating") && origin && !V114.looksAlternative(name)) {
+        const mastery = /\b(sap|sapped|debilitad[oa]?|debilitar|vex|hostigad[oa]?|slow|ralentizad[oa]?)\b/i.test(name);
+        const existing = list(actor.effects).map((e) => ({ id: e.id, name: e.name, origin: e.origin, createdAt: e._stats?.createdTime ?? 0 }));
+        const d = V114.effectDuplicate({ name, origin, existing, mastery });
+        if (d.duplicate) {
+          report({ type: mastery ? "mastery-refresh" : "effect-dedup", actor: actor.name, effect: name, origin, why: d.why, by: game.user?.name ?? null });
+          return false;
+        }
+      }
+    } catch (err) { console.warn(`${MOD} | v1.1.4 preCreateActiveEffect`, err); }
+    return undefined;
+  }
+
+  /* ---------- registro del cliente ---------- */
+  function clientInit(net) {
+    netRef = net ?? netRef;
+    Hooks.on("preCreateActiveEffect", (effect, data, options) => onPreCreateEffect(effect, data, options));
+    if (game.user.isGM) return; // el resto es del navegador de los jugadores
+    Hooks.on("dnd5e.preUseActivity", (activity, usage) => onPreUse(activity, usage));
+    const midi = !!game.modules.get("midi-qol")?.active;
+    // Resultado del ataque (sin Midi: contra la CA; con Midi: los objetivos impactados del workflow).
+    Hooks.on("dnd5e.rollAttackV2", (rolls, data) => {
+      try {
+        const act = data?.subject;
+        const item = itemOf(act);
+        const actor = act?.actor ?? item?.actor;
+        if (!actor?.isOwner || actor.type !== "character") return;
+        keepAmmo(actor, data);
+        if (midi) return;
+        const r = rolls?.[0];
+        const targets = [...(game.user.targets ?? [])].map((t) => t.document).filter(Boolean);
+        const hit = new Map(targets.map((t) => [t.id, !!r && !r.isFumble && (!!r.isCritical || r.total >= (Number(t.actor?.system?.attributes?.ac?.value) || 99))]));
+        onClientAttack({ actor, item, targets, hit, crit: !!r?.isCritical }).catch?.(() => {});
+      } catch (err) { /* nada */ }
+    });
+    if (midi) {
+      Hooks.on("midi-qol.AttackRollComplete", (wf) => {
+        try {
+          const actor = wf?.actor;
+          if (!actor?.isOwner || actor.type !== "character") return;
+          const targets = docsOf(wf.targets);
+          const hits = new Set(docsOf(wf.hitTargets).map((t) => t.id));
+          onClientAttack({ actor, item: itemOf(wf.activity) ?? wf.item, targets, hit: new Map(targets.map((t) => [t.id, hits.has(t.id)])), crit: !!wf.isCritical }).catch?.(() => {});
+        } catch (err) { /* nada */ }
+      });
+      Hooks.on("midi-qol.DamageRollComplete", async (wf) => {
+        try {
+          if (!wf?.activity?.uuid || !zeroDamage.has(wf.activity.uuid)) return;
+          zeroDamage.delete(wf.activity.uuid);
+          const R = CONFIG.Dice?.DamageRoll ?? Roll;
+          const out = [];
+          for (const r of list(wf.damageRolls)) { const nr = new R("0", {}, { ...(r.options ?? {}) }); await nr.evaluate(); out.push(nr); }
+          if (typeof wf.setDamageRolls === "function" && out.length) await wf.setDamageRolls(out);
+        } catch (err) { console.warn(`${MOD} | v1.1.4 dado de la maniobra`, err); }
+      });
+    }
+    // 13: lanzamientos de los PJ (también los que no tienen ataque ni salvación) y conjuros desde objetos (varitas).
+    Hooks.on("dnd5e.postUseActivity", (activity) => {
+      try {
+        const item = itemOf(activity);
+        const actor = activity?.actor ?? item?.actor;
+        if (!actor?.isOwner || actor.type !== "character" || item?.type !== "spell" || !canvas?.scene?.getFlag?.(MOD, "watch")) return;
+        const from = item.flags?.dnd5e?.cachedFor ? actor.items.get(String(item.flags.dnd5e.cachedFor).match(/Item\.([^.]+)/)?.[1])?.name ?? "objeto" : null;
+        note("pc-cast", { pc: actor.name, spell: item.name, level: Number(item.system?.level) || 0, activity: activity.name ?? activity.type, from,
+          targets: [...(game.user.targets ?? [])].map((t) => t.name), concentration: !!(activity.duration?.concentration ?? item.system?.duration?.concentration) });
+      } catch (err) { /* nada */ }
+    });
+    registerIntegrityClient();
+  }
+
+  /* =================================================================================================================
+   *                                                  EJECUTOR
+   * ================================================================================================================= */
+
+  const execHits = new Map(); // `${attackerId}|${targetId}` → { hit, crit, turnKey, at }
+  const feints = new Map(); // `${attackerTokId}|${targetTokId}` → { formula, turnKey, item, pc }
+  const curseUsed = new Set(); // `${turnKey}|${attackerId}`
+  const healConfirm = new Map(); // actorId → { at, targets }
+  const concGuard = new Map(); // actorId → ms hasta el que la concentración la decide el módulo
+  const zones = new Map(); // regionId → zona
+  const zoneSaved = new Set(); // `${turnKey}|${regionId}|${tokenId}`
+  const concStarts = new Map(); // actorId → { itemId, at }
+  const restored = new Set();
+  const announced = new Map();
+  const restState = new Map(); // actorId → { long, at }
+
+  /* ---------- 5, 6, 25, 27: un ataque de un PJ (op pc-roll, con y sin Midi) ---------- */
+  async function onPcAttack({ attacker, target, hit, crit, data }) {
+    if (!isExec() || !attacker || !target) return;
+    const tk = turnKeyOf(attacker);
+    execHits.set(`${attacker.id}|${target.id}`, { hit, crit, turnKey: tk, at: Date.now() });
+    // 5: atacar termina el Escondido (después de usar su ventaja) y desvela la posición al atacado y a su combate.
+    const wasHidden = !!attacker.actor?.statuses?.has?.("hiding");
+    if (wasHidden) await ctx.endStealth(attacker, "ataca", { execId: data?.execId ?? null }).catch(() => {});
+    if (!ctx.isPC(target) && (wasHidden || !ctx.canSee(target.parent, target, attacker)?.seen)) {
+      const c = ctx.combatOfToken(target);
+      const npcs = c ? c.combatants.map((x) => target.parent.tokens.get(x.tokenId)).filter((t) => t && !ctx.isPC(t)) : [target];
+      for (const n of npcs) ctx.rememberAttacker?.(n, attacker);
+      await ctx.addEvent({ type: "ai-seek-memory", pc: attacker.name, npcs: npcs.map((n) => n.name), note: "posición recordada: casilla desde la que atacó" });
+    }
+    // 27: Feinting Attack: el dado va al daño de este ataque si impacta (una vez).
+    const fk = `${attacker.id}|${target.id}`;
+    const f = feints.get(fk);
+    if (f && f.turnKey === tk) {
+      feints.delete(fk);
+      if (hit) {
+        const roll = await new Roll(crit ? `${f.formula}+${f.formula}` : f.formula).evaluate();
+        const item = attacker.actor?.items?.get?.(data?.itemId ?? "");
+        const type = (item?.system?.damage?.base?.types?.first?.() ?? [...(item?.system?.damage?.base?.types ?? [])][0]) ?? "slashing";
+        const before = ctx.hpOf(target).value;
+        await target.actor.applyDamage([{ value: roll.total, type, properties: new Set() }]);
+        await ctx.addEvent({ type: "pc-maneuver", pc: attacker.name, maneuver: "feinting-attack", target: target.name, die: `${roll.formula} = ${roll.total}`, damageType: type, hp: `${before} → ${ctx.hpOf(target).value}`, linked: data?.execId ?? null });
+        await ctx.say(target.parent, `<p><i>${esc(attacker.name)}: Finta → +${roll.total} de daño a ${esc(target.name)}.</i></p>`);
+        if (!ctx.isAlive(target)) { await ctx.markDefeated(target); const c = ctx.combatOfToken(target); if (c) await ctx.checkCombatEnd(c, "maniobra"); }
+      } else await ctx.addEvent({ type: "pc-maneuver", pc: attacker.name, maneuver: "feinting-attack", target: target.name, result: "el ataque falla: el dado se pierde" });
+    }
+  }
+
+  /* ---------- 3: curaciones de un PJ (red de seguridad) ---------- */
+  async function onPcHeal({ attacker, targets, before }) {
+    if (!isExec()) return;
+    const conf = healConfirm.get(attacker?.actor?.id);
+    for (const { t, hp } of before ?? []) {
+      if (!hostileTok(t) || !inModuleCombat(t)) continue;
+      if (conf && Date.now() - conf.at < 60000 && conf.targets.includes(t.uuid)) continue;
+      setTimeout(async () => {
+        const now = ctx.hpOf(t).value;
+        if (now === null || hp === null || now <= hp) return;
+        await t.actor.update({ "system.attributes.hp.value": hp }, { [MOD]: { v114: "heal-revert" } }).catch(() => {});
+        await ctx.addEvent({ type: "pc-heal-reverted", pc: attacker.name, target: t.name, hp: `${now} → ${hp}`, why: "curación a un hostil sin confirmar" });
+        await ctx.say(t.parent, `<p><i>${esc(attacker.name)} no puede curar a ${esc(t.name)} (hostil): se deshace la curación.</i></p>`);
+      }, 3000);
+    }
+  }
+
+  /* ---------- 18, 30, 14: tras un impacto de la IA a un PJ ---------- */
+  async function afterNpcHit({ scene, attacker, target, activity, before, after, raw, melee, via }) {
+    if (!isExec() || !ctx.isPC(target) || !target.actor) return;
+    const actor = target.actor;
+    // 14 (Midi): el efecto condicionado bloqueado al crearse se aplica si ahora sí se cumple la condición.
+    const cb = condBlocked.get(actor.id);
+    if (cb && Date.now() - cb.at < 15000 && V114.riderConditionMet(cb.cond, { hp: Number(actor.system?.attributes?.hp?.value), size: actor.system?.traits?.size ?? null })) {
+      condBlocked.delete(actor.id);
+      await actor.createEmbeddedDocuments("ActiveEffect", [cb.data], { [MOD]: { v114: "condition-met" } }).catch(() => {});
+      if (cb.cond.kind === "zeroHp") await actor.setFlag(MOD, "stable", true).catch(() => {});
+      await ctx.addEvent({ type: "ai-riders", npc: attacker.name, target: target.name, item: cb.item, notes: [`condición cumplida (0 PG): ${cb.data.name}`, "estable"], via });
+    }
+    // 30: Curse Magic.
+    await curseMagic({ attacker, target }).catch((err) => ctx.addEvent({ type: "error", where: "curse-magic", msg: err.message }));
+    // 18: concentración.
+    const loss = Math.max(0, (Number(before) || 0) - (Number(after) || 0)) || Number(raw) || 0;
+    if (!(loss > 0)) return;
+    const conc = concentrationsOf(actor);
+    if (!conc.length) return;
+    const spell = conc[0].item?.name ?? conc[0].effect.name;
+    if ((Number(after) || 0) <= 0) {
+      await ctx.addEvent({ type: "concentration-lost", pc: target.name, spell, why: "0 PG (sin salvación)" });
+      return;
+    }
+    const dc = V114.concentrationDc(loss);
+    const timeoutMs = (Number(S("pcSaveTimeoutSec", 30)) || 30) * 1000;
+    concGuard.set(actor.id, Date.now() + timeoutMs + 10000);
+    const api = ctx.combatApi();
+    const res = api?.rollPcSave ? await api.rollPcSave(actor, target, { ability: "con", dc, what: `concentración en ${spell} (${loss} de daño)`, source: attacker }) : null;
+    const total = res?.total ?? null;
+    if (total !== null && total < dc) {
+      for (const c of concentrationsOf(actor)) await actor.deleteEmbeddedDocuments("ActiveEffect", [c.effect.id], { [MOD]: { v114: "concentration", why: "salvación de concentración fallada" } }).catch(() => {});
+      await ctx.addEvent({ type: "concentration-lost", pc: target.name, spell, dc, total, by: res?.by ?? null, timedOut: res?.by === "plazo", via });
+      await ctx.say(scene, `<p><i>${esc(target.name)} pierde la concentración en ${esc(spell)} (Con ${total} vs CD ${dc}).</i></p>`);
+    } else {
+      await ctx.addEvent({ type: "concentration-kept", pc: target.name, spell, dc, total, by: res?.by ?? null, timedOut: res?.by === "plazo", via });
+      if (total !== null) await ctx.say(scene, `<p><i>${esc(target.name)} mantiene la concentración en ${esc(spell)} (Con ${total} vs CD ${dc}).</i></p>`);
+    }
+    concGuard.delete(actor.id);
+  }
+
+  async function curseMagic({ attacker, target }) {
+    const pc = target.actor;
+    const items = list(pc.items).map((i) => ({ identifier: i.system?.identifier ?? "", name: `${i.name} ${originalName(i)}`, text: textOf(i) }));
+    if (!V114.hasCurseMagic(items)) return;
+    const cursed = list(attacker.actor?.effects).some((e) => originActorIdOf(e) === pc.id && isMarkSpell(originItemOf(e)));
+    const tk = turnKeyOf(attacker);
+    const k = `${tk}|${attacker.id}`;
+    const prof = Number(pc.system?.attributes?.prof) || 2;
+    const dmg = V114.curseMagicDamage({ prof, cursed, hit: true, usedThisTurn: curseUsed.has(k) });
+    if (!dmg) return;
+    curseUsed.add(k);
+    const before = ctx.hpOf(attacker).value;
+    await attacker.actor.applyDamage([{ value: dmg, type: "psychic", properties: new Set() }]);
+    await ctx.addEvent({ type: "pc-passive-damage", pc: target.name, feature: "Curse Magic", target: attacker.name, damage: dmg, damageType: "psychic", hp: `${before} → ${ctx.hpOf(attacker).value}` });
+    await ctx.say(target.parent, `<p><i>Curse Magic: ${esc(attacker.name)} (maldito por ${esc(target.name)}) recibe ${dmg} de daño psíquico.</i></p>`);
+    if (!ctx.isAlive(attacker)) { await ctx.markDefeated(attacker); const c = ctx.combatOfToken(attacker); if (c) await ctx.checkCombatEnd(c, "curse-magic"); }
+  }
+
+  /* ---------- 27: Desmoralizado (daño de la IA) ---------- */
+  async function npcDamageMods({ attacker, target, melee, damages }) {
+    const d = attacker?.getFlag?.(MOD, "demoralized");
+    if (!d) return { mods: [] };
+    const total = damages.reduce((s, x) => s + (Number(x.value) || 0), 0);
+    const r = V114.demoralizedDamage({ damage: total, reduce: Number(d.n) || 0, melee, targetIsSource: target?.id === d.sourceId });
+    if (!r.spend) return { mods: [] };
+    let cut = total - r.damage;
+    for (const x of damages) { const c = Math.min(cut, Number(x.value) || 0); x.value -= c; cut -= c; if (!cut) break; }
+    await attacker.unsetFlag(MOD, "demoralized").catch(() => {});
+    await ctx.addEvent({ type: "ai-demoralized", npc: attacker.name, target: target.name, reduce: d.n, from: total, to: r.damage, source: d.source });
+    return { mods: [`Desmoralizado −${d.n}`] };
+  }
+
+  /* ---------- 7 y 27: ventaja y desventaja de la IA ---------- */
+  const packCache = new Map();
+  function edgeMods(attacker, target) {
+    const out = { advantage: false, disadvantage: false, why: [] };
+    try {
+      if (!attacker?.actor || ctx.isPC(attacker)) return out;
+      let pack = packCache.get(attacker.actor.id);
+      if (pack === undefined) {
+        const midiAdv = !!attacker.actor.flags?.["midi-qol"]?.advantage?.attack?.all;
+        pack = !midiAdv && V114.hasPackTactics(list(attacker.actor.items).map((i) => ({ identifier: i.system?.identifier ?? "", name: `${i.name} ${originalName(i)}`, text: textOf(i) })));
+        packCache.set(attacker.actor.id, pack);
+      }
+      if (pack && target) {
+        const sc = target.parent;
+        const allies = sc.tokens.filter((t) => t.id !== attacker.id && t.actor && !ctx.isPC(t) && t.disposition === attacker.disposition && ctx.isAlive(t) && !t.hidden)
+          .map((t) => ({ name: t.name, distToTargetFt: ctx.tokenDistFt(sc, t, target), incapacitated: INCAP.some((s) => t.actor?.statuses?.has?.(s)) }));
+        const e = V114.packTacticsEdge(allies);
+        if (e.advantage) { out.advantage = true; out.why.push(e.why); }
+      }
+      const g = attacker.getFlag?.(MOD, "goaded");
+      if (g && target && target.id !== g.sourceId) { out.disadvantage = true; out.why.push(`provocado por ${g.source}`); }
+    } catch (err) { /* nada */ }
+    return out;
+  }
+
+  /* ---------- 1: zonas de conjuro ---------- */
+  function zoneOfRegion(region) {
+    // Datos: un uuid de actor/objeto en los flags de la región (dnd5e guarda el origen de la plantilla).
+    let actorId = null, itemId = null;
+    const walk = (o, depth = 0) => {
+      if (!o || depth > 4 || itemId) return;
+      for (const v of Object.values(o)) {
+        if (typeof v === "string") { const m = v.match(/Actor\.([^.]+)\.Item\.([^.]+)/); if (m) { actorId = m[1]; itemId = m[2]; return; } }
+        else if (typeof v === "object") walk(v, depth + 1);
+      }
+    };
+    walk(region.flags ?? {});
+    let actor = actorId ? game.actors.get(actorId) : null;
+    // Si no: la concentración que acaba de empezar un PJ de la escena (log 1: Web desde una varita, el mismo segundo).
+    if (!itemId) {
+      for (const [aid, c] of concStarts) if (Date.now() - c.at < 5000 && region.parent?.tokens?.some?.((t) => t.actor?.id === aid)) { actorId = aid; itemId = c.itemId; actor = game.actors.get(aid) ?? region.parent.tokens.find((t) => t.actor?.id === aid)?.actor; }
+    }
+    const item = actor?.items?.get?.(itemId) ?? null;
+    if (!item || actor?.type !== "character") return null;
+    const rule = V114.zoneRuleOf({ identifier: item.system?.identifier ?? "", name: originalName(item) || item.name, text: textOf(item) });
+    if (!rule) {
+      const conc = !!(item.system?.properties?.has?.("concentration") || item.system?.duration?.concentration);
+      if (conc) ctx.addEvent({ type: "zone-unsupported", pc: actor.name, spell: item.name, why: "zona de concentración sin regla (ni tabla ni texto)" }).catch?.(() => {});
+      return null;
+    }
+    const sav = list(item.system?.activities).find((a) => a.type === "save");
+    const dc = Number(sav?.save?.dc?.value) || Number(actor.system?.attributes?.spell?.dc) || 13;
+    return { regionId: region.id, sceneId: region.parent?.id, rule, dc, ability: rule.save?.ability ?? null, sourceActorId: actor.id, source: actor.name, spell: item.name, itemId: item.id };
+  }
+  const zoneTokens = (zone) => { const sc = game.scenes.get(zone.sceneId); const r = sc?.regions?.get(zone.regionId); return r ? sc.tokens.filter((t) => t.actor && ctx.tokenInRegion(t, r)) : []; };
+  const zoneEffectOf = (tok, zone) => list(tok.actor?.effects).find((e) => e.flags?.[MOD]?.zone === zone.regionId) ?? null;
+
+  async function zoneSave(tok, zone, trigger) {
+    const tk = turnKeyOf(tok) ?? `fuera|${Date.now()}`;
+    const k = `${tk}|${zone.regionId}|${tok.id}`;
+    const has = !!zoneEffectOf(tok, zone);
+    if (!V114.zoneSaveDue(zone.rule, trigger, { alreadyThisTurn: zoneSaved.has(k), hasStatus: has })) return null;
+    zoneSaved.add(k);
+    const ab = zone.ability;
+    let total = null, by = "ejecutor";
+    if (ctx.isPC(tok)) { const r = await ctx.combatApi()?.rollPcSave?.(tok.actor, tok, { ability: ab, dc: zone.dc, what: `${zone.spell} (${trigger === "enter" ? "entra en la zona" : "empieza su turno en la zona"})` }); total = r?.total ?? null; by = r?.by ?? by; }
+    else { const res = await tok.actor.rollSavingThrow({ ability: ab, target: zone.dc }, { configure: false }, { create: true }); total = (Array.isArray(res) ? res[0] : res)?.total ?? null; }
+    const ok = total !== null && total >= zone.dc;
+    await ctx.addEvent({ type: "zone-save", token: tok.name, spell: zone.spell, trigger, ability: ab, total, dc: zone.dc, ok, by });
+    if (!ok) {
+      const st = zone.rule.save?.onFail ?? [];
+      await tok.actor.createEmbeddedDocuments("ActiveEffect", [{ name: `${zone.spell}: ${st.map((s) => ({ restrained: "Apresado", prone: "Derribado", poisoned: "Envenenado" })[s] ?? s).join(", ")}`, img: "icons/svg/net.svg",
+        statuses: st, origin: game.actors.get(zone.sourceActorId)?.items?.get(zone.itemId)?.uuid ?? null, duration: { value: null, expiry: null }, flags: { [MOD]: { zone: zone.regionId, escapeDc: zone.dc } } }], { [MOD]: { v114: "zone" } }).catch(() => {});
+      await ctx.say(tok.parent, `<p><i>${esc(tok.name)} queda atrapado por ${esc(zone.spell)} (${ab?.toUpperCase?.() ?? ""} ${total ?? "?"} vs CD ${zone.dc}).</i></p>`);
+    } else await ctx.say(tok.parent, `<p><i>${esc(tok.name)} evita ${esc(zone.spell)} (${ab?.toUpperCase?.() ?? ""} ${total} vs CD ${zone.dc}).</i></p>`);
+    return ok;
+  }
+
+  /** Al empezar el turno de una criatura de la IA: salvaciones de zona y, si está Apresada sin nadie a quien atacar, liberarse. */
+  async function npcTurnStart({ scene, token, tell }) {
+    if (!isExec() || !S("spellZones", true)) return null;
+    for (const z of zones.values()) if (z.sceneId === scene.id && zoneTokens(z).some((t) => t.id === token.id)) await zoneSave(token, z, "startTurn");
+    const eff = list(token.actor?.effects).find((e) => e.flags?.[MOD]?.zone);
+    if (!eff) return null;
+    const pcsNear = scene.tokens.some((t) => ctx.isPC(t) && ctx.isAlive(t) && !t.hidden && (ctx.tokenDistFt(scene, token, t) ?? 99) <= 5.01);
+    if (pcsNear) { await ctx.addEvent({ type: "ai-escape", npc: token.name, skip: "ataca desde donde está (con desventaja por Apresado)" }); return null; }
+    const dc = Number(eff.flags[MOD].escapeDc) || 13;
+    const res = await token.actor.rollSkill?.({ skill: "ath", target: dc }, { configure: false }, { create: true }).catch(() => null);
+    const total = (Array.isArray(res) ? res[0] : res)?.total ?? null;
+    const ok = total !== null && total >= dc;
+    if (ok) await token.actor.deleteEmbeddedDocuments("ActiveEffect", [eff.id], { [MOD]: { v114: "zone-escape" } }).catch(() => {});
+    await ctx.addEvent({ type: "ai-escape", npc: token.name, effect: eff.name, total, dc, ok });
+    await tell(`<p><i>${esc(token.name)} ${ok ? "se libera" : "intenta liberarse y no lo consigue"} (Atletismo ${total ?? "?"} vs CD ${dc}).</i></p>`);
+    return ok ? "se-libera" : "intenta-liberarse";
+  }
+
+  async function endZone(regionId, why) {
+    const z = zones.get(regionId);
+    if (!z) return;
+    zones.delete(regionId);
+    const sc = game.scenes.get(z.sceneId);
+    const freed = [];
+    for (const t of sc?.tokens ?? []) {
+      const ids = list(t.actor?.effects).filter((e) => e.flags?.[MOD]?.zone === regionId).map((e) => e.id);
+      if (ids.length) { await t.actor.deleteEmbeddedDocuments("ActiveEffect", ids, { [MOD]: { v114: "zone-end" } }).catch(() => {}); freed.push(t.name); }
+    }
+    await ctx.addEvent({ type: "zone-end", spell: z.spell, why, freed });
+  }
+
+  /* ---------- 15: salvación de seguimiento ---------- */
+  async function followUpSave(tok, effect, f) {
+    const item = await fromUuid(f.itemUuid).catch(() => null);
+    const act = item?.system?.activities?.get?.(f.activityId) ?? null;
+    const ability = [...(act?.save?.ability ?? [])][0] ?? "con";
+    const dc = Number(act?.save?.dc?.value) || 12;
+    let total = null, by = "ejecutor";
+    if (ctx.isPC(tok)) { const r = await ctx.combatApi()?.rollPcSave?.(tok.actor, tok, { ability, dc, what: `${item?.name ?? effect.name}: segunda salvación` }); total = r?.total ?? null; by = r?.by ?? by; }
+    else { const res = await tok.actor.rollSavingThrow({ ability, target: dc }, { configure: false }, { create: true }); total = (Array.isArray(res) ? res[0] : res)?.total ?? null; }
+    const ok = total !== null && total >= dc;
+    await tok.actor.deleteEmbeddedDocuments("ActiveEffect", [effect.id], { [MOD]: { v114: "follow-up" } }).catch(() => {});
+    let made = [];
+    if (!ok) {
+      made = act ? await ctx.combatApi()?.activityEffects?.(act, tok.actor, { why: `${item?.name}: segunda salvación fallada` }).catch(() => []) ?? [] : [];
+      if (!made.length && /petrif/i.test(`${act?.name ?? ""} ${item?.name ?? ""} ${textOf(item)}`)) { await tok.actor.toggleStatusEffect("petrified", { active: true }).catch(() => {}); made = ["Petrificado"]; }
+    }
+    await ctx.addEvent({ type: "follow-up-save", actor: tok.name, item: item?.name ?? null, ability, dc, total, ok, by, applied: made });
+    await ctx.say(tok.parent, `<p><i>${esc(tok.name)}: ${esc(item?.name ?? effect.name)}, segunda salvación (${ability.toUpperCase()} ${total ?? "?"} vs CD ${dc}): ${ok ? "se libra" : `falla${made.length ? ` (${esc(made.join(", "))})` : ""}`}.</i></p>`);
+  }
+
+  /* ---------- turnos (ejecutor) ---------- */
+  async function onTurnChange(combat, changed) {
+    if (!isExec() || !combat?.getFlag?.(MOD, "encounter") || !("turn" in changed || "round" in changed)) return;
+    const scene = sceneOfCombat(combat);
+    if (!scene) return;
+    const prev = combat.previous ?? {};
+    const prevTok = prev.tokenId ?? null;
+    const cur = combat.combatant?.tokenId ?? null;
+    if (prevTok) {
+      // 8: estados "hasta el final de su siguiente turno".
+      for (const t of scene.tokens) for (const e of list(t.actor?.effects)) {
+        const x = e.flags?.[MOD]?.v114Expiry;
+        if (!x || !V114.nextTurnEndExpired(x, { endedTokenId: prevTok, round: prev.round, turn: prev.turn })) continue;
+        await t.actor.deleteEmbeddedDocuments("ActiveEffect", [e.id], { [MOD]: { v114: "expiry", why: `fin del turno de ${t.name}` } }).catch(() => {});
+        await ctx.addEvent({ type: "effect-expired", actor: t.name, effect: e.name, why: `fin del turno de ${t.name}` });
+      }
+      // 15: salvación de seguimiento al final del siguiente turno del portador.
+      for (const t of scene.tokens) for (const e of list(t.actor?.effects)) {
+        const f = e.flags?.[MOD]?.followUp;
+        if (!f || !V114.nextTurnEndExpired(f, { endedTokenId: prevTok, round: prev.round, turn: prev.turn })) continue;
+        await followUpSave(t, e, f).catch((err) => ctx.addEvent({ type: "error", where: "follow-up", msg: err.message }));
+      }
+      // 27: Provocado y Desmoralizado: hasta el final del siguiente turno de quien los puso.
+      for (const t of scene.tokens) for (const k of ["goaded", "demoralized"]) {
+        const f = t.getFlag?.(MOD, k);
+        if (f && f.sourceId === prevTok && (Number(prev.round) || 0) > (Number(f.round) || 0)) { await t.unsetFlag(MOD, k).catch(() => {}); await ctx.addEvent({ type: "effect-expired", actor: t.name, effect: k === "goaded" ? "Provocado" : "Desmoralizado", why: `fin del turno de ${f.source}` }); }
+      }
+      for (const [k, f] of feints) if (k.startsWith(`${prevTok}|`)) { feints.delete(k); await ctx.addEvent({ type: "pc-maneuver", maneuver: "feinting-attack", pc: f.pc, result: "sin ataque este turno: el dado se pierde" }); }
+    }
+    if (cur) {
+      // 25: Booming Blade termina al empezar el turno de quien lo lanzó.
+      for (const t of scene.tokens) { const bb = t.getFlag?.(MOD, "boomingBlade"); if (bb && bb.sourceId === cur) await t.unsetFlag(MOD, "boomingBlade").catch(() => {}); }
+      // 1: PJ que empieza su turno dentro de una zona (las criaturas, en su turno: npcTurnStart).
+      const tok = scene.tokens.get(cur);
+      if (tok && ctx.isPC(tok) && S("spellZones", true)) for (const z of zones.values()) if (z.sceneId === scene.id && zoneTokens(z).some((t) => t.id === tok.id)) await zoneSave(tok, z, "startTurn").catch(() => {});
+    }
+  }
+
+  /* ---------- peticiones (dg.combat) ---------- */
+  const OPS = new Set(["start-by-attack", "maneuver", "blade-hit", "heal-confirm", "rest", "report", "reload", "integrity"]);
+  async function handleRequest(userId, data) {
+    const user = game.users.get(userId);
+    const own = (a) => !!a?.testUserPermission?.(user, "OWNER");
+    const tokOf = async (u) => { const d = u ? await fromUuid(u).catch(() => null) : null; return d?.documentName === "Token" ? d : d?.token ?? null; };
+    switch (data?.op) {
+      case "start-by-attack": {
+        const pc = await tokOf(data.tokenUuid);
+        if (!pc || !own(pc.actor)) return { ok: false };
+        const targets = [];
+        for (const u of (data.targetUuids ?? []).slice(0, 6)) { const t = await tokOf(u); if (t && hostileTok(t) && t.parent?.id === pc.parent?.id) targets.push(t); }
+        if (!targets.length) return { ok: false };
+        await ctx.startByAttack(pc.parent, pc, targets, user?.name ?? null);
+        return { ok: true };
+      }
+      case "heal-confirm": {
+        const actor = await fromUuid(data.actorUuid).catch(() => null);
+        if (own(actor)) healConfirm.set(actor.id, { at: Date.now(), targets: (data.targetUuids ?? []).slice(0, 6) });
+        await ctx.addEvent({ type: "pc-heal-confirm", pc: actor?.name ?? null, targets: (data.targetUuids ?? []).length });
+        return { ok: true };
+      }
+      case "maneuver": return maneuverExec(user, data);
+      case "blade-hit": return bladeHitExec(user, data);
+      case "rest": return restExec(user, data);
+      case "report": {
+        const actor = data.actorUuid ? await fromUuid(data.actorUuid).catch(() => null) : null;
+        await ctx.addEvent({ type: "pc-report", user: user?.name ?? null, pc: actor?.name ?? null, text: String(data.text ?? "").slice(0, 300), statuses: (data.statuses ?? []).slice(0, 12), hp: data.hp ?? null });
+        if (actor) reportedActors.set(actor.id, Date.now());
+        return { ok: true };
+      }
+      case "reload": {
+        const actor = await fromUuid(data.actorUuid).catch(() => null);
+        if (!own(actor)) return { ok: false, error: "no es tu personaje" };
+        const tok = ctx.tokensOfActor(actor)?.[0];
+        const c = tok ? ctx.combatOfToken(tok) : null;
+        let spent = null;
+        if (c) {
+          const cbt = c.combatants.find((x) => x.tokenId === tok.id);
+          const isTurn = c.combatant?.id === cbt?.id;
+          if (!isTurn) return { ok: false, error: "solo en tu turno" };
+          const P = ctx.combatApi()?.P;
+          const eco = P?.currentEconomy ? P.currentEconomy(cbt.getFlag(MOD, "economy"), { turnKey: ctx.turnKey(c), isTurn }) : (cbt.getFlag(MOD, "economy") ?? {});
+          const key = data.activation === "bonus" ? "bonus" : "actions";
+          const used = Number(eco[key]) || 0;
+          if (key === "bonus" && used >= 1) return { ok: false, error: "ya has usado tu acción adicional" };
+          if (key === "actions" && (used >= 1 + (Number(eco.extraActions) || 0) || eco.attackAction)) return { ok: false, error: "ya has usado tu acción" };
+          await cbt.setFlag(MOD, "economy", { ...eco, [key]: used + 1 }).catch(() => {});
+          spent = key === "bonus" ? "acción adicional" : "acción";
+        }
+        await ctx.addEvent({ type: "pc-reload", pc: actor.name, item: String(data.item ?? "").slice(0, 60), spent: spent ?? "fuera de combate (no gasta acción)" });
+        return { ok: true };
+      }
+      case "integrity": return integrityExec(user, data);
+    }
+    return { ok: false };
+  }
+
+  async function maneuverExec(user, data) {
+    const actor = await fromUuid(data.actorUuid).catch(() => null);
+    const tok = await fromUuid(data.tokenUuid).catch(() => null);
+    if (!actor?.testUserPermission?.(user, "OWNER") || !tok) return { ok: false };
+    const rule = V114.maneuverRuleOf({ identifier: data.maneuver });
+    const targets = [];
+    for (const u of (data.targetUuids ?? []).slice(0, 6)) { const d = await fromUuid(u).catch(() => null); const t = d?.documentName === "Token" ? d : d?.token; if (t?.actor) targets.push(t); }
+    const scale = actor.system?.scale ?? {};
+    const die = scale["battle-master"]?.["superiority-die"]?.formula ?? scale["battle-master"]?.superiority?.die?.formula ?? scale["battle-master"]?.["superiority-die"]?.die ?? "1d8";
+    const dc = V114.maneuverDc({ prof: Number(actor.system?.attributes?.prof) || 2, str: Number(actor.system?.abilities?.str?.mod) || 0, dex: Number(actor.system?.abilities?.dex?.mod) || 0 });
+    const c = ctx.combatOfToken(tok);
+    const round = c?.round ?? 0;
+    if (!rule) { await ctx.addEvent({ type: "maneuver-unsupported", pc: actor.name, item: data.item ?? data.maneuver, why: "maniobra sin regla en la tabla" }); return { ok: true }; }
+    if (rule.id === "feinting-attack") {
+      const t = targets.find((x) => !ctx.isPC(x));
+      if (!t) return { ok: false };
+      feints.set(`${tok.id}|${t.id}`, { formula: String(die), turnKey: data.turnKey ?? turnKeyOf(tok), item: data.item, pc: actor.name });
+      await ctx.v111?.()?.addMark?.(t, tok, { mode: "advantage", on: "attacked", by: "source", uses: 1, until: { event: "turnEnd", of: "source" } }, "Finta", "icons/svg/target.svg");
+      await ctx.addEvent({ type: "pc-maneuver", pc: actor.name, maneuver: rule.id, target: t.name, die, note: "ventaja en el siguiente ataque contra él este turno; el dado se suma si impacta" });
+      return { ok: true };
+    }
+    if (rule.id === "demoralizing-shout") {
+      const roll = await new Roll(String(die)).evaluate();
+      const sc = tok.parent;
+      const affected = sc.tokens.filter((t) => t.actor && hostileTok(t) && ctx.isAlive(t) && !t.hidden && inModuleCombat(t) && (ctx.tokenDistFt(sc, tok, t) ?? 99) <= (rule.radiusFt ?? 30) + 0.01 && !t.actor.statuses?.has?.("deafened"));
+      for (const t of affected) await t.setFlag(MOD, "demoralized", { sourceId: tok.id, source: tok.name, n: roll.total, round }).catch(() => {});
+      await ctx.addEvent({ type: "pc-maneuver", pc: actor.name, maneuver: rule.id, die: `${roll.formula} = ${roll.total}`, affected: affected.map((t) => t.name) });
+      await ctx.say(sc, `<p><i>${esc(actor.name)}: Grito desmoralizador (−${roll.total} al siguiente impacto cuerpo a cuerpo contra otro): ${esc(affected.map((t) => t.name).join(", ") || "nadie")}.</i></p>`);
+      return { ok: true };
+    }
+    if (rule.save) {
+      for (const t of targets.filter((x) => !ctx.isPC(x))) {
+        const res = await t.actor.rollSavingThrow({ ability: rule.save, target: dc }, { configure: false }, { create: true }).catch(() => null);
+        const total = (Array.isArray(res) ? res[0] : res)?.total ?? null;
+        const ok = total !== null && total >= dc;
+        if (!ok && rule.mark === "goaded") await t.setFlag(MOD, "goaded", { sourceId: tok.id, source: tok.name, round }).catch(() => {});
+        if (!ok && rule.onFail?.length) for (const s of rule.onFail) await t.actor.toggleStatusEffect(s, { active: true }).catch(() => {});
+        await ctx.addEvent({ type: "pc-maneuver", pc: actor.name, maneuver: rule.id, target: t.name, save: { ability: rule.save, total, dc, ok } });
+        await ctx.say(t.parent, `<p><i>${esc(data.item ?? rule.id)}: ${esc(t.name)} ${ok ? "resiste" : rule.mark === "goaded" ? `queda provocado por ${esc(actor.name)} (desventaja contra otros)` : "falla"} (${rule.save.toUpperCase()} ${total ?? "?"} vs CD ${dc}).</i></p>`);
+      }
+      return { ok: true };
+    }
+    await ctx.addEvent({ type: "pc-maneuver", pc: actor.name, maneuver: rule.id, targets: targets.map((t) => t.name), note: "sin automatización extra (el dado lo aplica la actividad)" });
+    return { ok: true };
+  }
+
+  async function bladeHitExec(user, data) {
+    const actor = await fromUuid(data.actorUuid).catch(() => null);
+    if (!actor?.testUserPermission?.(user, "OWNER")) return { ok: false };
+    const td = await fromUuid(data.targetUuid).catch(() => null);
+    const t = td?.documentName === "Token" ? td : td?.token;
+    const pcTok = data.tokenUuid ? await fromUuid(data.tokenUuid).catch(() => null) : null;
+    if (!t?.actor || !ctx.isAlive(t)) return { ok: false };
+    const n = Math.max(0, Number(data.onHitDice) || 0);
+    const type = data.damageType ?? (data.id === "green-flame-blade" ? "fire" : "thunder");
+    const parts = [];
+    if (n > 0) {
+      const roll = await new Roll(`${data.crit ? 2 * n : n}d8`).evaluate();
+      const before = ctx.hpOf(t).value;
+      await t.actor.applyDamage([{ value: roll.total, type, properties: new Set() }]);
+      parts.push(`${roll.formula} ${type} = ${roll.total}`);
+      await ctx.addEvent({ type: "pc-damage", pc: actor.name, target: t.name, parts, linked: `${data.cantrip}: impacto con el arma`, hp: `${before} → ${ctx.hpOf(t).value}` });
+    }
+    if (data.id === "booming-blade" && Number(data.moveDice) > 0 && ctx.isAlive(t)) {
+      await t.setFlag(MOD, "boomingBlade", { sourceId: pcTok?.id ?? null, source: actor.name, dice: Number(data.moveDice), at: Date.now() }).catch(() => {});
+    }
+    if (data.splashUuid) {
+      const sd = await fromUuid(data.splashUuid).catch(() => null);
+      const s2 = sd?.documentName === "Token" ? sd : sd?.token;
+      if (s2?.actor && ctx.isAlive(s2)) {
+        const sn = Math.max(0, Number(data.splashDice) || 0);
+        const roll = await new Roll(`${sn ? `${sn}d8 + ` : ""}${Number(data.spellMod) || 0}`).evaluate();
+        const before = ctx.hpOf(s2).value;
+        if (roll.total > 0) await s2.actor.applyDamage([{ value: roll.total, type: "fire", properties: new Set() }]);
+        await ctx.addEvent({ type: "pc-damage", pc: actor.name, target: s2.name, parts: [`${roll.formula} fire = ${roll.total}`], linked: `${data.cantrip}: salpicadura`, hp: `${before} → ${ctx.hpOf(s2).value}` });
+        if (!ctx.isAlive(s2)) await ctx.markDefeated(s2);
+      }
+    }
+    await ctx.say(t.parent, `<p><i>${esc(actor.name)}: ${esc(data.cantrip)} → ${esc(parts.join(", ") || "sin daño extra a este nivel")}${data.id === "booming-blade" ? `; si ${esc(t.name)} se mueve voluntariamente antes del siguiente turno de ${esc(actor.name)}: ${Number(data.moveDice)}d8 de trueno` : ""}.</i></p>`);
+    if (!ctx.isAlive(t)) { await ctx.markDefeated(t); const c = ctx.combatOfToken(t); if (c) await ctx.checkCombatEnd(c, "truco de hoja"); }
+    return { ok: true };
+  }
+
+  async function restExec(user, data) {
+    const actor = await fromUuid(data.actorUuid).catch(() => null);
+    if (!actor?.testUserPermission?.(user, "OWNER")) return { ok: false };
+    const tok = ctx.tokensOfActor(actor)?.[0];
+    const inCombat = !!(tok && ctx.combatOfToken(tok));
+    if (data.phase === "start") {
+      restState.set(actor.id, { long: !!data.long, at: Date.now() });
+      if (data.long || inCombat) await suspicious(actor, user, { category: "descanso", why: data.long ? "descanso largo en la mazmorra (no permitido)" : "descanso corto en combate" }, { hp: data.hp });
+      return { ok: true };
+    }
+    if (data.phase === "end") {
+      restState.delete(actor.id);
+      await ctx.addEvent({ type: "pc-rest", pc: actor.name, user: user?.name ?? null, kind: data.long ? "largo" : "corto", dhp: data.dhp ?? null, dhd: data.dhd ?? null, hp: data.hp ?? null, inCombat });
+      return { ok: true };
+    }
+    if (data.phase === "hit-die") {
+      if (!data.inRest) await suspicious(actor, user, { category: "descanso", why: "dados de golpe fuera de un descanso corto" }, { total: data.total ?? null });
+      return { ok: true };
+    }
+    return { ok: false };
+  }
+
+  const reportedActors = new Map();
+  async function integrityExec(user, data) {
+    const actor = await fromUuid(data.actorUuid).catch(() => null);
+    if (!actor || user?.isGM) return { ok: false };
+    if (data.change?.doc === "initiative") { await suspicious(actor, user, { category: "iniciativa", why: "iniciativa cambiada a mano" }, data.detail ?? {}); return { ok: true }; }
+    const ch = { ...(data.change ?? {}) };
+    if (restState.has(actor.id) && !restState.get(actor.id).long) ch.inRest = true;
+    if (Date.now() - (reportedActors.get(actor.id) ?? 0) < 120000) ch.reported = true;
+    const c = V114.integrityClassify(ch);
+    if (!c.suspicious) return { ok: true };
+    await suspicious(actor, user, c, data.detail ?? {});
+    return { ok: true };
+  }
+
+  async function suspicious(actor, user, c, detail = {}) {
+    const tok = ctx.tokensOfActor(actor)?.[0] ?? null;
+    const combat = tok ? ctx.combatOfToken(tok) : null;
+    const clean = JSON.parse(JSON.stringify(detail ?? {}, (k, v) => (typeof v === "string" ? v.slice(0, 120) : v)));
+    await ctx.addEvent({ type: "integrity", pc: actor.name, user: user?.name ?? null, category: c.category, why: c.why, detail: clean, scene: tok?.parent?.name ?? null, combat: combat?.id ?? null, round: combat?.round ?? null, turn: combat?.combatant?.name ?? null });
+    if (S("integrityAnnounce", true) && V114.integrityShouldAnnounce(announced, `${actor.id}|${c.category}`)) {
+      await ctx.say(tok?.parent ?? null, `<p><i>${esc(V114.integrityAnnounceText(actor.name))}</i></p>`);
+    }
+  }
+
+  /* ---------- hooks del ejecutor ---------- */
+  function executorHooks() {
+    Hooks.on("updateCombat", (combat, changed) => { onTurnChange(combat, changed ?? {}).catch((err) => ctx.addEvent({ type: "error", where: "v114-turn", msg: err.message })); });
+    // 1: zonas.
+    Hooks.on("createRegion", (region) => {
+      if (!isExec() || !S("spellZones", true) || !region?.parent?.getFlag?.(MOD, "watch")) return;
+      setTimeout(async () => {
+        try {
+          const z = zoneOfRegion(region);
+          if (!z) return;
+          zones.set(region.id, z);
+          await ctx.addEvent({ type: "pc-cast-zone", pc: z.source, spell: z.spell, dc: z.dc, ability: z.ability, rule: z.rule.id ?? "texto", inside: zoneTokens(z).map((t) => t.name) });
+          for (const t of zoneTokens(z)) if (z.rule.id === "entangle" || z.rule.triggers?.includes("enter")) { if (!ctx.isPC(t) || t.actor?.id !== z.sourceActorId) await zoneSave(t, z, "enter").catch(() => {}); }
+        } catch (err) { ctx.addEvent({ type: "error", where: "zone-create", msg: err.message }); }
+      }, 1500);
+    });
+    Hooks.on("deleteRegion", (region) => { if (isExec() && zones.has(region.id)) endZone(region.id, "la zona desaparece").catch(() => {}); });
+    // Entrar en una zona (cualquier token de la instancia) y Booming Blade al moverse.
+    Hooks.on("updateToken", (doc, changes, options) => {
+      if (!isExec() || !("x" in changes || "y" in changes) || options?.[MOD]?.setup || !doc.parent?.getFlag?.(MOD, "watch")) return;
+      (async () => {
+        const bb = doc.getFlag?.(MOD, "boomingBlade");
+        const forced = !!(options?.[MOD]?.push || options?.[MOD]?.forced);
+        if (bb && !forced && ctx.isAlive(doc)) {
+          await doc.unsetFlag(MOD, "boomingBlade").catch(() => {});
+          const roll = await new Roll(`${bb.dice}d8`).evaluate();
+          const before = ctx.hpOf(doc).value;
+          await doc.actor.applyDamage([{ value: roll.total, type: "thunder", properties: new Set() }]);
+          await ctx.addEvent({ type: "pc-damage", pc: bb.source, target: doc.name, parts: [`${roll.formula} thunder = ${roll.total}`], linked: "Booming Blade: se mueve", hp: `${before} → ${ctx.hpOf(doc).value}` });
+          await ctx.say(doc.parent, `<p><i>${esc(doc.name)} se mueve envuelto en energía atronadora: ${roll.total} de daño de trueno (Booming Blade de ${esc(bb.source)}).</i></p>`);
+          if (!ctx.isAlive(doc)) { await ctx.markDefeated(doc); const c = ctx.combatOfToken(doc); if (c) await ctx.checkCombatEnd(c, "booming-blade"); }
+        }
+        if (!S("spellZones", true)) return;
+        for (const z of zones.values()) {
+          if (z.sceneId !== doc.parent.id) continue;
+          if (!zoneTokens(z).some((t) => t.id === doc.id)) continue;
+          const c = ctx.combatOfToken(doc);
+          if (c && c.combatant?.tokenId !== doc.id) continue; // solo el que se mueve en su turno
+          await zoneSave(doc, z, "enter").catch(() => {});
+        }
+      })().catch((err) => ctx.addEvent({ type: "error", where: "v114-move", msg: err.message }));
+    });
+    // Concentraciones: inicio (enlace con la zona) y fin (la zona termina).
+    Hooks.on("createActiveEffect", (effect) => {
+      if (!isExec()) return;
+      const actor = effect.parent;
+      if (actor?.documentName !== "Actor") return;
+      if (effect.statuses?.has?.("concentrating")) { const it = originItemOf(effect) ?? (effect.flags?.dnd5e?.item?.id ? actor.items.get(effect.flags.dnd5e.item.id) : null); if (it) concStarts.set(actor.id, { itemId: it.id, at: Date.now() }); }
+      const src = originItemOf(effect);
+      // 15: estado de una actividad con seguimiento (Mirada petrificante: Apresado y repite la salvación al final de su
+      // siguiente turno; si falla otra vez, la segunda fase). Lo programa el módulo.
+      if (src && src.parent?.type !== "character" && effect.statuses?.size && !effect.flags?.[MOD]?.followUp) {
+        const acts = list(src.system?.activities);
+        const fu = acts.find((a, i) => V114.isFollowUpActivity({ name: a.name ?? "", activationType: a.activation?.type ?? "", siblings: acts.length, isFirst: i === 0 }));
+        const tok = fu ? ctx.tokensOfActor(actor)?.[0] : null;
+        const c = tok ? ctx.combatOfToken(tok) : null;
+        if (fu && c) {
+          actor.updateEmbeddedDocuments("ActiveEffect", [{ _id: effect.id, ...V114.noCoreExpiry(), [`flags.${MOD}.followUp`]: { itemUuid: src.uuid, activityId: fu.id, bearerId: tok.id, createdRound: c.round, createdTurn: c.turn } }], { [MOD]: { v114: "follow-up" } })
+            .then(() => ctx.addEvent({ type: "follow-up-scheduled", actor: actor.name, effect: effect.name, item: src.name, activity: fu.name ?? fu.id, rule: "repite la salvación al final de su siguiente turno" })).catch(() => {});
+          return;
+        }
+      }
+      // 8: estado impuesto por el ataque de una criatura "hasta el final de su siguiente turno": lo caduca el módulo.
+      if (src && src.parent?.type !== "character" && V114.untilTargetNextTurnEnd(textOf(src)) && effect.statuses?.size) {
+        const tok = ctx.tokensOfActor(actor)?.[0];
+        const c = tok ? ctx.combatOfToken(tok) : null;
+        if (!c) return;
+        actor.updateEmbeddedDocuments("ActiveEffect", [{ _id: effect.id, ...V114.noCoreExpiry(), [`flags.${MOD}.v114Expiry`]: { bearerId: tok.id, createdRound: c.round, createdTurn: c.turn } }], { [MOD]: { v114: "expiry" } })
+          .then(() => ctx.addEvent({ type: "effect-duration", actor: actor.name, effect: effect.name, rule: "hasta el final de su siguiente turno (lo caduca el módulo)" })).catch(() => {});
+      }
+    });
+    Hooks.on("deleteActiveEffect", (effect, options) => {
+      if (!isExec()) return;
+      const actor = effect.parent;
+      if (actor?.documentName !== "Actor") return;
+      if (effect.statuses?.has?.("concentrating")) {
+        const it = originItemOf(effect);
+        for (const [rid, z] of zones) if (z.sourceActorId === actor.id && (!it || z.itemId === it.id)) endZone(rid, "termina la concentración").catch(() => {});
+      }
+      // 19: una marca del módulo borrada por otra fuente (núcleo, DAE…) se restaura una vez.
+      const ed = effect.flags?.[MOD]?.edge;
+      if (ed && !options?.[MOD]) {
+        const tok = ctx.tokensOfActor(actor)?.[0];
+        const key = `${actor.id}|${effect.name}`;
+        if (!tok || !ctx.combatOfToken(tok) || !ctx.isAlive(tok) || restored.has(key)) return;
+        restored.add(key);
+        const data = effect.toObject();
+        delete data._id;
+        data.duration = { value: null, expiry: null };
+        actor.createEmbeddedDocuments("ActiveEffect", [data], { [MOD]: { v114: "restore" } })
+          .then(() => ctx.addEvent({ type: "effect-restored", actor: actor.name, effect: effect.name, why: "borrada por otra fuente antes de tiempo", opts: Object.keys(options ?? {}) })).catch(() => {});
+      }
+    });
+    // 18: mientras el módulo pide la salvación de concentración, no la quita otra fuente (Midi o dnd5e en este navegador).
+    Hooks.on("preDeleteActiveEffect", (effect, options) => {
+      try {
+        if (!isExec() || options?.[MOD] || !effect.statuses?.has?.("concentrating")) return undefined;
+        const actor = effect.parent;
+        const until = concGuard.get(actor?.id);
+        if (!until || Date.now() > until) return undefined;
+        ctx.addEvent({ type: "concentration-auto-blocked", pc: actor.name, effect: effect.name, note: "la salvación la pide el módulo" }).catch?.(() => {});
+        return false;
+      } catch (err) { return undefined; }
+    });
+    // 27: Desmoralizado con Midi (ataques de la IA en este navegador).
+    if (game.modules.get("midi-qol")?.active) {
+      Hooks.on("midi-qol.DamageRollComplete", async (wf) => {
+        try {
+          if (!isExec() || wf?.actor?.type === "character") return;
+          const atk = wf.token?.document ?? wf.token;
+          const d = atk?.getFlag?.(MOD, "demoralized");
+          if (!d) return;
+          const tgt = docsOf(wf.hitTargets)[0];
+          const melee = (wf.activity?.attack?.type?.value ?? "melee") === "melee";
+          const rolls = list(wf.damageRolls);
+          const damages = rolls.map((r) => ({ value: Number(r.total) || 0, type: r.options?.type }));
+          const res = await npcDamageMods({ attacker: atk, target: tgt, melee, damages });
+          if (!res.mods.length) return;
+          const R = CONFIG.Dice?.DamageRoll ?? Roll;
+          const out = [];
+          for (let i = 0; i < rolls.length; i++) { if (damages[i].value === (Number(rolls[i].total) || 0)) { out.push(rolls[i]); continue; } const nr = new R(String(damages[i].value), {}, { ...(rolls[i].options ?? {}) }); await nr.evaluate(); out.push(nr); }
+          if (typeof wf.setDamageRolls === "function") await wf.setDamageRolls(out);
+        } catch (err) { ctx.addEvent({ type: "error", where: "v114-demoralized-midi", msg: err.message }).catch?.(() => {}); }
+      });
+    }
+  }
+
+  /** 18: antes de un ataque de la IA resuelto por Midi, la concentración del objetivo la decide el módulo. */
+  function guardConcentration(tok, ms = 60000) { if (tok?.actor && ctx.isPC(tok)) concGuard.set(tok.actor.id, Date.now() + ms); }
+
+  return { registerSettings, clientInit, guardConcentration, executorHooks, handleRequest, OPS, onPcAttack, onPcHeal, afterNpcHit, npcDamageMods, edgeMods, npcTurnStart,
+    reload, report: reportIssue, shortRest, zones };
+}

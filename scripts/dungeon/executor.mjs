@@ -26,6 +26,7 @@ import { ensureLootTables, drawLoot, fallbackLoot } from "./loot.mjs";
 import { guaranteedDraw, priceGp, fmtGp, RARITY_ES } from "../rules/v111.mjs"; // v1.1.1
 import { treasureTypesOf, crTier, creatureLootPlan, mergeCreatureLoot, itemMatchesTreasure, normalizeLoot, SCENE_LOOT_DEFAULT, REGION_LOOT_DEFAULT, resolveLootVotes, allVoted, VOTES, VOTE_ES } from "./loot-plan.mjs"; // v1.1.0
 import RESTORE_RULES from "../rules/restore-rules.js";
+import { altModeCancelText } from "../rules/v114.mjs"; // v1.1.4 (#20)
 
 const TICK_MS = 15000;
 
@@ -433,7 +434,14 @@ export class Executor {
     if (!run || run.phase !== PHASE.LOBBY) return;
     this.event({ type: "alt-mode", run: runId, reasons, members: run.members.map((m) => this.userName(m.userId)) });
     const limits = this.core.altModeLimits?.() ?? [];
-    const html = `<p>La mazmorra se jugará en <b>modo alternativo</b>: ${reasons.join("; ")}.</p><p>Límites duros:</p><ul>${limits.map((l) => `<li>${l}</li>`).join("")}</ul><p>¿Quieres entrar igualmente? Si no entras, <b>no gastas la partida de hoy</b>.</p>`;
+    // v1.1.4 (#20, decisión del usuario 04/12: sin respuesta = no se entra): texto más claro y aviso del motivo.
+    const html = `<p>La mazmorra se jugará en <b>modo alternativo</b>: ${reasons.join("; ")}.</p><p>Qué cambia: los ataques y conjuros de los enemigos los resuelve el módulo sin Midi-QOL (plan B). Límites duros:</p><ul>${limits.map((l) => `<li>${l}</li>`).join("")}</ul><p>¿Quieres entrar igualmente? <b>Tienes 45 s.</b> Si eliges <i>No entrar</i> o <b>no respondes a tiempo, no entras</b> (si eres quien creó la sala, no empieza). No gastas la partida de hoy y puedes crearla de nuevo.</p>`;
+    const hiddenMs = Number(this.core.executorHiddenMs?.()) || 0;
+    if (hiddenMs > 10 * 60 * 1000) {
+      this.event({ type: "executor-hidden-long", run: runId, minutes: Math.round(hiddenMs / 60000), note: "la pestaña de GM-Auto lleva más de 10 min oculta: cada sala pregunta por el modo alternativo" });
+      const gms0 = this.g.users.filter((u) => u.isGM && u.active).map((u) => u.id);
+      if (gms0.length) this.notice(gms0, `La pestaña de GM-Auto lleva ${Math.round(hiddenMs / 60000)} min oculta: los jugadores ven la pregunta del modo alternativo en cada sala. Déjala visible (o usa los flags de Chrome del README).`, "warn");
+    }
     const gms = this.g.users.filter((u) => u.isGM && u.active && u.id !== this.g.user.id).map((u) => u.id);
     if (gms.length) this.notice(gms, `Sala de ${this.userName(run.creatorId)}: modo alternativo (${reasons.join("; ")}). Se pregunta a los jugadores si entran.`, "warn");
     const answers = await Promise.all(run.members.map(async (m) => {
@@ -441,12 +449,16 @@ export class Executor {
         buttons: [{ id: "enter", label: "Entrar" }, { id: "leave", label: "No entrar" }] });
       const answer = a.answered ? a.button : a.timedOut ? "plazo" : a.why ?? "sin respuesta";
       this.event({ type: "alt-mode-answer", run: runId, user: this.userName(m.userId), answer, ms: a.ms ?? null });
-      return { userId: m.userId, enter: a.answered && a.button === "enter" };
+      return { userId: m.userId, enter: a.answered && a.button === "enter", timedOut: !a.answered };
     }));
+    const timedOut = new Set(answers.filter((x) => x.timedOut).map((x) => x.userId));
     const out = answers.filter((x) => !x.enter).map((x) => x.userId);
     if (out.includes(run.creatorId)) {
-      this.notice(run.members.map((m) => m.userId), "El creador no entra en modo alternativo: la sala sigue abierta. Nadie ha gastado la partida.", "warn");
-      this.event({ type: "alt-mode-cancel", run: runId, why: "el creador no entra" });
+      const why = timedOut.has(run.creatorId) ? "sin respuesta" : "el creador no entra";
+      this.notice([run.creatorId], altModeCancelText(why === "sin respuesta" ? "plazo" : "no"), "warn");
+      const others = run.members.map((m) => m.userId).filter((id) => id !== run.creatorId);
+      if (others.length) this.notice(others, `${this.userName(run.creatorId)} no entra en modo alternativo${why === "sin respuesta" ? " (no respondió a tiempo)" : ""}: la sala no empieza. Nadie ha gastado la partida.`, "warn");
+      this.event({ type: "alt-mode-cancel", run: runId, why, message: why === "sin respuesta" ? altModeCancelText("plazo") : altModeCancelText("no") });
       return;
     }
     if (out.length) {
@@ -456,7 +468,8 @@ export class Executor {
         r.members = r.members.filter((m) => !out.includes(m.userId));
         renumber(r);
       });
-      this.notice(out, "No has entrado en la mazmorra (modo alternativo). No has gastado la partida de hoy.", "info");
+      for (const id of out) this.notice([id], `${timedOut.has(id) ? "No respondiste a tiempo a la ventana del modo alternativo: no has entrado." : "No has entrado en la mazmorra (modo alternativo)."} No has gastado la partida de hoy; puedes crear la sala de nuevo.`, "info");
+      this.event({ type: "alt-mode-out", run: runId, users: out.map((id) => `${this.userName(id)}${timedOut.has(id) ? " (sin respuesta)" : ""}`) });
     }
     if (!this.store.run(runId)?.members?.length) return;
     try { await this.reqStart(userId, { runId }, { altConfirmed: true }); } catch (err) {

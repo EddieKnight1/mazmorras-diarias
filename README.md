@@ -149,8 +149,8 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   otra vez (gasta espacio y vuelve a preguntar la característica); mover la marca no pregunta.
 - **Modo alternativo (1.1.2):** si al iniciar la sala el ejecutor no puede usar Midi-QOL (no está activo, está
   desactivado en el módulo o la pestaña de GM-Auto está oculta), cada jugador recibe un aviso con los límites y decide si
-  entra. Quien no entra (o no responde en 45 s) sale de la sala sin gastar la partida. Si el creador no entra, la sala
-  sigue abierta.
+  entra. Quien no entra (o no responde en 45 s) sale de la sala sin gastar la partida. Si el creador no entra (o no
+  responde), la sala no empieza y se le dice por qué; puede crearla de nuevo (1.1.4).
 - **Esconderse (Sigilo, 1.1.3):** tira **Sigilo** desde la ficha. Con 15 o más y si ningún hostil te ve, quedas
   *Escondido* (tu siguiente ataque tiene ventaja y la IA no te elige hasta encontrarte con su Percepción pasiva). Si te
   ven o sacas menos de 15, te llega un mensaje privado con el motivo. Para esconderte tienes que salir de su vista
@@ -160,6 +160,38 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
 - **Criaturas que se adhieren (Estirge, 1.1.3):** al impactarte se adhieren y, al empezar cada uno de sus turnos, te
   drenan (sin volver a atacar). Se sueltan si caes o si la sueltas tú (o un PJ a 5 ft) con la macro **Mazmorra: soltar
   criatura adherida** (gasta tu acción). Mientras está adherida, viaja contigo.
+- **Atacar empieza el combate (1.1.4):** si atacas (o lanzas un conjuro) a un hostil que no está en combate, el uso se
+  cancela y empieza el combate: tira iniciativa y ataca en tu turno. Si no te había detectado, tira su iniciativa con
+  desventaja. Atacar termina tu *Escondido* y el atacado recuerda desde dónde le atacaste.
+- **Daños que acompañan a un impacto (1.1.4):** Ataque furtivo, Marca del cazador, Hex, Castigo divino, *Colossus
+  Slayer* y las maniobras solo se pueden usar contra un objetivo al que **has impactado este turno** (tira primero el
+  ataque). Los de "una vez por turno", una vez. Nunca contra tu propio token ni un aliado.
+- **Curaciones (1.1.4):** beber una poción te cura a ti (para dársela a otro, acércate a 5 ft y márcalo). Curar a un
+  hostil pide confirmación.
+- **Hex y Marca del cazador (1.1.4):** mover la marca solo funciona si sigues concentrado en el conjuro; si terminó con
+  el combate anterior, lánzalo de nuevo. *Eldritch Blast* gasta la acción con el primer rayo y te da los demás rayos de
+  tu nivel en el mismo turno (también si usas una copia del conjuro). *Thirsting Blade* da dos ataques solo con el arma
+  del pacto.
+- **Trucos de hoja (1.1.4):** *Booming Blade* y *Green-Flame Blade* hacen el ataque con tu arma como parte del
+  lanzamiento (sin gastar otra acción). Si impacta, se suma el daño del truco; *Booming Blade* deja al objetivo marcado
+  hasta tu siguiente turno (si se mueve, recibe el trueno); *Green-Flame Blade* pregunta a qué otra criatura salta el
+  fuego.
+- **War Caster (1.1.4):** en la ventana del ataque de oportunidad salen también tus conjuros de una acción y un solo
+  objetivo.
+- **Maniobras (1.1.4):** *Feinting Attack* da ventaja en tu siguiente ataque contra ese objetivo este turno y suma el
+  dado si impacta (el dado suelto no se aplica). *Goading Attack* hace tirar Sabiduría al objetivo: si falla, tiene
+  desventaja contra cualquiera que no seas tú. *Demoralizing Shout* resta tu dado al siguiente impacto cuerpo a cuerpo
+  de cada enemigo a 30 ft contra otro que no seas tú.
+- **Concentración (1.1.4):** cuando un enemigo te daña mientras te concentras, la ventana te pide la salvación de
+  Constitución (CD 10 o la mitad del daño). Si no tiras a tiempo, se tira sola.
+- **Armas con cargador (1.1.4):** disparar gasta del tambor (usos del arma), no las balas del inventario. Macro
+  **Mazmorra: recargar** (una acción en tu turno; fuera de combate no gasta nada).
+- **Zonas de conjuro (1.1.4):** *Web* y familia: quien empieza su turno dentro o entra hace la salvación; si falla queda
+  Apresado mientras siga dentro. La zona termina con la concentración.
+- **Descansos (1.1.4):** los cortos están permitidos (macro **Mazmorra: descanso corto**); los largos no. Si el módulo
+  falla (por ejemplo, te paraliza sin motivo), usa **Mazmorra: reportar un fallo** antes de corregirlo a mano. Los
+  cambios a mano en tu ficha dentro de la mazmorra quedan guardados en el registro para revisarlos después (no se
+  bloquean): el chat lo anuncia.
 - Tu turno tiene un límite (por defecto 180 s, con aviso a los 120 s). Si se agota, pasa al siguiente.
 - Algunos encuentros tienen un **jefe**, que se anuncia al empezar. Derrotarlo no completa la mazmorra.
 
