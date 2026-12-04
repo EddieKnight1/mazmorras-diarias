@@ -12,6 +12,7 @@
 // ctx: { MOD, addEvent, say, isPC, hpOf, isExecutor, combatApi(), v111(), turnKey(c), tokenDistFt(sc,a,b),
 //        combatOfToken(t), tokensOfActor(a), extendAiDeadline(id, ms), canSee(sc,a,b) }
 
+import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V112 from "../rules/v112.mjs";
 import * as P from "./pure.mjs";
 import { ownerUserOf } from "./prompt.mjs";
@@ -31,7 +32,7 @@ export function initV112(ctx) {
   const isExec = () => !!ctx.isExecutor();
   const S = (k, d = null) => { try { return game.settings.get(MOD, k); } catch (err) { return d; } };
   const prompts = () => ctx.combatApi()?.prompts ?? null;
-  const watchedToken = (actor) => ctx.tokensOfActor(actor).find((t) => t.parent?.getFlag?.(MOD, "watch")) ?? null;
+  const watchedToken = (actor) => ctx.tokensOfActor(actor).find((t) => inDungeon(t.parent)) ?? null;
 
   /* ======================= 15: efectos duplicados ======================= */
 
@@ -339,7 +340,7 @@ export function initV112(ctx) {
       try {
         if (!isExec() || !wf || wf.activity?.type !== "attack" || wf.actor?.type === "character") return;
         for (const tDoc of docsOf(wf.hitTargets)) {
-          if (!tDoc?.actor || !ctx.isPC(tDoc) || !tDoc.parent?.getFlag?.(MOD, "watch")) continue;
+          if (!tDoc?.actor || !ctx.isPC(tDoc) || !inDungeon(tDoc.parent)) continue;
           const p = await deflectOnHit({ attacker: wf.token?.document ?? wf.token, target: tDoc, activity: wf.activity, crit: !!wf.isCritical, via: "midi", execId: `${wf.id}|${tDoc.id}` });
           if (p) pendingDeflect.set(wf.id, p);
         }

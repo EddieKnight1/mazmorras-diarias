@@ -83,6 +83,7 @@
 // - Daño de los jugadores a los NPC: el ejecutor lo aplica si la última tirada de ataque contra ese objetivo impactó.
 // - Una cola por escena serializa las evaluaciones de visión; un turno de IA a la vez por combate.
 
+import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "./dungeon/scope.mjs"; // v1.1.6 (#1)
 import { initDungeon } from "./dungeon/index.mjs";
 import { initAiActions } from "./ai/actions.mjs"; // v1.1.0
 import { tacticTier, pickTarget, noteFrustration, isFrustrated, fleeDecision, pickFleeCell, healDecision, movementRole, flankCell, bestAreaPlacement, optionValue,
@@ -99,13 +100,14 @@ import { initV113 } from "./combat/v113.mjs"; // v1.1.3
 import * as V114 from "./rules/v114.mjs"; // v1.1.4
 import { initV114 } from "./combat/v114.mjs"; // v1.1.4
 import * as V115 from "./rules/v115.mjs"; // v1.1.5
+import * as V116 from "./rules/v116.mjs"; // v1.1.6
 import { initV115 } from "./combat/v115.mjs"; // v1.1.5
 import { registerMigrationSetting, migrateClientSettings, migrateWorld, legacyActiveWarning, OLD_ID } from "./migrate.mjs";
 import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFormula, pushSteps, untiePlan, bestSpeed, letterOf, pcTiePlan, openAiBody, rejectsReasoningParam, rejectsJsonFormat, repairJson, llmConfigWarnings, llmErrorHint, looksLikeXpAward } from "./combat/pure.mjs";
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.5";
+const VERSION = "1.1.6";
 
 const state = {
   startedAt: Date.now(),
@@ -189,9 +191,50 @@ function refreshExecutor(initial = false) {
       else driveTurn(c, "executor-start");
     }
     for (const s of watchedScenes()) schedule(s, { kind: "executor-start" });
+    scopeStartupCheck().catch((err) => addEvent({ type: "error", where: "scope-startup", msg: err.message })); // v1.1.6 (#1, #2)
+    ensureExecutorView("arranque").catch(() => {}); // v1.1.6 (#16)
     const active = game.scenes.active;
     if (active?.getFlag(MOD, "encounters")?.pending || (active && !active.getFlag(MOD, "encounters"))) maybeStartEncounters(active, "arranque-ejecutor");
   }
+}
+
+/**
+ * v1.1.6 (#1, #2): al arrancar el ejecutor, la marca `watch` solo puede quedar en instancias de mazmorra (hasta la 1.1.5
+ * la ponían poc.watch, poblar una escena cualquiera y las escenas de prueba). Se avisa al GM de las escenas y actores de
+ * prueba de las PoC que sigan en el mundo: no se borran solos.
+ */
+async function scopeStartupCheck() {
+  const cleared = [];
+  for (const sc of game.scenes) {
+    if (sc.getFlag?.(MOD, "watch") && !sc.getFlag?.(MOD, "instance")) {
+      await sc.unsetFlag(MOD, "watch").catch(() => {});
+      cleared.push(sc.name);
+    }
+  }
+  const TEST_SCENES = ["PoC Visión", "PoC NPC", "PoC Encuentros", "PoC Plantilla"];
+  const tests = game.scenes.filter((sc) => sc.getFlag?.(MOD, "testScene") || sc.getFlag?.(MOD, "npcTestScene") || TEST_SCENES.includes(sc.name)).map((sc) => sc.name);
+  const actors = game.actors.filter((a) => /^PoC\d? /.test(String(a.name ?? ""))).map((a) => a.name);
+  if (cleared.length || tests.length || actors.length) await addEvent({ type: "scope-startup", watchCleared: cleared, testScenes: tests, testActors: actors.slice(0, 20) });
+  if (tests.length || actors.length) {
+    ui.notifications?.warn?.(`Mazmorras diarias: el contenido de prueba de las PoC se retiró en la 1.1.6. Puedes borrar ${[...tests.map((n) => `la escena «${n}»`), ...(actors.length ? [`${actors.length} actor(es) «PoC …»`] : [])].join(", ")}.`, { permanent: true });
+  }
+  return { cleared, tests, actors };
+}
+
+/**
+ * v1.1.6 (#16): el ejecutor necesita una escena en pantalla para que Midi resuelva los ataques de la IA (log del 04/12,
+ * 16:53: 14 ataques en plan B porque la instancia que miraba se había borrado). Abre una solo en su cliente.
+ */
+async function ensureExecutorView(why = "") {
+  if (!state.executor || !globalThis.canvas) return null;
+  const viewing = globalThis.canvas?.scene?.id ?? null;
+  const running = game.scenes.filter((sc) => sc.getFlag?.(MOD, "instance")).map((sc) => sc.id);
+  const pick = V116.executorViewPick({ viewing, viewingExists: !!(viewing && game.scenes.get(viewing)), running, active: game.scenes.active?.id ?? null });
+  if (!pick) return null;
+  const sc = game.scenes.get(pick);
+  try { await sc?.view?.(); } catch (err) { return null; }
+  await addEvent({ type: "executor-view", scene: sc?.name ?? pick, why });
+  return sc?.name ?? null;
 }
 
 /* ======================= Registro persistido ======================= */
@@ -567,7 +610,7 @@ function isHostileCandidate(t) {
   return isAlive(t);
 }
 
-const watchedScenes = () => game.scenes.filter((s) => s.getFlag(MOD, "watch"));
+const watchedScenes = () => game.scenes.filter((s) => inDungeon(s)); // v1.1.6 (#1): solo instancias de mazmorra
 
 /* ======================= Encuentros: presupuesto, regiones, reserva y variedad (v0.4.0) ======================= */
 // Reglas 2024 (tabla de CONFIG.DND5E.ENCOUNTER_DIFFICULTY de dnd5e 5.3.3): presupuesto de XP por PJ según el nivel
@@ -774,6 +817,8 @@ async function startEncounters(sceneOrName, options = {}) {
   requireExecutor();
   const scene = typeof sceneOrName === "string" ? game.scenes.getName(sceneOrName) : sceneOrName ?? canvas.scene;
   if (!scene) throw new Error("Escena no encontrada.");
+  // v1.1.6 (#1): solo se puebla una instancia de mazmorra (antes cualquier escena, que además quedaba vigilada).
+  if (!inInstance(scene)) throw new Error(`"${scene.name}" no es una instancia de mazmorra: el módulo solo puebla las escenas de sus partidas.`);
   const regions = encounterRegions(scene);
   if (!regions.length) return { skipped: "sin regiones de encuentro" };
   const prev = scene.getFlag(MOD, "encounters");
@@ -1449,7 +1494,7 @@ async function populateScene(sceneOrName, options = {}) {
 /* ======================= Evaluación por eventos (visión) ======================= */
 
 function schedule(scene, trigger) {
-  if (!state.executor || state.setupInProgress || !scene?.getFlag(MOD, "watch")) return;
+  if (!state.executor || state.setupInProgress || !inDungeon(scene)) return;
   checkPendingStarts(`evento:${trigger.kind}`);
   checkAiWatchdogs(`evento:${trigger.kind}`);
   trigger.at ??= Date.now();
@@ -1681,9 +1726,16 @@ async function ensureCombat(scene, pcs, seen, trigger) {
  * de distancia de los avistamientos (encounterTriggerFt) no se aplica a este par. Los hostiles que no detectaban al PJ
  * tiran la iniciativa con desventaja (sorprendidos, 2024).
  */
-async function startByAttack(scene, pcTok, targets, user = null) {
+async function startByAttack(scene, pcTok, targets, user = null, { join = false } = {}) {
   if (!state.executor || !scene || !pcTok) return;
   const seen = targets.map((h) => ({ dir: "pj", pc: pcTok.name, pcId: pcTok.id, h: h.name, hId: h.id, via: "ataque", distFt: Math.round(tokenDistFt(scene, pcTok, h)) }));
+  // v1.1.6 (#12): en un combate en marcha el objetivo solo se suma (sin sorpresa: ya hay combate).
+  if (join) {
+    await addEvent({ type: "pc-attack-join", pc: pcTok.name, targets: targets.map((h) => h.name), user });
+    const pcs = scene.tokens.filter((t) => isPC(t) && isAlive(t) && !isLeaving(t));
+    await ensureCombat(scene, pcs, seen, { kind: "pc-attack-join", at: Date.now(), user });
+    return;
+  }
   const surprised = targets.filter((h) => isEscondido(pcTok) || !canSee(scene, h, pcTok).seen);
   state.surprised ??= new Set();
   for (const h of surprised) state.surprised.add(h.id);
@@ -1722,6 +1774,11 @@ async function ensureCombatInner(scene, pcs, seen, trigger) {
     await dedupeCombatants(existing, "combat-add");
     state.counters.adds += 1;
     await addEvent({ type: "combat-add", scene: scene.name, combat: existing.id, started: existing.started, added: still.map((id) => scene.tokens.get(id)?.name ?? id) });
+    // v1.1.6 (#12): un huido que vuelve al combate (por la visión o por un ataque) deja de ser huido.
+    for (const id of still) {
+      const tk = scene.tokens.get(id);
+      if (tk?.getFlag?.(MOD, "fled")) { await tk.unsetFlag(MOD, "fled").catch(() => {}); await addEvent({ type: "ai-flee-back", npc: tk.name, why: "vuelve al combate" }); }
+    }
     const npcs = (created ?? []).filter((c) => c && !c.hasPlayerOwner && c.actor && c.token);
     if (npcs.length) {
       await rollNpcInit(existing, npcs, adv, "npc-joined");
@@ -1921,6 +1978,8 @@ function movementBlock(doc, changes) {
   if (game.user.isGM || !game.settings.get(MOD, "lockMovement")) return null;
   if (!["x", "y", "elevation"].some((k) => k in changes)) return null;
   // v0.6.0.5: un PJ a 0 PG (inconsciente) o muerto no puede moverse, esté o no en combate.
+  // v1.1.6 (#1): solo en las instancias de mazmorra (antes en cualquier escena).
+  if (!inInstance(doc.parent, "movementBlock")) return null;
   if (isPC(doc) && doc.actor) {
     const hp = hpOf(doc).value;
     if (doc.actor.statuses?.has?.("dead")) return "Tu personaje está muerto: no puede moverse.";
@@ -1980,9 +2039,14 @@ function combatSides(combat) {
   const inCombat = new Set(hostilesInCombat.map((t) => t.id));
   const outByGm = (t) => !inCombat.has(t.id) && !!t.getFlag(MOD, "gmRemoved");
   // v1.1.0: los que huyeron (flag fled) no cuentan para la victoria ni dan XP.
-  const hostiles = all.filter((t) => !t.hidden && !outByGm(t) && !t.getFlag(MOD, "fled"));
-  const hiddenHostiles = all.filter((t) => t.hidden || outByGm(t));
-  return { scene, pcs, hostiles, hiddenHostiles, regions: [...regions] };
+  // v1.1.6 (#11): un muerto oculto por el módulo (deadHidden) cuenta como derrotado y da XP.
+  // v1.1.6 (#12): un huido que muere (volvió y lo mataron, con la marca aún puesta) cuenta como derrotado.
+  const deadHidden = (t) => !!t.getFlag(MOD, "deadHidden");
+  const fledAlive = (t) => !!t.getFlag(MOD, "fled") && isAlive(t);
+  const hostiles = all.filter((t) => deadHidden(t) || (!t.hidden && !outByGm(t) && !fledAlive(t)));
+  const hiddenHostiles = all.filter((t) => !deadHidden(t) && (t.hidden || outByGm(t)));
+  const fled = all.filter((t) => !deadHidden(t) && fledAlive(t) && !t.hidden);
+  return { scene, pcs, hostiles, hiddenHostiles, fled, regions: [...regions] };
 }
 
 async function checkCombatEnd(combat, via) {
@@ -1990,12 +2054,20 @@ async function checkCombatEnd(combat, via) {
   state.ending ??= new Set();
   if (state.ending.has(combat.id)) return "terminando";
   const sides = combatSides(combat);
-  if (!sides || !sides.pcs.length || !(sides.hostiles.length + sides.hiddenHostiles.length)) return null;
-  const victory = sides.hostiles.every(downed);
+  if (!sides || !sides.pcs.length) return null;
+  // v1.1.6 (#12): sin hostiles que puedan seguir. Antes se salía sin hacer nada y el combate se quedaba colgado (log del
+  // 04/12, 16:36–16:41: el único hostil huyó y, al volver y morir, seguía con la marca de huido).
+  let fledEnd = false;
+  if (!(sides.hostiles.length + sides.hiddenHostiles.length)) {
+    const end = V116.noHostilesEnd({ pcsAlive: sides.pcs.filter((t) => isAlive(t)).length, alive: 0, hidden: 0, dead: 0, fled: sides.fled?.length ?? 0 });
+    if (!end) return null;
+    fledEnd = end.result === "huida";
+  }
+  const victory = !fledEnd && sides.hostiles.every(downed);
   // v1.0.0: con "Derrota del grupo = tras las salvaciones", un PJ a 0 PG que aún tira salvaciones no cuenta como caído.
   const defeatMode = game.settings.get(MOD, "defeatMode") === "deathSaves" ? "deathSaves" : "zero";
-  const defeat = !victory && sides.pcs.every((t) => pcIsOut(t.actor, defeatMode, MOD));
-  if (!victory && !defeat) return null;
+  const defeat = !victory && !fledEnd && sides.pcs.every((t) => pcIsOut(t.actor, defeatMode, MOD));
+  if (!victory && !defeat && !fledEnd) return null;
   state.ending.add(combat.id);
   try {
     const { scene } = sides;
@@ -2006,10 +2078,11 @@ async function checkCombatEnd(combat, via) {
     const counted = new Set([...sides.hostiles, ...sides.hiddenHostiles].map((t) => t.id));
     const aliveOutside = scene.tokens.filter((t) => !isPC(t) && t.disposition === C().HOSTILE && isAlive(t) && t.getFlag(MOD, "selected") && !counted.has(t.id))
       .map((t) => `${t.name} (${t.getFlag(MOD, "fled") ? "huido" : t.hidden ? "oculto" : "otra región"}: ${t.getFlag(MOD, "encounter") ?? "sin región"})`); // v1.1.1 (punto 11)
-    await addEvent({ type: "combat-end", combat: combat.id, scene: scene.name, result: victory ? "victoria" : "derrota", via, round: combat.round,
+    await addEvent({ type: "combat-end", combat: combat.id, scene: scene.name, result: victory ? "victoria" : fledEnd ? "huida" : "derrota", via, round: combat.round,
       xp, xpPool: pool, regions: sides.regions, hostiles: sides.hostiles.map((t) => `${t.name} ${hpOf(t).value}`), ignoredHidden: sides.hiddenHostiles.map((t) => t.name), pcs: sides.pcs.map((t) => `${t.name} ${hpOf(t).value}`), aliveOutside });
     Hooks.callAll(`${MOD}.combatEnd`, { scene, combat, xp, victory }); // v0.6.0: XP acumulada en la partida
-    if (victory) await say(scene, `<h3>¡Victoria!</h3><p>No quedan enemigos en pie${sides.regions.length ? ` en ${sides.regions.join(", ")}` : ""}. XP del combate: <b>${xp}</b> (acumulada: ${pool}; se entrega al completar la mazmorra).</p>`);
+    if (fledEnd) await say(scene, `<h3>Huyen</h3><p>Los enemigos que quedaban han huido (${sides.fled.map((t) => t.name).join(", ")}). El combate termina sin su XP; si vuelven, empieza otro.</p>`);
+    else if (victory) await say(scene, `<h3>¡Victoria!</h3><p>No quedan enemigos en pie${sides.regions.length ? ` en ${sides.regions.join(", ")}` : ""}. XP del combate: <b>${xp}</b> (acumulada: ${pool}; se entrega al completar la mazmorra).</p>`);
     else await say(scene, `<h3>Derrota</h3><p>Todo el grupo ha caído. El combate termina.</p>`);
     clearTimeout(pendingTimers.get(combat.id));
     // v1.1.0 (log del 30/11, 20:39:50): el combate puede cerrarse durante un turno de la IA (el último golpe deja al
@@ -2018,7 +2091,7 @@ async function checkCombatEnd(combat, via) {
     state.closingCombats.add(combat.id);
     state.aiDeadline.delete(combat.id);
     await combat.delete();
-    return victory ? "victoria" : "derrota";
+    return victory ? "victoria" : fledEnd ? "huida" : "derrota";
   } catch (err) {
     state.counters.errors += 1;
     await addEvent({ type: "error", where: "checkCombatEnd", msg: err.message });
@@ -2271,7 +2344,7 @@ function combinedMods(scene, attacker, target, distFt = null) {
 
 function rollerContext(actor) {
   const scene = canvas?.scene;
-  if (!actor || !scene?.getFlag(MOD, "watch")) return null;
+  if (!actor || !inDungeon(scene)) return null;
   const attacker = (actor.isToken ? actor.token : null) ?? scene.tokens.find((t) => t.actor?.id === actor.id);
   if (!attacker || attacker.parent?.id !== scene.id) return null;
   const targets = [...(game.user.targets ?? [])].map((t) => t.document).filter((d) => d?.parent?.id === scene.id);
@@ -3022,7 +3095,7 @@ async function onStealthRoll(msg) {
   // El token: el del orador; si no, el del actor en una escena vigilada (no la que esté mirando el ejecutor).
   let scene = game.scenes.get(sp.scene) ?? null;
   let token = scene?.tokens.get(sp.token) ?? scene?.tokens.find((t) => t.actor?.id === actor.id) ?? null;
-  if (!token || !scene?.getFlag(MOD, "watch")) {
+  if (!token || !inDungeon(scene)) {
     scene = watchedScenes().find((s) => s.tokens.some((t) => t.actor?.id === actor.id)) ?? null;
     token = scene?.tokens.find((t) => t.actor?.id === actor.id) ?? null;
   }
@@ -3045,12 +3118,53 @@ async function onStealthRoll(msg) {
     else await whisperOwners(actor, `<p><i>${token.name} no consigue esconderse (Sigilo ${total} &lt; ${STEALTH_DC}).${again}</i></p>`);
     return;
   }
+  // v1.1.6 (#4): en combate el ejecutor también comprueba la economía (log del 04/12, 14:09:13 y 14:15:51: Yago se escondió
+  // tras gastar la acción, sin rastro de la comprobación del cliente). Si el cliente ya anotó Esconderse, no se cobra dos veces.
+  if (combatState === "started") {
+    const gate = await stealthEconomyGate(actor);
+    if (!gate.ok) {
+      await addEvent({ type: "stealth-hide", pc: token.name, ok: false, total, why: `sin acción: ${gate.why}`, combat: combatState, by: "ejecutor" });
+      await whisperOwners(actor, `<p><i>${token.name} no puede esconderse: ${gate.why}. Esconderse es una acción (con Acción astuta, la acción adicional).</i></p>`);
+      return;
+    }
+  }
   const at = Date.now();
   await token.update({ [`flags.${MOD}.stealth`]: { total, at } }, { [MOD]: { setup: true } });
   if (!isEscondido(token)) await actor.toggleStatusEffect("hiding", { active: true });
   state.stealthMoved.delete(token.id);
   await addEvent({ type: "stealth-hide", pc: token.name, ok: true, total, combat: combatState });
   await whisperOwners(actor, `<p><b>${token.name}</b> se esconde (Sigilo ${total}).</p>`);
+}
+
+/**
+ * v1.1.6 (#4): ¿pudo esconderse en combate? Espera hasta 1,5 s a que el cliente anote Esconderse (eco.hideAt); si no lo
+ * anotó (hook del cliente que no corrió o código antiguo), el ejecutor comprueba y cobra la acción él mismo.
+ * @returns {Promise<{ ok: boolean, why?: string, by: "cliente"|"ejecutor"|"sin combate" }>}
+ */
+async function stealthEconomyGate(actor, { waitMs = 1500 } = {}) {
+  const api = combatApi;
+  if (!api?.hideCheck) return { ok: true, by: "sin combate" };
+  const cbtOf = () => {
+    for (const c of game.combats) {
+      if (!c.getFlag?.(MOD, "encounter") || !c.started) continue;
+      const x = c.combatants.find((cb) => cb.actor?.id === actor.id || cb.actorId === actor.id);
+      if (x) return x;
+    }
+    return null;
+  };
+  const since = Date.now() - 5000;
+  for (let waited = 0; ; waited += 250) {
+    const eco = cbtOf()?.getFlag?.(MOD, "economy");
+    if (Number(eco?.hideAt) >= since) return { ok: true, by: "cliente" };
+    if (waited >= waitMs) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  const chk = api.hideCheck(actor);
+  if (chk.none) return { ok: true, by: "sin combate" };
+  if (!chk.ok) return { ok: false, why: chk.why ?? "no te queda la acción", by: "ejecutor" };
+  await api.hideCommit(actor, chk.kind ?? "action").catch(() => {});
+  await addEvent({ type: "pc-economy", pc: actor.name, item: "Esconderse (Sigilo)", slot: chk.kind ?? "action", via: "ejecutor", note: "el cliente no lo anotó" });
+  return { ok: true, by: "ejecutor" };
 }
 
 async function endStealth(tokenDoc, why, extra = {}) {
@@ -5047,6 +5161,7 @@ async function onPcRollMessage(msg) {
   if (type !== "attack" && type !== "damage") return;
   const actor = msg.speakerActor ?? ChatMessage.getSpeakerActor?.(msg.speaker) ?? game.actors.get(msg.speaker?.actor);
   if (!actor || actor.type !== "character" || !actor.hasPlayerOwner) return;
+  if (!dungeonSceneOfActor(actor, game.scenes, "onPcRollMessage")) return; // v1.1.6 (#1)
   const mode = game.settings.get(MOD, "playerDamageMode");
   if (mode === "off") return;
   const actUuid = d.activity?.uuid ?? d.item?.uuid ?? "?";
@@ -5560,6 +5675,7 @@ async function onPcSaveUsage(msg) {
   if (d.activity?.type !== "save") return;
   const actor = msg.speakerActor ?? game.actors.get(msg.speaker?.actor);
   if (!actor || actor.type !== "character" || !actor.hasPlayerOwner) return;
+  if (!dungeonSceneOfActor(actor, game.scenes, "onPcSaveUsage")) return; // v1.1.6 (#1)
   if (state.usageSeen.has(msg.id)) return;
   state.usageSeen.add(msg.id);
   const act = await fromUuid(d.activity.uuid).catch(() => null);
@@ -5590,16 +5706,39 @@ async function onPcSaveUsage(msg) {
 
 async function markDefeated(tokenDoc) {
   try {
-    const cbt = game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tokenDoc.id))
-      ?.combatants.find((x) => x.tokenId === tokenDoc.id);
-    const already = (cbt?.defeated ?? true) && !!tokenDoc.actor?.statuses?.has("dead");
-    if (already) return;
+    const combat = game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tokenDoc.id));
+    const cbt = combat?.combatants.find((x) => x.tokenId === tokenDoc.id);
+    // v1.1.6 (#11, decisión del usuario 04/12 17:31): el muerto se oculta (solo el token y su combatiente, no el actor).
+    const hideOn = !!S1("deadTokenHide", true) && inInstance(tokenDoc.parent);
+    const plan = V116.deadNpcPlan({ actorLink: !!tokenDoc.actorLink, hasDead: !!tokenDoc.actor?.statuses?.has("dead"), hidden: !!tokenDoc.hidden,
+      deadHidden: !!tokenDoc.getFlag?.(MOD, "deadHidden"), isPC: isPC(tokenDoc) });
+    const already = (cbt?.defeated ?? true) && (!!tokenDoc.actor?.statuses?.has("dead") || tokenDoc.actorLink) && (!hideOn || !!tokenDoc.getFlag?.(MOD, "deadHidden"));
+    if (already || plan.skip === "PJ") return;
     if (cbt && !cbt.defeated) await cbt.update({ defeated: true });
-    if (tokenDoc.actor && !tokenDoc.actor.statuses?.has("dead")) await tokenDoc.actor.toggleStatusEffect("dead", { active: true, overlay: true });
-    await addEvent({ type: "npc-defeated", npc: tokenDoc.name });
-    await say(tokenDoc.parent, `<p><b>${tokenDoc.name}</b> cae derrotado.</p>`);
+    // El estado va al actor del token (sintético si el token no está vinculado); con un token vinculado no se toca el actor.
+    if (plan.statusOnActor && tokenDoc.actor) await tokenDoc.actor.toggleStatusEffect("dead", { active: true, overlay: true });
+    const first = !tokenDoc.getFlag?.(MOD, "deadHidden");
+    if (first) await addEvent({ type: "npc-defeated", npc: tokenDoc.name, hidden: hideOn, linked: !!tokenDoc.actorLink });
+    if (first) await say(tokenDoc.parent, `<p><b>${tokenDoc.name}</b> cae derrotado.</p>`);
+    if (hideOn && plan.markDead) {
+      // La marca va antes que el cambio de `hidden`: el aviso "retirado por el GM" (removeHiddenCombatant) la mira.
+      await tokenDoc.update({ [`flags.${MOD}.deadHidden`]: true, hidden: true }, { [MOD]: { setup: true, deadHide: true } });
+      if (cbt && !cbt.hidden) await cbt.update({ hidden: true }).catch(() => {});
+    }
   } catch (err) {
     await addEvent({ type: "error", where: "markDefeated", msg: err.message });
+  }
+}
+
+/**
+ * v1.1.6 (#11): toda muerte de un PNJ de un combate del módulo se marca, venga de donde venga el daño (con Midi, el daño de
+ * los PJ lo aplica Midi y la muerte dependía de su ajuste "Mark defeated": log del 04/12, kobolds sin Muerto).
+ */
+async function npcDeathCheck(actor) {
+  if (!actor || actor.type === "character" || (Number(actor.system?.attributes?.hp?.value) || 0) > 0) return;
+  for (const t of tokensOfActor(actor)) {
+    if (isPC(t) || !inInstance(t.parent) || !ourCombat(t.parent?.id)) continue;
+    await markDefeated(t);
   }
 }
 
@@ -5642,6 +5781,7 @@ const isStableActor = (a) => !!a?.getFlag?.(MOD, "stable");
 /** v0.6.0.5: PJ a 0 PG (vivo) → estado Inconsciente; con PG > 0 se quita el que puso el módulo. */
 async function syncUnconscious(actor) {
   if (!game.settings.get(MOD, "autoDeathSaves") || actor?.type !== "character" || !actor.hasPlayerOwner) return;
+  if (!dungeonSceneOfActor(actor, game.scenes, "syncUnconscious")) return; // v1.1.6 (#1): solo dentro de una mazmorra
   const hp = actor.system?.attributes?.hp?.value;
   if (hp === null || hp === undefined) return;
   const has = !!actor.statuses?.has?.("unconscious");
@@ -5731,7 +5871,7 @@ async function onPcDamaged(actor, before, after, raw, crit) {
 /* ======================= Hooks ======================= */
 
 function tokensOfActor(actor) {
-  if (actor.isToken && actor.token) return actor.token.parent?.getFlag(MOD, "watch") ? [actor.token] : [];
+  if (actor.isToken && actor.token) return inDungeon(actor.token.parent) ? [actor.token] : [];
   // v0.6.0: mientras el PJ está en una instancia, sus tokens de otras escenas no cuentan.
   const inst = ext.instanceSceneOf?.(actor.id);
   if (inst) return inst.tokens.filter((t) => t.actorLink && t.actorId === actor.id);
@@ -5780,6 +5920,11 @@ function pcHpSnapshot(actors) {
 }
 
 function registerHooks() {
+  // v1.1.6 (#16): si se borra la escena que mira el ejecutor (la instancia de una partida terminada), abre otra.
+  Hooks.on("deleteScene", () => { if (state.executor) setTimeout(() => ensureExecutorView("escena borrada").catch(() => {}), 500); });
+  Hooks.on("updateScene", (sc, changes) => {
+    if (state.executor && foundry.utils.getProperty(changes, `flags.${MOD}.watch`) === true) ensureExecutorView("partida en marcha").catch(() => {});
+  });
   Hooks.on("preUpdateToken", (doc, changes, options) => {
     // v1.0.0: además del bloqueo fuera de turno, el límite de movimiento del turno (combat/index.mjs).
     const out = movementBlock(doc, changes) ? null : combatApi?.movementCheck?.(doc, changes, options) ?? null;
@@ -5791,11 +5936,21 @@ function registerHooks() {
     return false;
   });
   Hooks.on("deleteToken", (doc) => state.lastPos.delete(doc.id));
+  // v1.1.6 (#12): el GM borra un combate del módulo (antes solo quedaba xp-dialog-closed).
+  Hooks.on("deleteCombat", (combat, options, userId) => {
+    if (!state.executor || !combat?.getFlag?.(MOD, "encounter") || state.closingCombats?.has?.(combat.id)) return;
+    const scene = sceneOfCombat(combat);
+    const left = combat.combatants.map((c) => scene?.tokens.get(c.tokenId)).filter((t) => t && !isPC(t) && isAlive(t)).map((t) => t.name);
+    addEvent({ type: "combat-deleted", combat: combat.id, by: game.users.get(userId)?.name ?? null, round: combat.round, hostilesLeft: left });
+  });
   Hooks.on("updateCombat", (combat, changes) => {
     if (!state.executor) return;
     checkAiWatchdogs("updateCombat");
     if (!("turn" in changes || "round" in changes)) return;
-    driveTurn(combat, "updateCombat");
+    // v1.1.6 (#12): red de seguridad: en cada cambio de turno se comprueba el final (un combate sin hostiles que puedan
+    // seguir no se queda abierto aunque falle la comprobación al morir o huir).
+    checkCombatEnd(combat, "turno").then((r) => { if (!r) driveTurn(combat, "updateCombat"); }).catch(() => driveTurn(combat, "updateCombat"));
+    return;
   });
   Hooks.on("combatStart", (combat) => { if (state.executor) driveTurn(combat, "combatStart"); });
   Hooks.on("updateCombatant", (cbt, changes) => {
@@ -5836,7 +5991,7 @@ function registerHooks() {
       if (state.executor && before && isPC(doc) && userId !== game.user.id) oaAgainstPc(doc, before, options).catch((err) => addEvent({ type: "error", where: "oaAgainstPc", msg: err.message }));
       rememberPos(doc.id, changes.x ?? prev.x, changes.y ?? prev.y);
     }
-    if (state.executor && doc.parent?.getFlag(MOD, "watch")) {
+    if (state.executor && inDungeon(doc.parent)) {
       const used = !isSetup(options) && hasAny(changes, TOKEN_KEYS) && !state.setupInProgress;
       addEvent({ type: "token-update", doc: doc.name, user: game.users.get(userId)?.name, keys: Object.keys(changes),
         changesXY: "x" in changes || "y" in changes ? [changes.x ?? null, changes.y ?? null] : null, docXY: [doc.x, doc.y], used });
@@ -5847,6 +6002,7 @@ function registerHooks() {
       for (const c of game.combats) {
         if (!c.getFlag(MOD, "encounter")) continue;
         const cbt = c.combatants.find((x) => x.tokenId === doc.id);
+        if (changes.hidden && cbt && (options?.[MOD]?.deadHide || doc.getFlag(MOD, "deadHidden"))) continue; // v1.1.6 (#11): oculto por morir
         if (changes.hidden && cbt) removeHiddenCombatant(c, cbt, doc);
         else if (!changes.hidden && (c.getFlag(MOD, "gmRemoved") ?? []).includes(doc.id)) {
           addEvent({ type: "gm-hide", npc: doc.name, hidden: false, combat: c.id, action: "mostrado: entrará si un PJ lo ve" });
@@ -5898,7 +6054,9 @@ function registerHooks() {
     if (foundry.utils.hasProperty(changes, "system.attributes.hp")) {
       // v1.1.0: PG perdidos por un hostil (para la concentración y para que vuelva al combate si huyó).
       try { npcHpLoss(actor).catch((err) => addEvent({ type: "error", where: "npcHpLoss", msg: err.message })); } catch (err) { /* nada */ }
-      checkEndForActor(actor, "pg");
+      // v1.1.6 (#11, #12): primero se marca la muerte (y se oculta), después se comprueba el final del combate.
+      npcDeathCheck(actor).catch((err) => addEvent({ type: "error", where: "npcDeathCheck", msg: err.message }))
+        .finally(() => checkEndForActor(actor, "pg"));
       // v0.6.0.3: curado por encima de 0 PG → deja de estar estable.
       if ((Number(actor.system?.attributes?.hp?.value) || 0) > 0 && actor.getFlag?.(MOD, "stable")) actor.unsetFlag(MOD, "stable").catch(() => {});
       // v0.6.0.5: 0 PG = Inconsciente (reglas 2024); al recuperar PG se quita.
@@ -5943,7 +6101,7 @@ function registerHooks() {
       const sc0 = game.scenes.get(sp0.scene);
       const t0 = sc0?.tokens.get(sp0.token);
       const d0 = msg.flags?.dnd5e ?? {};
-      if (t0 && sc0.getFlag(MOD, "watch") && isEscondido(t0)) {
+      if (t0 && inDungeon(sc0) && isEscondido(t0)) {
         // v0.6.0.3: cualquier mensaje de un conjuro (uso, tirada de ataque o de daño, también los de salvación como
         // Llama sagrada) termina el Escondido; antes solo se detectaba el mensaje de uso con flags.dnd5e.item.
         const why0 = V113.rollKindOf(msg).type === "attack" ? "ataca" : castsSpell(msg) ? "lanza un conjuro" : null; // v1.1.3 (#11)
@@ -5955,7 +6113,7 @@ function registerHooks() {
     const sp = msg.speaker ?? {};
     const scene = game.scenes.get(sp.scene);
     const t = scene?.tokens.get(sp.token);
-    if (!t || !scene.getFlag(MOD, "watch") || !isInvisible(t)) return;
+    if (!t || !inDungeon(scene) || !isInvisible(t)) return;
     const d = msg.flags?.dnd5e ?? {};
     // v0.4.4: Invisible termina al hacer una tirada de ataque, causar daño o lanzar un conjuro.
     const itemType = messageKind(msg).itemType;
@@ -6008,6 +6166,7 @@ const FUTURE_SETTINGS = []; // v1.1.0: los ataques de oportunidad ya funcionan
 // Inicio de encuentros por eventos: activar la escena, primer PJ en una escena pendiente o arranque del ejecutor.
 function maybeStartEncounters(scene, reason) {
   if (!state.executor || !scene || !game.settings.get(MOD, "autoStartEncounters")) return;
+  if (!inInstance(scene, "maybeStartEncounters")) return; // v1.1.6 (#1): activar una plantilla u otra escena ya no la puebla
   if (!encounterRegions(scene).length) return;
   const f = scene.getFlag(MOD, "encounters");
   if (f?.startedAt) return;
@@ -6049,196 +6208,12 @@ function renderHud() {
   }
 }
 
-/* ======================= Escena de prueba PoC 2 (lote B, sin cambios) ======================= */
-
-const SCENE_NAME = "PoC Visión";
-const cell = (col, row) => ({ x: col * 100, y: row * 100 });
-const NAMES = { pj1: "PoC PJ1", pj2: "PoC PJ2", h1: "PoC H1", h2: "PoC H2", h3: "PoC H3" };
-
-const WALLS = [
-  [100, 500, 900, 500], [100, 700, 900, 700], [100, 500, 100, 700],
-  [900, 200, 1500, 200], [900, 1000, 1500, 1000], [900, 200, 900, 500], [900, 700, 900, 1000],
-  [1200, 200, 1200, 650],
-  [1500, 200, 1500, 500], [1500, 700, 1500, 1000],
-  [1500, 200, 2900, 200], [1500, 1000, 2900, 1000], [2900, 200, 2900, 1000]
-];
-const DOOR = [900, 500, 900, 700];
-const LIGHTS = [{ x: 500, y: 600 }, { x: 1050, y: 850 }, { x: 1350, y: 300 }];
+/* v1.1.6 (#2): las escenas de prueba de las PoC (PoC Visión, PoC NPC, PoC Encuentros) y sus preparaciones se retiraron. */
 
 function requireExecutor() {
   if (!state.executor) throw new Error("Ejecuta esto en la consola de la cuenta ejecutora (GM-Servidor).");
 }
 
-function testScene() {
-  const s = game.scenes.find((x) => x.getFlag(MOD, "watch") && x.getFlag(MOD, "testScene")) ?? game.scenes.getName(SCENE_NAME);
-  if (!s) throw new Error(`No existe la escena "${SCENE_NAME}". Ejecuta poc.buildScene("NombreJugador").`);
-  return s;
-}
-
-async function ensureActor(name, type, extra = {}) {
-  let a = game.actors.getName(name);
-  if (!a) a = await Actor.implementation.create({ name, type, ...extra });
-  return a;
-}
-
-async function buildScene(playerName) {
-  requireExecutor();
-  const player = playerName ? game.users.getName(playerName) : game.users.find((u) => !u.isGM);
-  if (!player) throw new Error("No encuentro al jugador. Uso: poc.buildScene(\"NombreJugador\")");
-  const OWNER = CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER;
-  const hpPC = { system: { attributes: { hp: { value: 10, max: 10 } } } };
-  const hpNPC = { system: { attributes: { hp: { value: 7, max: 7 } } } };
-  const pj1 = await ensureActor(NAMES.pj1, "character", { ...hpPC, ownership: { [player.id]: OWNER } });
-  const pj2 = await ensureActor(NAMES.pj2, "character", { ...hpPC, ownership: { [player.id]: OWNER } });
-  const hs = [await ensureActor(NAMES.h1, "npc", hpNPC), await ensureActor(NAMES.h2, "npc", hpNPC), await ensureActor(NAMES.h3, "npc", hpNPC)];
-  const old = game.scenes.getName(SCENE_NAME);
-  if (old) await old.delete();
-  const scene = await Scene.implementation.create({
-    name: SCENE_NAME, width: 3000, height: 1200, padding: 0, backgroundColor: "#1b1b1b",
-    grid: { size: 100, distance: 5, units: "ft", type: CONST.GRID_TYPES.SQUARE },
-    tokenVision: true, environment: { darknessLevel: 1, globalLight: { enabled: false } },
-    flags: { [MOD]: { watch: true, testScene: true } }
-  });
-  const setupOpt = { [MOD]: { setup: true } };
-  await scene.createEmbeddedDocuments("Wall", [...WALLS.map((c) => ({ c })), { c: DOOR, door: C().DOOR.DOOR, ds: C().DOOR_STATE.CLOSED }], setupOpt);
-  await scene.createEmbeddedDocuments("AmbientLight", LIGHTS.map((l) => ({ ...l, walls: true, config: { dim: 25, bright: 10 } })), setupOpt);
-  const K = C();
-  const mk = async (actor, col, row, extra) => (await actor.getTokenDocument({ ...cell(col, row), ...extra })).toObject();
-  const pcSight = (range) => ({ sight: { enabled: true, range }, disposition: K.FRIENDLY, actorLink: true });
-  const tokens = [
-    await mk(pj1, 1, 5, pcSight(0)), await mk(pj2, 1, 6, pcSight(60)),
-    await mk(hs[0], 10, 5, { disposition: K.HOSTILE }), await mk(hs[1], 13, 3, { disposition: K.HOSTILE }), await mk(hs[2], 27, 5, { disposition: K.HOSTILE })
-  ];
-  await scene.createEmbeddedDocuments("Token", tokens, setupOpt);
-  await addEvent({ type: "build", scene: scene.id, player: player.name });
-  ui.notifications.info(`${MOD}: escena "${SCENE_NAME}" creada. Actívala para el jugador y lanza poc.setup("V1").`);
-  return scene;
-}
-
-const SETUPS = {
-  V1:  { door: true,  pj1: [1, 6],  pj2: [1, 5], h1: [11, 8], h2: null, h3: null },
-  V2:  { door: true,  pj1: [8, 6],  pj2: [1, 6], h1: null, h2: [13, 3], h3: null },
-  V3:  { door: false, pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null },
-  V4:  { door: true,  pj1: [4, 5],  pj2: [1, 6], h1: [11, 8], h2: null, h3: null },
-  V5:  { door: true,  pj1: [1, 5],  pj2: [13, 5], h1: null, h2: null, h3: [27, 5] },
-  V6:  { door: true,  pj1: [14, 5], pj2: [1, 6], h1: null, h2: null, h3: [17, 5] },
-  V7:  { door: false, pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null },
-  V8:  { door: false, pj1: [7, 5],  pj2: [7, 6], h1: [10, 5], h2: null, h3: null },
-  V8b: { door: true,  pj1: [7, 5],  pj2: [7, 6], h1: [10, 9], h2: null, h3: null },
-  V9:  { door: false, pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null },
-  V10: { door: false, pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null, hidden: ["h1"] },
-  V11: { door: true,  pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null, invisible: ["h1"] },
-  V12: { door: true,  pj1: [7, 5],  pj2: [1, 6], h1: [10, 5], h2: null, h3: null, invisible: ["h1"] }
-};
-
-async function setup(id) {
-  requireExecutor();
-  const cfg = SETUPS[id];
-  if (!cfg) throw new Error(`Prueba desconocida. Opciones: ${Object.keys(SETUPS).join(", ")}`);
-  const scene = testScene();
-  const opt = { [MOD]: { setup: true }, animate: false };
-  state.setupInProgress = true;
-  try {
-    return await doSetup(id, cfg, scene, opt, NAMES, (key) => cell(key === "h1" ? 2 : key === "h2" ? 3 : 4, 11), (key) => ({ sight: { enabled: true, range: key === "pj2" ? 60 : 0 } }));
-  } finally {
-    state.setupInProgress = false;
-  }
-}
-
-// Preparación común (PoC 2 y PoC 3). parkFn: dónde se aparcan los hostiles que no participan.
-async function doSetup(id, cfg, scene, opt, names, parkFn, pcExtra = () => ({}), hpFn = null) {
-  // v0.4.2: Foundry añade `parent` al objeto de opciones de cada operación; reutilizarlo para un Actor fallaba
-  // ("Actor is not a valid embedded Document within the Scene"). Opciones nuevas en cada llamada.
-  const O = () => ({ [MOD]: { setup: true }, animate: false });
-  const combats = game.combats.filter((c) => (c.scene?.id ?? c._source?.scene) === scene.id);
-  for (const c of combats) await c.delete();
-  if (scene.getFlag(MOD, "xpPool")) await scene.unsetFlag(MOD, "xpPool");
-  const door = scene.walls.find((w) => w.door !== C().DOOR.NONE);
-  if (door) await door.update({ ds: cfg.door ? C().DOOR_STATE.OPEN : C().DOOR_STATE.CLOSED }, O());
-  // v0.5.1: muros temporales de la prueba (p. ej. medio hueco de puerta para apretarse).
-  const oldWalls = scene.walls.filter((w) => w.getFlag?.(MOD, "testWall")).map((w) => w.id);
-  if (oldWalls.length) await scene.deleteEmbeddedDocuments("Wall", oldWalls, O());
-  if (cfg.extraWalls?.length) await scene.createEmbeddedDocuments("Wall", cfg.extraWalls.map((c) => ({ c, flags: { [MOD]: { testWall: true } } })), O());
-  const updates = [];
-  const moves = [];
-  for (const [key, name] of Object.entries(names)) {
-    const t = scene.tokens.find((x) => x.name === name);
-    if (!t) continue;
-    const pos = cfg[key];
-    const u = { _id: t.id, hidden: (cfg.hidden ?? []).includes(key), light: { dim: 0, bright: 0 }, [`flags.${MOD}.revealed`]: false };
-    if (key.startsWith("pj")) {
-      Object.assign(u, pcExtra(key));
-      if (senseRange(t, INVIS_MODES) > 0) {
-        try {
-          await t.update(Object.fromEntries(INVIS_MODES.map((m) => [`detectionModes.${m}`, { enabled: false, range: 0 }])), O());
-        } catch (err) {
-          console.warn(`${MOD} | no pude quitar los modos de detección de ${t.name}; quítalos a mano`, err);
-        }
-      }
-    }
-    if (t.actor) {
-      const inv = (cfg.invisible ?? []).includes(key);
-      if (isInvisible(t) !== inv) await t.actor.toggleStatusEffect("invisible", { active: inv });
-      if (t.actor.statuses?.has("dead")) await t.actor.toggleStatusEffect("dead", { active: false });
-      if (hpFn) {
-        const hp = hpFn(key, cfg);
-        if (hp !== null) await t.actor.update({ "system.attributes.hp.value": hp, "system.attributes.death.success": 0, "system.attributes.death.failure": 0 }, O());
-      }
-    }
-    const hostileKey = key.startsWith("h") || key.startsWith("g");
-    const dest = pos ? cell(...pos) : hostileKey ? parkFn(key) : null;
-    if (dest) moves.push({ name, ...dest });
-    u[`flags.${MOD}.ignore`] = hostileKey && !pos;
-    // v0.5.1: apretándose, Escondido (Sigilo) y bonificadores de Sigilo / Percepción pasiva de la prueba.
-    u[`flags.${MOD}.squeezing`] = (cfg.squeeze ?? []).includes(key) ? { ox: 0, oy: 0, s: 1 } : false;
-    const hideTotal = cfg.hiding?.[key] ?? null;
-    u[`flags.${MOD}.stealth`] = hideTotal ? { total: hideTotal, at: Date.now() } : null;
-    if (t.actor) {
-      if (isEscondido(t) !== !!hideTotal) await t.actor.toggleStatusEffect("hiding", { active: !!hideTotal }).catch((err) => console.warn(`${MOD} | hiding`, err));
-      const skillUp = {};
-      if (key.startsWith("pj") && (t.actor.system?.skills?.ste?.bonuses?.check ?? "") !== (cfg.stealthBonus?.[key] ?? "")) skillUp["system.skills.ste.bonuses.check"] = cfg.stealthBonus?.[key] ?? "";
-      if (hostileKey && (t.actor.system?.skills?.prc?.bonuses?.passive ?? "") !== (cfg.passiveBonus?.[key] ?? "")) skillUp["system.skills.prc.bonuses.passive"] = cfg.passiveBonus?.[key] ?? "";
-      if (Object.keys(skillUp).length) await t.actor.update(skillUp, O());
-    }
-    u[`flags.${MOD}.turnsTaken`] = 0;
-    // v0.5.0: estados de combate, fuentes, región de prueba y marcas de la PoC 5.
-    const inRegion = (cfg.region ?? []).includes(key) && !!pos;
-    u[`flags.${MOD}.encounter`] = inRegion ? TEST_REGION : null;
-    u[`flags.${MOD}.selected`] = inRegion;
-    u[`flags.${MOD}.heard`] = false;
-    u[`flags.${MOD}.gmRemoved`] = false;
-    const want = (cfg.conditions?.[key] ?? []).map((c) => (Array.isArray(c) ? c : [c, null]));
-    const srcOf = (st) => { const k = want.find(([s]) => s === st)?.[1]; return k ? scene.tokens.find((x) => x.name === names[k])?.id ?? null : null; };
-    u[`flags.${MOD}.source`] = { frightened: srcOf("frightened"), grappled: srcOf("grappled") };
-    if (t.actor) {
-      for (const st of COMBAT_STATUSES) {
-        const on = want.some(([s]) => s === st);
-        if (!!t.actor.statuses?.has?.(st) !== on) await t.actor.toggleStatusEffect(st, { active: on }).catch((err) => console.warn(`${MOD} | estado ${st}`, err));
-      }
-    }
-    updates.push(u);
-  }
-  state.lastSeen.clear();
-  state.forceMoveFail = 0;
-  state.stealthMoved.clear();
-  state.stealthChecked.clear();
-  await scene.updateEmbeddedDocuments("Token", updates, O());
-  // v0.4.3: colocar con teletransporte y comprobar la posición real.
-  const placed = [];
-  for (const m of moves) {
-    const t = scene.tokens.find((x) => x.name === m.name);
-    if (!t) continue;
-    const r = await teleport(t, m.x, m.y);
-    placed.push(`${m.name}: ${r.via}${r.ok ? "" : ` ¡FALLO! está en ${r.at.join(",")}`}`);
-  }
-  const bad = placed.filter((p) => p.includes("FALLO"));
-  if (bad.length) ui.notifications.error(`${MOD}: no pude colocar ${bad.join("; ")}. No sigas con esta prueba.`, { permanent: true });
-  const base = computeSightings(scene).pairs.map(({ dir, pc, h, seen, reason }) => `${dir === "npc" ? `${h}→${pc}` : `${pc}→${h}`}: ${seen ? "VE" : reason}`);
-  await addEvent({ type: "setup", test: id, scene: scene.name, version: VERSION, placed, placeOk: !bad.length, baseline: base });
-  console.log(`${MOD} | setup ${id} hecho. Línea base:`, base);
-  ui.notifications.info(`${MOD}: ${id} preparada.`);
-  return base;
-}
 
 const srcXY = (t) => [t._source?.x ?? t.x, t._source?.y ?? t.y];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -6282,373 +6257,16 @@ async function teleport(t, x, y) {
   }
 }
 
-async function place(name, col, row) {
-  const scene = testScene();
-  const t = scene.tokens.find((x) => x.name === name);
-  if (!t) throw new Error(`No hay token "${name}" en la escena.`);
-  const { x, y } = cell(col, row);
-  const prev = state.setupInProgress;
-  state.setupInProgress = true;
-  try { return await teleport(t, x, y); } finally { state.setupInProgress = prev; }
-}
-
-async function torch(name, dimFt = 20) {
-  const t = testScene().tokens.find((x) => x.name === name);
-  if (!t) throw new Error(`No hay token "${name}".`);
-  return t.update({ light: { dim: dimFt, bright: Math.round(dimFt / 2) } });
-}
-
 function findTokenAnywhere(name) {
   for (const s of watchedScenes()) { const t = s.tokens.find((x) => x.name === name); if (t) return t; }
   return null;
 }
 
-async function setInvisible(name, on = true) {
-  const t = findTokenAnywhere(name);
-  if (!t?.actor) throw new Error(`No hay token "${name}".`);
-  // v0.4.5: preparación de prueba; no debe disparar un combate por visión (F4 creó dos combates).
-  const prev = state.setupInProgress;
-  state.setupInProgress = true;
-  try {
-    await t.actor.toggleStatusEffect("invisible", { active: on });
-    if (!on) await t.unsetFlag(MOD, "revealed").catch(() => {});
-    return `${name}: invisible ${on ? "sí" : "no"}`;
-  } finally { state.setupInProgress = prev; }
-}
-
-// v0.5.0: pone o quita un estado de combate (sin disparar visión). source: nombre del token fuente (asustado, agarrado).
-async function setCondition(name, status, on = true, source = null) {
-  const t = findTokenAnywhere(name);
-  if (!t?.actor) throw new Error(`No hay token "${name}".`);
-  if (!COMBAT_STATUSES.includes(status) && status !== "invisible") throw new Error(`Estado desconocido. Opciones: ${COMBAT_STATUSES.join(", ")}`);
-  const prev = state.setupInProgress;
-  state.setupInProgress = true;
-  try {
-    await t.actor.toggleStatusEffect(status, { active: on });
-    if (status === "frightened" || status === "grappled") {
-      const src = source ? t.parent.tokens.find((x) => x.name === source) : null;
-      if (source && !src) throw new Error(`No hay token "${source}" en la escena.`);
-      await t.update({ [`flags.${MOD}.source.${status}`]: on ? src?.id ?? null : null }, { [MOD]: { setup: true } });
-    }
-    await addEvent({ type: "test-condition", token: name, status, on, source });
-    return `${name}: ${STATUS_ES[status] ?? status} ${on ? "sí" : "no"}${source ? ` (fuente: ${source})` : ""}`;
-  } finally { state.setupInProgress = prev; }
-}
-
-// v0.5.0: añade conjuros de salvación del SRD 2024 al PJ de prueba (por nombre original) y espacios de nivel 1.
-async function giveSpells(actorName = "PoC3 PJ1", names = ["Sacred Flame", "Thunderwave"]) {
-  requireExecutor();
-  const actor = game.actors.getName(actorName);
-  if (!actor) throw new Error(`No hay actor "${actorName}".`);
-  const pack = game.packs.get("dnd5e.spells24") ?? game.packs.get("dnd5e.spells");
-  if (!pack) throw new Error("No encuentro el compendio de conjuros de dnd5e.");
-  const idx = await pack.getIndex({ fields: ["system.level"] });
-  const out = [];
-  for (const n of names) {
-    const e = idx.find((x) => String(x.originalName ?? x.flags?.babele?.originalName ?? x.name).toLowerCase() === n.toLowerCase() || x.name.toLowerCase() === n.toLowerCase());
-    if (!e) { out.push(`${n}: no está en ${pack.collection}`); continue; }
-    if (actor.items.some((i) => i.getFlag?.(MOD, "spell") === e._id || i.name === e.name)) { out.push(`${e.name}: ya lo tiene`); continue; }
-    const doc = await pack.getDocument(e._id);
-    const data = doc.toObject();
-    foundry.utils.setProperty(data, `flags.${MOD}.spell`, e._id);
-    foundry.utils.setProperty(data, "system.prepared", 1);
-    await actor.createEmbeddedDocuments("Item", [data]);
-    out.push(`${e.name} (${n}, nivel ${e.system?.level ?? "?"}): añadido`);
-  }
-  await actor.update({ "system.spells.spell1.override": 4, "system.spells.spell1.value": 4, "system.attributes.spellcasting": "wis" });
-  return out;
-}
-
-async function setSense(name, id = "seeInvisibility", range = 30) {
-  const t = findTokenAnywhere(name);
-  if (!t) throw new Error(`No hay token "${name}".`);
-  return t.update({ [`detectionModes.${id}`]: { enabled: range > 0, range } });
-}
-
-async function nextTurn(sceneName) {
-  const scene = sceneName ? game.scenes.getName(sceneName) : canvas.scene;
-  const c = scene && ourCombat(scene.id);
-  if (!c?.started) throw new Error("No hay combate empezado en esa escena.");
-  await c.nextTurn();
-  return `Turno de ${c.combatant?.name}`;
-}
-
-async function setDoor(open = true) {
-  const door = testScene().walls.find((w) => w.door !== C().DOOR.NONE);
-  return door?.update({ ds: open ? C().DOOR_STATE.OPEN : C().DOOR_STATE.CLOSED });
-}
-
-/* ======================= Escena de prueba PoC 3 ("PoC NPC") ======================= */
-
-const NPC_SCENE = "PoC NPC";
-const N_NAMES = { pj1: "PoC3 PJ1", pj2: "PoC3 PJ2", h1: "PoC3 Esqueleto A", h2: "PoC3 Esqueleto B", g1: "PoC3 Grande" };
-const BIG_ACTOR = "PoC3 Grande";
-
-// Cuadrícula 100 px = 5 ft, 30 × 14 casillas. Interior: columnas 1–28, filas 1–12.
-// Sala A (cols 1–9) | tabique en x=1000 con ventana (filas 3–4) y puerta (filas 6–7) | Sala B (cols 10–28).
-// Sala B: reja en x=1600 (entre cols 15 y 16), filas 6–12; abierta por arriba (filas 1–5).
-const N_WALLS = [
-  [100, 100, 2900, 100], [100, 1300, 2900, 1300], [100, 100, 100, 1300], [2900, 100, 2900, 1300],
-  [1000, 100, 1000, 300], [1000, 500, 1000, 600], [1000, 800, 1000, 1300]
-];
-const N_WINDOW = [1000, 300, 1000, 500];   // ve a través, no se pasa
-const N_DOOR = [1000, 600, 1000, 800];
-const N_BARS = [1600, 600, 1600, 1300];    // reja: ve a través, no se pasa
-
-function npcScene() {
-  const s = game.scenes.find((x) => x.getFlag(MOD, "npcTestScene")) ?? game.scenes.getName(NPC_SCENE);
-  if (!s) throw new Error(`No existe la escena "${NPC_SCENE}". Ejecuta npc.buildScene("NombreJugador").`);
-  return s;
-}
-
-const weaponData = (name, die = 6) => ({
-  name, type: "weapon",
-  system: {
-    type: { value: "simpleM", baseItem: "" },
-    damage: { base: { number: 1, denomination: die, types: ["slashing"] } },
-    range: { reach: 5, units: "ft" },
-    properties: [], equipped: true, proficient: 1, quantity: 1
-  }
-});
-
-async function buildNpcScene(playerName) {
-  requireExecutor();
-  const player = playerName ? game.users.getName(playerName) : game.users.find((u) => !u.isGM);
-  if (!player) throw new Error("No encuentro al jugador. Uso: npc.buildScene(\"NombreJugador\")");
-  const OWNER = CONST.DOCUMENT_OWNERSHIP_LEVELS.OWNER;
-  const pcData = (ac) => ({
-    ownership: { [player.id]: OWNER },
-    system: { abilities: { str: { value: 14 }, dex: { value: 12 } }, attributes: { hp: { value: 20, max: 20 }, ac: { calc: "flat", flat: ac }, movement: { walk: 30 } } }
-  });
-  const npcData = {
-    system: {
-      abilities: { str: { value: 14 }, dex: { value: 12 }, con: { value: 12 } },
-      attributes: { hp: { value: 13, max: 13 }, ac: { calc: "flat", flat: 13 }, movement: { walk: 30, units: "ft" }, senses: { ranges: { darkvision: 60 } } },
-      details: { cr: 0.25 }
-    }
-  };
-  const pj1 = await ensureActor(N_NAMES.pj1, "character", pcData(12));
-  const pj2 = await ensureActor(N_NAMES.pj2, "character", pcData(14));
-  const h = await ensureActor("PoC3 Esqueleto", "npc", npcData);
-  for (const [a, w] of [[pj1, "Espada PoC"], [pj2, "Espada PoC"], [h, "Cimitarra PoC"]]) {
-    if (!a.items.getName(w)) await a.createEmbeddedDocuments("Item", [weaponData(w)]);
-  }
-  const old = game.scenes.getName(NPC_SCENE);
-  if (old) await old.delete();
-  const K = C();
-  const scene = await Scene.implementation.create({
-    name: NPC_SCENE, width: 3000, height: 1400, padding: 0, backgroundColor: "#2a2a2a",
-    grid: { size: 100, distance: 5, units: "ft", type: CONST.GRID_TYPES.SQUARE, diagonals: K.DIAG.EQUIDISTANT },
-    tokenVision: true,
-    environment: { darknessLevel: 0, globalLight: { enabled: true } },
-    flags: { [MOD]: { watch: true, npcTestScene: true } }
-  });
-  const setupOpt = { [MOD]: { setup: true } };
-  const NONE = K.SENSE.NONE;
-  await scene.createEmbeddedDocuments("Wall", [
-    ...N_WALLS.map((c) => ({ c })),
-    { c: N_WINDOW, sight: NONE, light: NONE, sound: NONE },
-    { c: N_BARS, sight: NONE, light: NONE, sound: NONE },
-    { c: N_DOOR, door: K.DOOR.DOOR, ds: K.DOOR_STATE.OPEN }
-  ], setupOpt);
-  const mk = async (actor, col, row, extra) => (await actor.getTokenDocument({ ...cell(col, row), ...extra })).toObject();
-  const pcTok = { sight: { enabled: true, range: 0 }, disposition: K.FRIENDLY, actorLink: true };
-  const tokens = [
-    await mk(pj1, 5, 6, pcTok), await mk(pj2, 2, 11, pcTok),
-    { ...(await mk(h, 11, 7, { disposition: K.HOSTILE, actorLink: false })), name: N_NAMES.h1 },
-    { ...(await mk(h, 17, 7, { disposition: K.HOSTILE, actorLink: false })), name: N_NAMES.h2 }
-  ];
-  await scene.createEmbeddedDocuments("Token", tokens, setupOpt);
-  await ensureBigToken(scene);
-  await addEvent({ type: "build", scene: scene.id, test: "PoC3", player: player.name });
-  ui.notifications.info(`${MOD}: escena "${NPC_SCENE}" creada. Actívala para el jugador y lanza npc.setup("N1").`);
-  return scene;
-}
-
-// Posiciones (columna, fila). order: iniciativa forzada en npc.start (mayor = antes).
-const N_SETUPS = {
-  N1:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: null, order: ["h1", "pj1", "pj2"] },
-  N2:  { door: true,  pj1: [14, 7], pj2: [2, 11], h1: null, h2: [17, 7], order: ["h2", "pj1", "pj2"] },
-  N3:  { door: false, pj1: [8, 3],  pj2: [2, 11], h1: [11, 4], h2: null, order: ["h1", "pj1", "pj2"] },
-  N3b: { door: true,  pj1: [8, 3],  pj2: [2, 11], h1: [11, 4], h2: null, order: ["h1", "pj1", "pj2"] },
-  N4:  { door: true,  pj1: [2, 6],  pj2: [2, 11], h1: [14, 7], h2: null, order: ["h1", "pj1", "pj2"] },
-  N5:  { door: true,  pj1: [8, 6],  pj2: [5, 7],  h1: [11, 6], h2: null, order: ["h1", "pj1", "pj2"], hp: { pj1: 0 } },
-  N5b: { door: true,  pj1: [8, 6],  pj2: [2, 11], h1: [11, 6], h2: null, order: ["h1", "pj1", "pj2"], hp: { pj1: 0, pj2: 0 } },
-  N6:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: [12, 7], order: ["h1", "h2", "pj1", "pj2"] },
-  N8:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: [12, 7], order: ["pj1", "pj2", "h1", "h2"] },
-  N10: { door: false, pj1: [2, 6],  pj2: [2, 11], h1: [11, 7], h2: null, invisible: ["h1"] },
-  N11: { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"] },
-  // v0.5.0 (PoC 5). conditions: { clave: ["estado", ["estado", "clave de la fuente"]] }. region: hostiles que comparten
-  // la región de prueba "PoC-Sala-B" (elegidos), para que los no vistos entren al combate por el ruido.
-  C1:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: null, order: ["h1", "pj1", "pj2"], conditions: { pj1: ["prone"] } },
-  C2:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: null, order: ["h1", "pj1", "pj2"], conditions: { h1: ["prone"] } },
-  C3:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["h1", "pj1", "pj2"], conditions: { h1: ["poisoned"] } },
-  C4:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["h1", "pj1", "pj2"], conditions: { pj1: ["paralyzed"] } },
-  C5:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: null, order: ["h1", "pj1", "pj2"], conditions: { h1: [["frightened", "pj1"]] } },
-  C6:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"], conditions: { h1: ["restrained"] } },
-  C7:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"], conditions: { h1: ["unconscious"] } },
-  C8:  { door: true,  pj1: [5, 7],  pj2: [8, 7],  h1: [11, 6], h2: null, order: ["h1", "pj1", "pj2"], conditions: { pj1: ["prone"] } },
-  S1:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"] },
-  S3:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"], conditions: { h1: ["paralyzed"] } },
-  H1:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [11, 7], h2: [12, 7], order: ["h1", "h2", "pj1", "pj2"] },
-  R1:  { door: true,  pj1: [8, 3],  pj2: [2, 11], h1: [11, 4], h2: [10, 1], region: ["h1", "h2"] },
-  M1:  { door: true,  pj1: [2, 6],  pj2: [2, 11], h1: [14, 7], h2: null, order: ["h1", "pj1", "pj2"], hp: { pj2: 0 } },
-  // v0.5.1 – criatura grande (PoC3 Grande, 2×2; posición = casilla superior izquierda) y apretarse.
-  G1:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: null, h2: null, g1: [12, 6], order: ["g1", "pj1", "pj2"] },
-  G2:  { door: true,  pj1: [14, 8], pj2: [2, 11], h1: null, h2: null, g1: [17, 8], order: ["g1", "pj1", "pj2"] },
-  G3:  { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: null, h2: null, g1: [12, 6], order: ["g1", "pj1", "pj2"], extraWalls: [[1000, 700, 1000, 800]] },
-  G4:  { door: true,  pj1: [8, 6],  pj2: [2, 11], h1: null, h2: null, g1: [9, 6], order: ["pj1", "pj2", "g1"], extraWalls: [[1000, 700, 1000, 800]], squeeze: ["g1"] },
-  // v0.5.1 – Sigilo. stealthBonus: bonificador temporal a Sigilo; hiding: PJ ya Escondido con ese total;
-  // passiveBonus: bonificador temporal a la Percepción pasiva del hostil.
-  E1:  { door: false, pj1: [5, 6],  pj2: [2, 11], h1: [14, 7], h2: null, stealthBonus: { pj1: "+20" } },
-  E1b: { door: true,  pj1: [5, 6],  pj2: [2, 11], h1: [14, 7], h2: null, stealthBonus: { pj1: "+20" } },
-  E1c: { door: false, pj1: [5, 6],  pj2: [2, 11], h1: [14, 7], h2: null, stealthBonus: { pj1: "-20" } },
-  E2:  { door: false, pj1: [5, 6],  pj2: [2, 11], h1: [14, 7], h2: null, hiding: { pj1: 25 }, hp: { pj2: 0 } },
-  E3:  { door: false, pj1: [5, 6],  pj2: [2, 11], h1: [14, 7], h2: null, hiding: { pj1: 25 }, hp: { pj2: 0 }, passiveBonus: { h1: "+40" } },
-  E4:  { door: true,  pj1: [9, 7],  pj2: [2, 11], h1: [10, 7], h2: null, order: ["pj1", "pj2", "h1"], hiding: { pj1: 25 } },
-  E5:  { door: true,  pj1: [2, 2],  pj2: [2, 11], h1: [14, 7], h2: null, hiding: { pj1: 25 }, hp: { pj2: 0 } }
-};
-const TEST_REGION = "PoC-Sala-B";
-
-async function setupNpc(id) {
-  requireExecutor();
-  const cfg = N_SETUPS[id];
-  if (!cfg) throw new Error(`Prueba desconocida. Opciones: ${Object.keys(N_SETUPS).join(", ")}`);
-  const scene = npcScene();
-  // v0.5.1: la criatura grande de prueba se crea sola si la escena es anterior a esta versión.
-  if (!scene.tokens.some((t) => t.name === N_NAMES.g1)) {
-    state.setupInProgress = true;
-    try { await ensureBigToken(scene); } finally { state.setupInProgress = false; }
-  }
-  const missing = Object.values(N_NAMES).filter((n) => !scene.tokens.some((t) => t.name === n));
-  if (missing.length) throw new Error(`La escena "${scene.name}" no tiene los tokens de la PoC 3 (${missing.join(", ")}). Ejecuta npc.buildScene("NombreJugador").`);
-  const opt = { [MOD]: { setup: true }, animate: false };
-  state.setupInProgress = true;
-  state.forceError = false; state.forceHang = false;
-  try {
-    const parked = { h1: cell(26, 12), h2: cell(27, 12), g1: cell(23, 10) };
-    const hpFn = (key) => {
-      if (cfg.hp && key in cfg.hp) return cfg.hp[key];
-      return key.startsWith("pj") ? 20 : key === "g1" ? 30 : 13;
-    };
-    return await doSetup(id, cfg, scene, opt, N_NAMES, (k) => parked[k], () => ({ sight: { enabled: true, range: 0 } }), hpFn);
-  } finally {
-    state.setupInProgress = false;
-  }
-}
-
-// v0.5.1: actor "PoC3 Grande" (Grande, 2×2 casillas, 30 PG, CA 13, Cimitarra PoC) y su token sin vincular, aparcado.
-async function ensureBigToken(scene) {
-  const K = C();
-  const big = await ensureActor(BIG_ACTOR, "npc", {
-    system: {
-      abilities: { str: { value: 16 }, dex: { value: 10 }, con: { value: 14 } },
-      attributes: { hp: { value: 30, max: 30 }, ac: { calc: "flat", flat: 13 }, movement: { walk: 30, units: "ft" }, senses: { ranges: { darkvision: 60 } } },
-      traits: { size: "lg" },
-      details: { cr: 1 }
-    },
-    prototypeToken: { width: 2, height: 2 }
-  });
-  if (!big.items.getName("Cimitarra PoC")) await big.createEmbeddedDocuments("Item", [weaponData("Cimitarra PoC")]);
-  const td = (await big.getTokenDocument({ ...cell(23, 10), width: 2, height: 2, disposition: K.HOSTILE, actorLink: false })).toObject();
-  td.name = N_NAMES.g1;
-  td.width = 2; td.height = 2;
-  await scene.createEmbeddedDocuments("Token", [td], { [MOD]: { setup: true } });
-  await addEvent({ type: "build", scene: scene.id, test: "PoC5-grande", token: N_NAMES.g1 });
-}
-
-// Combate de prueba con iniciativas fijas (orden de cfg.order): sin esperar a los jugadores. La IA arranca sola.
-async function startNpc(id) {
-  requireExecutor();
-  const cfg = N_SETUPS[id];
-  if (!cfg?.order) throw new Error(`${id} no tiene orden fijo: se dispara por visión (abre la puerta o mueve al PJ).`);
-  const scene = npcScene();
-  // v0.5.1: mientras se crea el combate de prueba, la visión no crea ni completa otro combate en esta escena.
-  for (let i = 0; i < 50 && state.combatBusy.has(scene.id); i++) await sleep(100);
-  state.combatBusy.add(scene.id);
-  let combat;
-  try {
-  for (const c of game.combats.filter((c) => (c.scene?.id ?? c._source?.scene) === scene.id)) await c.delete();
-  const ids = cfg.order.map((k) => scene.tokens.find((t) => t.name === N_NAMES[k])?.id).filter(Boolean);
-  if (ids.length !== cfg.order.length) throw new Error(`Faltan tokens de la PoC 3 en "${scene.name}". Ejecuta npc.buildScene("NombreJugador") y npc.setup("${id}").`);
-  state.setupInProgress = true;
-  try {
-    combat = await Combat.implementation.create({ scene: scene.id, active: true, flags: { [MOD]: { encounter: true, trigger: `test:${id}`, createdAt: Date.now() } } });
-    const created = await combat.createEmbeddedDocuments("Combatant", ids.map((tid) => combatantData(scene, tid)));
-    await combat.updateEmbeddedDocuments("Combatant", created.map((c) => ({ _id: c.id, initiative: 20 - ids.indexOf(c.tokenId) })));
-  } finally {
-    state.setupInProgress = false;
-  }
-  for (const c of game.combats.filter((c) => c.id !== combat.id && (c.scene?.id ?? c._source?.scene) === scene.id)) await c.delete();
-  await dedupeCombatants(combat, "npc.start");
-  } finally {
-    state.combatBusy.delete(scene.id);
-  }
-  await addEvent({ type: "test-start", test: id, combat: combat.id, order: cfg.order.map((k) => N_NAMES[k]) });
-  pullPlayers(scene, combat, `test:${id}`);
-  await combat.startCombat();
-  driveTurn(combat, "test-start");
-  return `Combate ${id}: ${combat.turns.map((c) => c.name).join(" → ")}`;
-}
-
-/* ======================= Escena de prueba de encuentros ("PoC Encuentros") ======================= */
-
-const ENC_SCENE = "PoC Encuentros";
-
-// 4 salas de 9 × 6 casillas unidas por un pasillo (fila 8). Puertas abiertas. Iluminada.
-// Encuentro-1-2 y Encuentro-2-2 (misma dificultad: prueba de variedad), Encuentro-3-3 (muy difícil), Encuentro-4-0 (baja).
-// Sala de inicio de los PJ: columnas 1–3, fila 8 (fuera de regiones).
-const ENC_ROOMS = [
-  { name: "Encuentro-1-2", c0: 5, r0: 1 }, { name: "Encuentro-2-2", c0: 16, r0: 1 },
-  { name: "Encuentro-3-3", c0: 5, r0: 10 }, { name: "Encuentro-4-0", c0: 16, r0: 10 }
-];
-
-async function buildEncounterScene(options = {}) {
-  requireExecutor();
-  const old = game.scenes.getName(ENC_SCENE);
-  if (old) await old.delete();
-  const scene = await Scene.implementation.create({
-    name: ENC_SCENE, width: 2700, height: 1700, padding: 0, backgroundColor: "#2b2f36",
-    grid: { size: 100, distance: 5, units: "ft", type: CONST.GRID_TYPES.SQUARE },
-    tokenVision: true, environment: { darknessLevel: 0, globalLight: { enabled: true } },
-    flags: { [MOD]: { encounterTestScene: true } }
-  });
-  const K = C();
-  const W = 9, H = 6, px = (n) => n * 100;
-  const walls = [];
-  for (const r of ENC_ROOMS) {
-    const x0 = px(r.c0), y0 = px(r.r0), x1 = px(r.c0 + W), y1 = px(r.r0 + H);
-    // La pared que da al pasillo (fila 8) lleva una puerta abierta de 2 casillas en el centro.
-    const doorX = px(r.c0 + 3), doorX2 = px(r.c0 + 5);
-    const top = r.r0 > 8, side = top ? y0 : y1;
-    walls.push({ c: [x0, y0, x0, y1] }, { c: [x1, y0, x1, y1] }, { c: [x0, top ? y1 : y0, x1, top ? y1 : y0] });
-    walls.push({ c: [x0, side, doorX, side] }, { c: [doorX2, side, x1, side] });
-    walls.push({ c: [doorX, side, doorX2, side], door: K.DOOR.DOOR, ds: K.DOOR_STATE.OPEN });
-  }
-  const rect = (r) => ({ type: "rectangle", x: px(r.c0), y: px(r.r0), width: px(W), height: px(H), rotation: 0, hole: false });
-  const setupOpt = { [MOD]: { setup: true } };
-  await scene.createEmbeddedDocuments("Wall", walls, setupOpt);
-  let regionsOk = true;
-  try {
-    await scene.createEmbeddedDocuments("Region", ENC_ROOMS.map((r, i) => ({ name: r.name, color: ["#3a7bd5", "#3ad57b", "#d53a3a", "#d5c03a"][i], shapes: [rect(r)] })), setupOpt);
-  } catch (err) {
-    regionsOk = false;
-    console.error(`${MOD} | no pude crear las regiones; dibújalas a mano (ver README)`, err);
-  }
-  await addEvent({ type: "build", scene: scene.id, test: "encuentros", regionsOk });
-  if (!regionsOk) {
-    ui.notifications.warn(`${MOD}: escena creada SIN regiones (error en la consola). Dibuja las 4 regiones a mano y lanza enc.populate.`);
-    return scene;
-  }
-  const report = await populateScene(scene, { style: options.style ?? "mazmorra", levels: options.levels ?? [1, 4] });
-  ui.notifications.info(`${MOD}: "${ENC_SCENE}" creada y poblada. Prueba enc.preview("${ENC_SCENE}", { level: 2, size: 3 }).`);
-  return report;
-}
-
 /* ======================= API ======================= */
 
 function check(sceneName) {
-  const scene = sceneName ? game.scenes.getName(sceneName) : canvas.scene ?? testScene();
+  const scene = sceneName ? game.scenes.getName(sceneName) : canvas.scene;
+  if (!inInstance(scene)) throw new Error("poc.check solo funciona en una instancia de mazmorra (v1.1.6).");
   const { pairs, excluded } = computeSightings(scene);
   console.table(pairs.map(({ dir, pc, h, seen, reason, via, distFt, canvasWalls, mismatch }) => ({ dir, pc, h, seen, reason, via, distFt, canvasWalls, mismatch })));
   if (excluded.length) { console.log(`${MOD} | fuera de la evaluación:`); console.table(excluded); }
@@ -6803,13 +6421,6 @@ async function reset() {
   log("registro borrado");
 }
 
-async function watch(sceneName, on = true) {
-  const s = sceneName ? game.scenes.getName(sceneName) : canvas.scene;
-  if (!s) throw new Error("Escena no encontrada");
-  await s.setFlag(MOD, "watch", on);
-  return `${s.name}: vigilada = ${on}`;
-}
-
 /* ======================= Botones en los ajustes (sin consola) ======================= */
 
 class ExportLogMenu extends foundry.applications.api.ApplicationV2 {
@@ -6962,7 +6573,14 @@ const core = {
     const st = midiStatus(MOD);
     let hiddenTab = "planB";
     try { hiddenTab = game.settings.get(MOD, "midiHiddenTab") ?? "planB"; } catch (err) { /* sin registrar */ }
-    return V112.altModeReasons({ midiInstalled: st.installed, midiActive: st.active, midiMode: st.mode, tabHidden: globalThis.document?.visibilityState === "hidden", hiddenTabSetting: hiddenTab });
+    const out = V112.altModeReasons({ midiInstalled: st.installed, midiActive: st.active, midiMode: st.mode, tabHidden: globalThis.document?.visibilityState === "hidden", hiddenTabSetting: hiddenTab });
+    // v1.1.6 (#16): sin ninguna escena en pantalla, Midi no resuelve los ataques de la IA. Se intenta abrir una; si no hay
+    // ninguna que abrir, se avisa como modo alternativo antes de entrar.
+    if (globalThis.canvas && !globalThis.canvas.scene && st.active) {
+      ensureExecutorView("sala").catch(() => {});
+      if (!game.scenes.active && !game.scenes.some((sc) => sc.getFlag?.(MOD, "instance"))) out.push("el ejecutor no tiene ninguna escena en pantalla");
+    }
+    return out;
   },
   altModeLimits: () => V112.ALT_MODE_LIMITS,
   executorHiddenMs: () => (state.executor && state.hiddenSince ? Date.now() - state.hiddenSince : 0), // v1.1.4 (#20)
@@ -7186,7 +6804,7 @@ Hooks.once("init", () => {
   v114 = initV114({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), hpOf: (t) => hpOf(t), isAlive: (t) => isAlive(t),
     isExecutor: () => state.executor, tokensOfActor: (a) => tokensOfActor(a), tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), combatApi: () => combatApi, v111: () => v111,
     turnKey: (c) => turnKey(c), canSee: (sc, a, b) => canSee(sc, a, b), markDefeated: (t) => markDefeated(t), checkCombatEnd: (c, via) => checkCombatEnd(c, via),
-    endStealth: (t, why, extra) => endStealth(t, why, extra), startByAttack: (sc, pc, targets, user) => startByAttack(sc, pc, targets, user),
+    endStealth: (t, why, extra) => endStealth(t, why, extra), startByAttack: (sc, pc, targets, user, o) => startByAttack(sc, pc, targets, user, o),
     rememberAttacker: (npc, pc) => { const c = ourCombat(pc.parent?.id); const g = gridInfo(pc.parent); if (c && g.ok) rememberSighting(npc, { token: pc, pc: pc.name }, c, g); },
     tokenInRegion: (t, r) => tokenInRegion(t, r),
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
@@ -7242,6 +6860,11 @@ Hooks.once("init", () => {
   reg("oaPromptSec", { name: "Plazo para decidir un ataque de oportunidad (s)", config: true, type: Number, default: 30, range: { min: 5, max: 60, step: 5 } });
   reg("npcReactions", { name: "Reacciones de los hostiles", hint: "Parada, Escudo y otras reacciones que suben la CA (plan B) y Resistencia legendaria.", config: true, type: Boolean, default: true });
   reg("npcLegendary", { name: "Acciones legendarias de los hostiles", hint: "Tras el turno de cada criatura, el hostil con acciones legendarias usa una si tiene objetivo.", config: true, type: Boolean, default: true });
+  // v1.1.6 (#11, decisión del usuario 04/12 17:31): un PNJ muerto se oculta (el token y su combatiente; el actor no).
+  reg("deadTokenHide", {
+    name: "Ocultar a los PNJ muertos", hint: "Al morir, el token del PNJ se oculta y su combatiente también: deja de bloquear el paso y no se agrupa en el registro de combate. Sigue contando para la victoria y la XP.",
+    config: true, type: Boolean, default: true
+  });
   reg("lockMovement", {
     name: "Bloquear movimiento en combate", hint: "Esperando iniciativa nadie se mueve; con el combate empezado, solo el token que tiene el turno.",
     config: true, type: Boolean, default: true
@@ -7259,13 +6882,11 @@ Hooks.once("init", () => {
 
 Hooks.once("ready", () => {
   registerHooks();
+  // v1.1.6 (#2): sin escenas de prueba; quedan los diagnósticos que sirven en una instancia.
   const npc = {
-    buildScene: buildNpcScene, setup: setupNpc, start: startNpc, plan, check: (s) => check(s ?? NPC_SCENE),
+    plan, check: (s) => check(s),
     failNext: () => { state.forceError = true; return "El próximo turno de IA lanzará un error."; },
     hangNext: () => { state.forceHang = true; return "El próximo turno de IA se colgará (prueba del vigilante)."; },
-    invisible: setInvisible, sense: setSense, next: (s) => nextTurn(s ?? NPC_SCENE), SETUPS: N_SETUPS,
-    // v0.5.0
-    condition: setCondition, spells: giveSpells,
     moveFailNext: (n = 1) => { state.forceMoveFail = Math.max(0, Number(n) || 0); return `Los próximos ${state.forceMoveFail} movimientos de la IA fallarán (prueba del reintento).`; },
     memory: () => { const rows = [...state.lastSeen.entries()].map(([id, m]) => ({ npc: game.scenes.contents.flatMap((s) => [...s.tokens]).find((t) => t.id === id)?.name ?? id, casilla: `${m.c},${m.r}`, pj: m.pc, combate: m.combat })); console.table(rows); return rows; }
   };
@@ -7278,7 +6899,6 @@ Hooks.once("ready", () => {
     populate: populateScene,
     styles: listStyles,
     catalog: async (style) => { const l = await styleCatalog(style); console.table(l.map(({ name, original, cr, type, size, hab }) => ({ name, original, cr: crLabel(cr), type, size, hab: hab.join(", ") }))); return l.map((c) => c.name); },
-    buildScene: buildEncounterScene,
     history: () => { const h = game.settings.get(MOD, "creatureHistory") ?? []; console.table(h.map((x) => ({ escena: x.scene, fecha: x.at, tipos: x.kinds.join(", ") }))); return h; },
     clearHistory: async () => { await game.settings.set(MOD, "creatureHistory", []); return "historial de criaturas borrado"; },
     // v1.1.0: jefe fijo de una región de jefe: enc.boss("Mi mapa", "Jefe-1-2", "Dragón rojo joven"); sin actor → automático.
@@ -7306,8 +6926,8 @@ Hooks.once("ready", () => {
     active: llmActive
   };
   game.modules.get(MOD).api = {
-    report, exportLog, reset, check, watch, canSee, plan, npc, enc, llm, flushLog: () => flushEvents(),
-    buildScene, setup, place, torch, door: setDoor, invisible: setInvisible, sense: setSense, next: nextTurn, SETUPS,
+    report, exportLog, reset, check, canSee, plan, npc, enc, llm, flushLog: () => flushEvents(),
+    scopeReport: () => Object.fromEntries(scopeSkips), // v1.1.6 (#1): procesos descartados por estar fuera de una mazmorra
     combat: combatApi?.api ?? null, // v0.7.0
     coverage: (sc) => coverageMatrix(sc), // v1.1.1 (punto 25.6)
     // v1.0.0: repetir la migración desde mazmorra-poc-vision (force = true copia aunque ya haya valores nuevos)

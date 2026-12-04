@@ -24,8 +24,10 @@
 //        v111(), turnKey(c), canSee(sc,a,b), markDefeated(t), checkCombatEnd(c, via), endStealth(t, why, extra),
 //        rememberAttacker(npc, pc), startByAttack(scene, pcTok, targets, user), tokenInRegion(t, region), notice(userIds, text) }
 
+import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V114 from "../rules/v114.mjs";
 import * as V115 from "../rules/v115.mjs"; // v1.1.5 (#4): requisitos del Ataque furtivo
+import * as V116 from "../rules/v116.mjs"; // v1.1.6 (#17, #20)
 import { ownerUserOf } from "./prompt.mjs";
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -89,6 +91,7 @@ export function initV114(ctx) {
   const bladePending = new Map(); // actorId → { blade, cantrip, targetId, turnKey, at, spellMod }
   const magazineShots = new Map(); // actorId → { itemId, ammo: [{ id, qty }], at }
   const recentUse = new Map(); // actorId → ms (integridad: cambios por un uso legítimo)
+  const recentCast = new Map(); // v1.1.6 (#17): actorId → ms del último lanzamiento (espacios gastados por Midi más tarde)
   const restWindow = new Map(); // actorId → { long, until }
   let reportedAt = 0;
 
@@ -132,7 +135,7 @@ export function initV114(ctx) {
       const actor = activity?.actor ?? item?.actor;
       if (!actor || actor.type !== "character" || !actor.isOwner) return undefined;
       const scene = canvas?.scene;
-      if (!scene?.getFlag?.(MOD, "watch")) return undefined;
+      if (!inDungeon(scene)) return undefined;
       const tok = tokenOfActor(actor, scene);
       if (!tok) return undefined;
       recentUse.set(actor.id, Date.now());
@@ -154,7 +157,14 @@ export function initV114(ctx) {
           targets: targets.map((t) => ({ id: t.id, hostile: hostileTok(t), inCombat: inModuleCombat(t), dead: !ctx.isAlive(t) })) });
         if (dec.action === "dead") { warn(`${targets.map((t) => t.name).join(", ")} ya está derrotado.`); note("use-cancelled", { pc: actor.name, item: item?.name ?? null, why: "objetivo muerto" }); return false; }
         if (dec.action === "start") {
-          request("start-by-attack", { tokenUuid: tok.uuid, targetUuids: targets.filter((t) => dec.ids.includes(t.id)).map((t) => t.uuid) }).catch(() => {});
+          const targetUuids = targets.filter((t) => dec.ids.includes(t.id)).map((t) => t.uuid);
+          // v1.1.6 (#12): con el PJ ya en un combate empezado (p. ej. contra un hostil que huyó y salió del combate), el
+          // objetivo se suma al combate y el ataque SIGUE (log del 04/12, 16:37:26 y 16:38:04: se cancelaban dos disparos).
+          if (ctx.combatOfToken(tok)?.started) {
+            request("start-by-attack", { tokenUuid: tok.uuid, targetUuids, join: true }).catch(() => {});
+            return undefined;
+          }
+          request("start-by-attack", { tokenUuid: tok.uuid, targetUuids }).catch(() => {});
           ui.notifications.info("Empieza el combate: tira iniciativa y ataca en tu turno.");
           return false;
         }
@@ -201,6 +211,7 @@ export function initV114(ctx) {
             // v1.1.5 (#4): Ataque furtivo: ventaja, o aliado a 5 ft del objetivo sin desventaja; arma Sutil o a distancia.
             if (rule.id === "sneak-attack" && last) {
               const sd = V115.sneakAttackDecision({ advMode: last.advMode ?? null, allyNear: !!last.allyNear, weaponOk: last.weaponOk !== false });
+              note("sneak-check", { pc: actor.name, item: item.name, target: t.name, ok: !!sd.ok, why: sd.why ?? null, advMode: last.advMode ?? null, allyNear: !!last.allyNear, weaponOk: last.weaponOk !== false }); // v1.1.6 (#7)
               if (!sd.ok) {
                 warn(`${item.name}: no se cumplen sus requisitos (${sd.why}).`);
                 note("damage-ignored", { pc: actor.name, item: item.name, target: t.name, why: `furtivo sin requisitos: ${sd.why}`, advMode: last.advMode ?? null, allyNear: !!last.allyNear, client: true });
@@ -405,14 +416,14 @@ export function initV114(ctx) {
   async function shortRest() {
     const actor = game.user.character ?? canvas?.tokens?.controlled?.[0]?.actor ?? null;
     if (!actor) { warn("Selecciona tu token."); return null; }
-    if (canvas?.scene?.getFlag?.(MOD, "watch") && game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.actor?.id === actor.id))) { warn("No puedes descansar en combate."); return null; }
+    if (inDungeon(canvas?.scene) && game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.actor?.id === actor.id))) { warn("No puedes descansar en combate."); return null; }
     return actor.shortRest?.();
   }
 
   /* ---------- 28: integridad (cliente: los hooks pre* solo se llaman en quien hace el cambio) ---------- */
-  function inDungeon(actor) {
+  function pcInDungeon(actor) {
     if (!actor || actor.type !== "character" || game.user.isGM) return false;
-    return !!tokenOfActor(actor)?.parent?.getFlag?.(MOD, "watch");
+    return inDungeon(tokenOfActor(actor)?.parent);
   }
   const inRest = (actor) => { const r = restWindow.get(actor?.id); return !!r && Date.now() < r.until; };
   const pcInCombat = (actor) => game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.actor?.id === actor?.id));
@@ -420,13 +431,14 @@ export function initV114(ctx) {
   function integritySend(actor, ch, detail = {}) {
     try {
       if (ch?.[MOD] || detail.options?.[MOD]) return;
-      request("integrity", { actorUuid: actor.uuid, change: { ...ch, inRest: inRest(actor), inCombat: pcInCombat(actor), viaActivity: viaActivity(actor), reported: Date.now() - reportedAt < 120000 }, detail: { ...detail, options: undefined } }, 10000).catch(() => {});
+      const lc = recentCast.get(actor.id);
+      request("integrity", { actorUuid: actor.uuid, change: { ...ch, inRest: inRest(actor), inCombat: pcInCombat(actor), viaActivity: viaActivity(actor), recentCastMs: lc ? Date.now() - lc : null, reported: Date.now() - reportedAt < 120000 }, detail: { ...detail, options: undefined } }, 10000).catch(() => {});
     } catch (err) { /* sin red */ }
   }
   function registerIntegrityClient() {
     Hooks.on("preUpdateActor", (actor, changes, options, userId) => {
       try {
-        if (userId !== game.user.id || options?.[MOD] || !inDungeon(actor)) return;
+        if (userId !== game.user.id || options?.[MOD] || !pcInDungeon(actor)) return;
         const flat = foundry.utils.flattenObject(changes ?? {});
         const paths = Object.keys(flat).filter((k) => !k.startsWith("flags.") && k !== "_id" && !k.startsWith("_stats"));
         if (!paths.length) return;
@@ -442,7 +454,7 @@ export function initV114(ctx) {
     Hooks.on("preUpdateItem", (item, changes, options, userId) => {
       try {
         const actor = item?.parent;
-        if (userId !== game.user.id || options?.[MOD] || !inDungeon(actor)) return;
+        if (userId !== game.user.id || options?.[MOD] || !pcInDungeon(actor)) return;
         const flat = foundry.utils.flattenObject(changes ?? {});
         const paths = Object.keys(flat).filter((k) => !k.startsWith("_stats") && k !== "_id");
         if (!paths.length) return;
@@ -451,17 +463,20 @@ export function initV114(ctx) {
         const quantityDown = "system.quantity" in flat && Number(flat["system.quantity"]) <= (Number(item.system?.quantity) || 0);
         // Las clases (dados de golpe gastados) cuentan como descanso.
         const hdPaths = item.type === "class" && paths.some((p) => /hd\.spent|hitDiceUsed/.test(p));
-        integritySend(actor, hdPaths ? { doc: "actor", op: "update", paths: ["system.attributes.hd.spent"] } : { doc: "item", op: "update", paths, usesUp, quantityDown, nameHint: item.name },
+        // v1.1.6 (#17): dnd5e devuelve solo los usos «por turno» (log del 04/12 18:44:47, Ataque furtivo 1→0).
+        const periods = list(item.system?.uses?.recovery).map((r) => String(r?.period ?? ""));
+        const turnRecovery = paths.length === 1 && "system.uses.spent" in flat && Number(flat["system.uses.spent"]) < spentNow && periods.some((x) => /^turn/i.test(x));
+        integritySend(actor, hdPaths ? { doc: "actor", op: "update", paths: ["system.attributes.hd.spent"] } : { doc: "item", op: "update", paths, usesUp, quantityDown, nameHint: item.name, turnRecovery },
           { item: item.name, before: Object.fromEntries(paths.slice(0, 6).map((p) => [p, foundry.utils.getProperty(item, p)])), after: Object.fromEntries(paths.slice(0, 6).map((p) => [p, flat[p]])) });
       } catch (err) { /* nada */ }
     });
     Hooks.on("preCreateItem", (item, data, options, userId) => {
-      try { const actor = item?.parent; if (userId === game.user.id && !options?.[MOD] && inDungeon(actor)) integritySend(actor, { doc: "item", op: "create", nameHint: data?.name ?? item.name }, { item: data?.name ?? item.name }); } catch (err) { /* nada */ }
+      try { const actor = item?.parent; if (userId === game.user.id && !options?.[MOD] && pcInDungeon(actor)) integritySend(actor, { doc: "item", op: "create", nameHint: data?.name ?? item.name }, { item: data?.name ?? item.name }); } catch (err) { /* nada */ }
     });
     Hooks.on("preDeleteItem", (item, options, userId) => {
       try {
         const actor = item?.parent;
-        if (userId !== game.user.id || options?.[MOD] || !inDungeon(actor)) return;
+        if (userId !== game.user.id || options?.[MOD] || !pcInDungeon(actor)) return;
         const consumed = item.type === "consumable" && (Number(item.system?.quantity) || 0) <= 1 && viaActivity(actor);
         integritySend(actor, { doc: "item", op: "delete", consumed }, { item: item.name });
       } catch (err) { /* nada */ }
@@ -469,7 +484,7 @@ export function initV114(ctx) {
     Hooks.on("preDeleteActiveEffect", (effect, options, userId) => {
       try {
         const actor = effect?.parent;
-        if (userId !== game.user.id || options?.[MOD] || actor?.documentName !== "Actor" || !inDungeon(actor)) return;
+        if (userId !== game.user.id || options?.[MOD] || actor?.documentName !== "Actor" || !pcInDungeon(actor)) return;
         const st = [...(effect.statuses ?? [])];
         const ownConc = st.includes("concentrating");
         const hostileOrigin = !!effect.origin && originActorIdOf(effect) !== actor.id;
@@ -480,10 +495,12 @@ export function initV114(ctx) {
     Hooks.on("preCreateActiveEffect", (effect, data, options, userId) => {
       try {
         const actor = effect?.parent;
-        if (userId !== game.user.id || options?.[MOD] || actor?.documentName !== "Actor" || !inDungeon(actor)) return;
+        if (userId !== game.user.id || options?.[MOD] || actor?.documentName !== "Actor" || !pcInDungeon(actor)) return;
         const changes = list(data?.changes ?? data?.system?.changes ?? effect.changes);
         if (!changes.length || viaActivity(actor)) return;
-        integritySend(actor, { doc: "effect", op: "create", fromActivity: false }, { effect: data?.name ?? effect.name, changes: changes.slice(0, 4).map((c) => `${c.key} ${c.value}`) });
+        // v1.1.6 (#17): Escudo de fe creado por Midi (origen = un objeto del propio PJ) no es sospechoso.
+        const ownOrigin = !!effect.origin && (originActorIdOf(effect) === actor.id || String(effect.origin).startsWith(actor.uuid));
+        integritySend(actor, { doc: "effect", op: "create", fromActivity: false, ownOrigin, statuses: [...(effect.statuses ?? data?.statuses ?? [])] }, { effect: data?.name ?? effect.name, changes: changes.slice(0, 4).map((c) => `${c.key} ${c.value}`) });
       } catch (err) { /* nada */ }
     });
     Hooks.on("preUpdateCombatant", (cbt, changes, options, userId) => {
@@ -495,7 +512,7 @@ export function initV114(ctx) {
     });
     // Descansos (dnd5e 6): el corto se permite; el largo no.
     const restStart = (actor, long) => {
-      if (!inDungeon(actor) || !actor.isOwner) return;
+      if (!pcInDungeon(actor) || !actor.isOwner) return;
       restWindow.set(actor.id, { long, until: Date.now() + 10 * 60 * 1000 });
       request("rest", { actorUuid: actor.uuid, phase: "start", long, hp: actor.system?.attributes?.hp?.value ?? null }).catch(() => {});
     };
@@ -503,7 +520,7 @@ export function initV114(ctx) {
     Hooks.on("dnd5e.preLongRest", (actor) => restStart(actor, true));
     Hooks.on("dnd5e.restCompleted", (actor, result, config) => {
       try {
-        if (!inDungeon(actor) || !actor.isOwner) return;
+        if (!pcInDungeon(actor) || !actor.isOwner) return;
         const long = !!(result?.longRest ?? config?.type === "long");
         const r = restWindow.get(actor.id);
         if (r) r.until = Date.now() + 5000;
@@ -513,7 +530,7 @@ export function initV114(ctx) {
     const onHitDie = (roll, data) => {
       try {
         const actor = data?.subject ?? data?.actor ?? null;
-        if (!inDungeon(actor) || !actor.isOwner) return;
+        if (!pcInDungeon(actor) || !actor.isOwner) return;
         request("rest", { actorUuid: actor.uuid, phase: "hit-die", inRest: inRest(actor), total: Number(roll?.total ?? roll?.[0]?.total) || null }).catch(() => {});
       } catch (err) { /* nada */ }
     };
@@ -528,7 +545,7 @@ export function initV114(ctx) {
       const actor = effect?.parent;
       if (actor?.documentName !== "Actor" || effect.transfer) return undefined;
       const tok = tokenOfActor(actor, null) ?? ctx.tokensOfActor(actor)?.[0];
-      if (!tok?.parent?.getFlag?.(MOD, "watch")) return undefined;
+      if (!inDungeon(tok?.parent)) return undefined;
       const name = data?.name ?? effect.name ?? "";
       const origin = data?.origin ?? effect.origin ?? null;
       const statuses = [...(data?.statuses ?? effect.statuses ?? [])];
@@ -581,7 +598,7 @@ export function initV114(ctx) {
         const targets = [...(game.user.targets ?? [])].map((t) => t.document).filter(Boolean);
         const hit = new Map(targets.map((t) => [t.id, !!r && !r.isFumble && (!!r.isCritical || r.total >= (Number(t.actor?.system?.attributes?.ac?.value) || 99))]));
         const am = Number(r?.options?.advantageMode ?? 0);
-        onClientAttack({ actor, item, targets, hit, crit: !!r?.isCritical, advMode: am > 0 ? "ventaja" : am < 0 ? "desventaja" : "normal",
+        onClientAttack({ actor, item, targets, hit, crit: !!r?.isCritical, advMode: V116.rollAdvMode({ formula: r?.formula ?? "", advantageMode: am }) ?? "normal",
           rangeType: act?.attack?.type?.value ?? null, attackMode: r?.options?.attackMode ?? data?.attackMode ?? null }).catch?.(() => {});
       } catch (err) { /* nada */ }
     });
@@ -593,9 +610,10 @@ export function initV114(ctx) {
           const targets = docsOf(wf.targets);
           const hits = new Set(docsOf(wf.hitTargets).map((t) => t.id));
           // v1.1.5 (#4): modo de la tirada de Midi (2d20kh / 2d20kl); si no está, las marcas del workflow.
+          // v1.1.6 (#7): primero la fórmula real (Midi pone 2d20kh sin tocar advantageMode); luego advantageMode; luego el workflow.
           const am = Number(wf.attackRoll?.options?.advantageMode ?? NaN);
-          const advMode = Number.isFinite(am) ? (am > 0 ? "ventaja" : am < 0 ? "desventaja" : "normal")
-            : wf.advantage && !wf.disadvantage ? "ventaja" : wf.disadvantage && !wf.advantage ? "desventaja" : "normal";
+          const advMode = V116.rollAdvMode({ formula: wf.attackRoll?.formula ?? "", d20: null, advantageMode: Number.isFinite(am) && am !== 0 ? am : null })
+            ?? (wf.advantage && !wf.disadvantage ? "ventaja" : wf.disadvantage && !wf.advantage ? "desventaja" : Number.isFinite(am) ? "normal" : "normal");
           onClientAttack({ actor, item: itemOf(wf.activity) ?? wf.item, targets, hit: new Map(targets.map((t) => [t.id, hits.has(t.id)])), crit: !!wf.isCritical,
             advMode, rangeType: wf.activity?.attack?.type?.value ?? null, attackMode: wf.attackRoll?.options?.attackMode ?? wf.attackMode ?? null }).catch?.(() => {});
         } catch (err) { /* nada */ }
@@ -618,7 +636,7 @@ export function initV114(ctx) {
         const act = config?.subject;
         const item = itemOf(act);
         const actor = act?.actor ?? item?.actor;
-        if (!actor?.isOwner || actor.type !== "character" || !canvas?.scene?.getFlag?.(MOD, "watch")) return;
+        if (!actor?.isOwner || actor.type !== "character" || !inDungeon(canvas?.scene)) return;
         const rule = V114.riderDamageRule({ identifier: item?.system?.identifier ?? "", name: item?.name ?? "", originalName: originalName(item), text: textOf(item), itemType: item?.type ?? "" });
         if (rule?.damageType !== "weapon") return;
         const t = [...(game.user?.targets ?? [])][0]?.document;
@@ -632,13 +650,18 @@ export function initV114(ctx) {
       } catch (err) { /* nada */ }
     });
     // 13: lanzamientos de los PJ (también los que no tienen ataque ni salvación) y conjuros desde objetos (varitas).
-    Hooks.on("dnd5e.postUseActivity", (activity) => {
+    Hooks.on("dnd5e.postUseActivity", (activity, usage) => {
       try {
         const item = itemOf(activity);
         const actor = activity?.actor ?? item?.actor;
-        if (!actor?.isOwner || actor.type !== "character" || item?.type !== "spell" || !canvas?.scene?.getFlag?.(MOD, "watch")) return;
+        if (!actor?.isOwner || actor.type !== "character" || item?.type !== "spell" || !inDungeon(canvas?.scene)) return;
+        recentCast.set(actor.id, Date.now());
         const from = item.flags?.dnd5e?.cachedFor ? actor.items.get(String(item.flags.dnd5e.cachedFor).match(/Item\.([^.]+)/)?.[1])?.name ?? "objeto" : null;
-        note("pc-cast", { pc: actor.name, spell: item.name, level: Number(item.system?.level) || 0, activity: activity.name ?? activity.type, from,
+        // v1.1.6 (#20): nivel real (el del espacio gastado al subir de nivel).
+        const slotKey = String(usage?.spell?.slot ?? "");
+        const slotLvl = /^spell(\d)$/.exec(slotKey)?.[1] ?? (slotKey === "pact" ? actor.system?.spells?.pact?.level : null) ?? item.system?.castLevel ?? null;
+        const base = Number(item.system?.level) || 0;
+        note("pc-cast", { pc: actor.name, spell: item.name, level: V116.castLevel({ base, slot: slotLvl }), baseLevel: base, slot: slotKey || null, activity: activity.name ?? activity.type, from,
           targets: [...(game.user.targets ?? [])].map((t) => t.name), concentration: !!(activity.duration?.concentration ?? item.system?.duration?.concentration) });
       } catch (err) { /* nada */ }
     });
@@ -963,7 +986,7 @@ export function initV114(ctx) {
         const targets = [];
         for (const u of (data.targetUuids ?? []).slice(0, 6)) { const t = await tokOf(u); if (t && hostileTok(t) && t.parent?.id === pc.parent?.id) targets.push(t); }
         if (!targets.length) return { ok: false };
-        await ctx.startByAttack(pc.parent, pc, targets, user?.name ?? null);
+        await ctx.startByAttack(pc.parent, pc, targets, user?.name ?? null, { join: !!data.join });
         return { ok: true };
       }
       case "heal-confirm": {
@@ -1121,6 +1144,9 @@ export function initV114(ctx) {
     const ch = { ...(data.change ?? {}) };
     if (restState.has(actor.id) && !restState.get(actor.id).long) ch.inRest = true;
     if (Date.now() - (reportedActors.get(actor.id) ?? 0) < 120000) ch.reported = true;
+    // v1.1.6 (#17): cambios automáticos (dnd5e, Midi, el propio módulo) no se atribuyen al jugador.
+    const auto = V116.integrityAutoOrigin({ doc: ch.doc, op: ch.op, statuses: ch.statuses ?? [], paths: ch.paths ?? [], moduleOption: !!ch.moduleOption, recentCastMs: ch.recentCastMs ?? null, ownOrigin: !!ch.ownOrigin, viaActivity: ch.doc === "effect" && ch.op === "create" && !!ch.viaActivity, turnRecovery: !!ch.turnRecovery });
+    if (auto) { await ctx.addEvent({ type: "integrity-auto", pc: actor.name, doc: ch.doc, op: ch.op, why: auto }); return { ok: true }; }
     const c = V114.integrityClassify(ch);
     if (!c.suspicious) return { ok: true };
     await suspicious(actor, user, c, data.detail ?? {});
@@ -1142,7 +1168,7 @@ export function initV114(ctx) {
     Hooks.on("updateCombat", (combat, changed) => { onTurnChange(combat, changed ?? {}).catch((err) => ctx.addEvent({ type: "error", where: "v114-turn", msg: err.message })); });
     // 1: zonas.
     Hooks.on("createRegion", (region) => {
-      if (!isExec() || !S("spellZones", true) || !region?.parent?.getFlag?.(MOD, "watch")) return;
+      if (!isExec() || !S("spellZones", true) || !inDungeon(region?.parent)) return;
       setTimeout(async () => {
         try {
           const z = zoneOfRegion(region);
@@ -1156,7 +1182,7 @@ export function initV114(ctx) {
     Hooks.on("deleteRegion", (region) => { if (isExec() && zones.has(region.id)) endZone(region.id, "la zona desaparece").catch(() => {}); });
     // Entrar en una zona (cualquier token de la instancia) y Booming Blade al moverse.
     Hooks.on("updateToken", (doc, changes, options) => {
-      if (!isExec() || !("x" in changes || "y" in changes) || options?.[MOD]?.setup || !doc.parent?.getFlag?.(MOD, "watch")) return;
+      if (!isExec() || !("x" in changes || "y" in changes) || options?.[MOD]?.setup || !inDungeon(doc.parent)) return;
       (async () => {
         const bb = doc.getFlag?.(MOD, "boomingBlade");
         const forced = !!(options?.[MOD]?.push || options?.[MOD]?.forced);

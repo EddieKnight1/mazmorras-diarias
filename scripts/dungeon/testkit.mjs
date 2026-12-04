@@ -47,48 +47,7 @@ async function ensureSceneFolderPath(path) {
   return parent;
 }
 
-/**
- * Plantilla de prueba en la carpeta de plantillas: 4 salas con regiones del formato nuevo y una región INICIO de 9
- * casillas en el pasillo. Sin criaturas: el módulo las pone al empezar cada partida.
- */
-export async function buildTemplate(core) {
-  const MOD = core.MOD;
-  const folder = await ensureSceneFolderPath(game.settings.get(MOD, "dgTemplateFolder") || "Encuentros/Plantillas diarias");
-  const old = game.scenes.find((s) => s.name === TEST_TEMPLATE && s.folder?.id === folder.id);
-  if (old) await old.delete();
-  const scene = await Scene.implementation.create({
-    name: TEST_TEMPLATE, folder: folder.id, width: 2700, height: 1700, padding: 0, backgroundColor: "#2b2f36", navigation: false,
-    grid: { size: 100, distance: 5, units: "ft", type: CONST.GRID_TYPES.SQUARE },
-    tokenVision: true, environment: { darknessLevel: 0, globalLight: { enabled: true } },
-    ownership: { default: CONST.DOCUMENT_OWNERSHIP_LEVELS.LIMITED }
-  });
-  const rooms = [
-    { name: "Encuentro-1-1-1", c0: 5, r0: 1, color: "#3a7bd5" }, // Mazmorra, Moderada
-    { name: "Encuentro-2-2-1", c0: 16, r0: 1, color: "#d53a3a" }, // Mazmorra, Difícil
-    { name: "Encuentro-3-0-2", c0: 5, r0: 10, color: "#3ad57b" }, // Cueva, Baja
-    { name: "Encuentro-4-1-3", c0: 16, r0: 10, color: "#d5c03a" } // Edificio, Moderada
-  ];
-  const W = 9, H = 6, px = (n) => n * 100;
-  const DOOR = CONST.WALL_DOOR_TYPES?.DOOR ?? 1, OPEN = CONST.WALL_DOOR_STATES?.OPEN ?? 1;
-  const walls = [];
-  for (const r of rooms) {
-    const x0 = px(r.c0), y0 = px(r.r0), x1 = px(r.c0 + W), y1 = px(r.r0 + H);
-    const doorX = px(r.c0 + 3), doorX2 = px(r.c0 + 5);
-    const top = r.r0 > 8, side = top ? y0 : y1;
-    walls.push({ c: [x0, y0, x0, y1] }, { c: [x1, y0, x1, y1] }, { c: [x0, top ? y1 : y0, x1, top ? y1 : y0] });
-    walls.push({ c: [x0, side, doorX, side] }, { c: [doorX2, side, x1, side] });
-    walls.push({ c: [doorX, side, doorX2, side], door: DOOR, ds: OPEN });
-  }
-  const opt = { [MOD]: { setup: true } };
-  await scene.createEmbeddedDocuments("Wall", walls, opt);
-  const rect = (c0, r0, w, h) => ({ type: "rectangle", x: px(c0), y: px(r0), width: px(w), height: px(h), rotation: 0, hole: false });
-  await scene.createEmbeddedDocuments("Region", [
-    ...rooms.map((r) => ({ name: r.name, color: r.color, shapes: [rect(r.c0, r.r0, W, H)] })),
-    { name: "INICIO", color: "#ffffff", shapes: [rect(1, 7, 3, 3)] }
-  ], opt);
-  ui.notifications.info(`${MOD}: plantilla "${TEST_TEMPLATE}" creada en ${folder.name}.`);
-  return scene;
-}
+// v1.1.6 (#2): la plantilla de prueba (dg.buildTemplate, "PoC Plantilla") se retiró con el resto del contenido de prueba.
 
 const API = 'game.modules.get("mazmorras-diarias").api';
 
@@ -136,8 +95,6 @@ export const MACROS = [
     command: `const f = ${API}.exportLog(); ui.notifications.info(\`Registro exportado: \${f}\`);` },
   { name: "Mazmorras GM · Liberar partidas de hoy", who: "gm", img: "icons/svg/clockwork.svg",
     command: `ui.notifications.info(await ${API}.dungeon.resetDaily());` },
-  { name: "Mazmorras prueba · Crear plantilla de prueba", who: "gm", test: true, img: "icons/svg/castle.svg",
-    command: `await ${API}.dungeon.buildTemplate();` },
   { name: "Mazmorras GM · Validar plantillas", who: "gm", img: "icons/svg/aura.svg",
     command: `const d = ${API}.dungeon; d.show("Plantillas", (await d.templates()).map((x) => ({ plantilla: x.name, valida: x.valid ? "sí" : "NO", regiones: (x.regions ?? []).join(" · "), problemas: x.problems.join("; "), avisos: (x.warnings ?? []).join("; ") })));` },
   { name: "Mazmorras GM · Listar partidas", who: "gm", img: "icons/svg/statue.svg",
@@ -199,6 +156,9 @@ export const MACROS = [
     command: `${API}.dungeon.openSceneLoot(canvas.scene);` }
 ];
 
+/** v1.1.6 (#2): macros retiradas (se borran al volver a instalar). */
+export const RETIRED_MACROS = ["Mazmorras prueba · Crear plantilla de prueba"];
+
 export async function installMacros() {
   const L = CONST.DOCUMENT_OWNERSHIP_LEVELS;
   const ensureFolder = async (name) => game.folders.find((f) => f.type === "Macro" && f.name === name)
@@ -207,7 +167,7 @@ export async function installMacros() {
   const tests = await ensureFolder("Mazmorras diarias · pruebas");
   // v1.0.0: se borran las macros de este módulo con el mismo nombre y las del módulo antiguo (mazmorra-poc-vision),
   // que ya no funcionan. Las de los usuarios no se tocan.
-  const names = new Set(MACROS.map((x) => x.name));
+  const names = new Set([...MACROS.map((x) => x.name), ...RETIRED_MACROS]); // v1.1.6 (#2): también las retiradas
   const mine = (m) => [main.id, tests.id].includes(m.folder?.id) && names.has(m.name);
   const legacy = (m) => String(m.command ?? "").includes('"mazmorra-poc-vision"');
   const old = game.macros.filter((m) => mine(m) || legacy(m)).map((m) => m.id);

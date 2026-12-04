@@ -13,6 +13,7 @@
 //         la vez, retomables tras una recarga); las de la sala (LOBBY) se aplican en el acto.
 // v0.7.0: peticiones de combate (dg.combat) → core.ext.combatRequest (scripts/combat/).
 
+import { versionCheck } from "../rules/v116.mjs"; // v1.1.6 (#14)
 import { PHASE, MEMBER, RUNNING_PHASES, todayUtc, membershipOf, playedToday, runningCount, purgeDaily, partyLevel, dailyKey, spendDaily, refundDaily, pcIsOut,
   autoDifficulty, nextOrder, renumber } from "./state.mjs";
 import { DgError, CODES } from "./net.mjs";
@@ -315,8 +316,17 @@ export class Executor {
 
   /* ---------- peticiones ---------- */
 
-  async handle(type, userId, data, via) {
+  async handle(type, userId, data, via, v = undefined) {
     this.event({ type: "request", req: type, user: this.userName(userId), via, data });
+    // v1.1.6 (#14): no se entra en una sala ni en una mazmorra con un navegador que tiene otra versión del módulo.
+    if (v !== undefined && ["dg.create", "dg.join", "dg.start"].includes(type)) {
+      const mine = this.core.CODE_VERSION ?? this.core.VERSION ?? null;
+      const vc = versionCheck(v, mine);
+      if (!vc.ok && mine) {
+        this.event({ type: "client-version-mismatch", user: this.userName(userId), client: v ?? null, executor: mine, req: type });
+        throw new DgError("client-version", vc.why);
+      }
+    }
     switch (type) {
       case "dg.check": return this.reqCheck(userId);
       case "dg.create": return this.reqCreate(userId, data);

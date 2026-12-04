@@ -45,7 +45,9 @@ export const CODES = {
   "bad-target": "Marca (tecla T) un hostil del combate en tu mazmorra.",
   "bad-formula": "Fórmula de daño no válida (ejemplo: 2d8 o 1d6+3).",
   spoof: "Petición rechazada: el remitente no coincide.",
-  internal: "Error interno de GM-Servidor (queda en el registro)."
+  internal: "Error interno de GM-Servidor (queda en el registro).",
+  // v1.1.6 (#14)
+  "client-version": "Tu navegador tiene otra versión del módulo que el servidor: recarga la página (Ctrl+F5)."
 };
 
 export class DgError extends Error {
@@ -90,7 +92,7 @@ export class Net {
   /** Petición al ejecutor. Resuelve con `data` o lanza DgError. v0.7.0: plazo opcional (ms). */
   async request(type, data = {}, timeoutMs = REPLY_TIMEOUT_MS) {
     const g = this.core.game();
-    if (this.core.isExecutor()) return this.#handle(type, g.user.id, data, "local");
+    if (this.core.isExecutor()) return this.#handle(type, g.user.id, data, "local", this.core.CODE_VERSION ?? this.core.VERSION ?? null);
     const ex = this.core.designatedExecutor();
     if (!ex?.active) throw new DgError("executor-offline");
     const id = reqId();
@@ -100,7 +102,7 @@ export class Net {
         reject(new DgError("timeout"));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      g.socket.emit(this.channel, { type, reqId: id, userId: g.user.id, data, v: this.core.VERSION ?? null });
+      g.socket.emit(this.channel, { type, reqId: id, userId: g.user.id, data, v: this.core.CODE_VERSION ?? this.core.VERSION ?? null });
     });
   }
 
@@ -117,7 +119,7 @@ export class Net {
    * otra versión del módulo, se avisa al GM una vez por usuario y versión (evento version-mismatch).
    */
   #checkVersion(userId, v) {
-    const mine = this.core.VERSION ?? null;
+    const mine = this.core.CODE_VERSION ?? this.core.VERSION ?? null;
     if (!mine || (v ?? null) === mine) return;
     this.versionSeen ??= new Set();
     const key = `${userId}:${v ?? "?"}`;
@@ -132,9 +134,9 @@ export class Net {
     } catch (err) { /* sin chat */ }
   }
 
-  async #handle(type, senderId, data, via) {
+  async #handle(type, senderId, data, via, v = null) {
     if (!this.handler) throw new DgError("executor-offline");
-    return this.handler(type, senderId, data ?? {}, via);
+    return this.handler(type, senderId, data ?? {}, via, v);
   }
 
   async #onMessage(msg, senderId) {
@@ -149,7 +151,7 @@ export class Net {
         if (senderId && msg.userId && senderId !== msg.userId) throw new DgError("spoof");
         if (!sender || !g.users.get(sender)) throw new DgError("no-user");
         this.#checkVersion(sender, msg.v);
-        const data = await this.#handle(msg.type, sender, msg.data, via);
+        const data = await this.#handle(msg.type, sender, msg.data, via, msg.v ?? null);
         reply = { ok: true, data: data ?? null };
       } catch (err) {
         reply = { ok: false, code: err.code ?? "internal", text: err.code ? err.message : CODES.internal, data: err.data ?? null };

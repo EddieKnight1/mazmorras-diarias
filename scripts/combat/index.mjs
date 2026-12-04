@@ -12,6 +12,7 @@
 //   - api                           game.modules.get(MOD).api.combat
 // ctx: funciones internas de main.mjs (visión, estados, daño, chat, registro, rejilla…).
 
+import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as P from "./pure.mjs";
 import { midiStatus, useMidi, midiConfig, npcAttackMidi, registerMidiClientHooks, registerAiRollGuard, aiRollOf, beginAiRoll, endAiRoll } from "./midi.mjs";
 import RIDERS from "../rules/rider-rules.js";
@@ -21,6 +22,7 @@ import * as V112 from "../rules/v112.mjs"; // v1.1.2
 import * as V113 from "../rules/v113.mjs"; // v1.1.3
 import * as V114 from "../rules/v114.mjs"; // v1.1.4
 import * as V115 from "../rules/v115.mjs"; // v1.1.5
+import * as P116 from "../rules/v116.mjs"; // v1.1.6
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -34,7 +36,9 @@ export function initCombat(ctx) {
   let netRef = null;
   const masteryExecs = new V112.ExecRegistry(); // v1.1.2 (punto 8)
   const netOf = () => netRef ?? ctx.net?.() ?? null;
-  const clientNote = (kind, data) => { try { netOf()?.request?.("dg.combat", { op: "pc-note", kind, ...data }, 10000).catch(() => {}); } catch (err) { /* sin red */ } };
+  // v1.1.6 (#3): el tipo de la nota va DESPUÉS de los datos (antes `kind` de los datos lo pisaba: "Nota desconocida" y
+  // ningún pc-economy en el log desde la 1.1.4). El hueco gastado de la economía viaja en `slot`.
+  const clientNote = (kind, data) => { try { netOf()?.request?.("dg.combat", { ...P116.noteData(data), op: "pc-note", kind }, 10000).catch(() => {}); } catch (err) { /* sin red */ } };
   /**
    * v1.1.2 (punto 3): relanza un uso cancelado por una ventana del módulo sobre la actividad REAL del actor (la que llega
    * al hook es una copia de trabajo de dnd5e/Midi). Devuelve { ok, error }.
@@ -539,7 +543,7 @@ export function initCombat(ctx) {
       if (!actor?.testUserPermission?.(user, "OWNER")) err("not-allowed");
       const t = data.targetUuid ? await fromUuid(data.targetUuid).catch(() => null) : null;
       const tTok = t?.documentName === "Token" ? t : t?.token ?? null;
-      const scene = tTok?.parent ?? game.scenes.find((sc) => sc.tokens.some((x) => x.actor?.id === actor.id && sc.getFlag(MOD, "watch")));
+      const scene = tTok?.parent ?? game.scenes.find((sc) => sc.tokens.some((x) => x.actor?.id === actor.id && inDungeon(sc)));
       const pcTok = tokenOfActorInScene(actor, scene);
       if (!pcTok) err("bad-target", "Tu personaje no está en la mazmorra.");
       if (data.kind === "step") {
@@ -578,9 +582,10 @@ export function initCombat(ctx) {
         economy: "pc-economy", "pc-cast": "pc-cast", "heal-retarget": "pc-heal-retarget", "damage-ignored": "pc-damage-ignored", "mark-move-denied": "mark-move-denied",
         "use-cancelled": "pc-use-cancelled", ammo: "pc-ammo", maneuver: "pc-maneuver-use", "blade-cantrip": "pc-blade-cantrip", // v1.1.4
         "economy-denied": "pc-economy-denied", "economy-revert": "pc-economy-revert", "economy-reapply": "pc-economy-reapply", // v1.1.5 (#2)
-        "stealth-denied": "stealth-reroll-denied", "stealth-roll": "pc-stealth-attempt", stand: "pc-stand", "stand-declined": "pc-stand-declined", "stand-denied": "pc-stand-denied" }; // v1.1.5 (#1, #5)
-      const type = KINDS[data.kind];
-      if (!type) err("bad-request", "Nota desconocida.");
+        "stealth-denied": "stealth-reroll-denied", "stealth-roll": "pc-stealth-attempt", stand: "pc-stand", "stand-declined": "pc-stand-declined", "stand-denied": "pc-stand-denied", // v1.1.5 (#1, #5)
+        "roll-dialog": "pc-roll-dialog", "attack-mode-reset": "pc-attack-mode-reset", "sneak-check": "pc-sneak-check" }; // v1.1.6 (#18, #7)
+      // v1.1.6 (#3): una nota desconocida se registra (antes se descartaba sin rastro).
+      const type = KINDS[data.kind] ?? "pc-note-unknown";
       const clean = {};
       for (const [k, v] of Object.entries(data)) {
         if (k === "op" || k === "kind") continue;
@@ -588,6 +593,7 @@ export function initCombat(ctx) {
         else if (typeof v === "string") clean[k] = v.slice(0, 200);
         else if (Array.isArray(v)) clean[k] = v.slice(0, 12).map((x) => (typeof x === "object" ? JSON.parse(JSON.stringify(x)) : x));
       }
+      if (type === "pc-note-unknown") clean.noteKind = String(data.kind ?? "").slice(0, 40);
       await ctx.addEvent({ type, user: user?.name ?? null, ...clean, via: "cliente" });
       return { ok: true };
     }
@@ -606,10 +612,22 @@ export function initCombat(ctx) {
       try { midiCover = game.settings.get("midi-qol", "ConfigSettings")?.optionalRules?.coverCalculation ?? "none"; } catch (err) { /* sin Midi */ }
       if (useMidi(MOD) && midiCover && midiCover !== "none") return { ok: true, by: "midi" };
       const ADD = CONST.ACTIVE_EFFECT_MODES?.ADD ?? 2;
+      // v1.1.6 (#5): una sola cobertura del módulo a la vez (log del 04/12, 14:14–14:15: tres efectos apilados).
+      const prevCover = [...(tok.actor.effects ?? [])].filter((e) => e.flags?.[MOD]?.cover).map((e) => e.id);
+      if (prevCover.length) await tok.actor.deleteEmbeddedDocuments("ActiveEffect", prevCover).catch(() => {});
       await tok.actor.createEmbeddedDocuments("ActiveEffect", [{ name: `${ac === 2 ? "Cobertura media" : "Cobertura de tres cuartos"} (+${ac} CA)`, img: "icons/svg/shield.svg",
         changes: [{ key: "system.attributes.ac.bonus", mode: ADD, value: `+${ac}` }, { key: "system.abilities.dex.bonuses.save", mode: ADD, value: `+${ac}` }],
         flags: { dae: { specialDuration: ["isAttacked", "turnEndSource"] }, [MOD]: { cover: ac } } }]);
       return { ok: true, by: "módulo" };
+    }
+    if (data.op === "cover-clear") {
+      // v1.1.6 (#5): quitar la cobertura que puso un ataque que no llegó a tirarse.
+      const t = await fromUuid(data.targetUuid).catch(() => null);
+      const tok = t?.documentName === "Token" ? t : t?.token ?? null;
+      const list = [...(tok?.actor?.effects ?? [])].filter((e) => e.flags?.[MOD]?.cover);
+      if (list.length) await tok.actor.deleteEmbeddedDocuments("ActiveEffect", list.map((e) => e.id)).catch(() => {});
+      await ctx.addEvent({ type: "pc-cover-cleared", user: user?.name ?? null, target: tok?.name ?? null, removed: list.length });
+      return { ok: true, removed: list.length };
     }
     if (data.op === "mastery-skip") {
       const actor = await fromUuid(data.actorUuid).catch(() => null);
@@ -664,6 +682,36 @@ export function initCombat(ctx) {
    * puede elegir como objetivo (solo Cancelar). Media o tres cuartos: Atacar (con +2 / +5 a la CA del objetivo en este
    * ataque) o Cancelar. Cancelar no gasta nada.
    */
+  /**
+   * v1.1.6 (#6): sin munición no hay ataque (regla 2024, *Ammunition*). Log del 04/12, 14:10:02: un disparo con Flechas a 0.
+   * Se cancela antes de gastar la acción y se avisa al jugador.
+   */
+  function onPreUseAmmo(activity) {
+    try {
+      if (game.user.isGM || activity?.type !== "attack") return undefined;
+      const item = itemOf(activity);
+      const actor = activity?.actor ?? item?.actor;
+      if (!actor || actor.type !== "character" || item?.type !== "weapon") return undefined;
+      const scene = tokenOfActor(actor)?.parent;
+      if (!ctx.isDungeonScene?.(scene)) return undefined;
+      const props = item.system?.properties;
+      const needsAmmo = !!(props?.has?.("amm") || (Array.isArray(props) && props.includes("amm")));
+      if (!needsAmmo) return undefined;
+      const ammoType = item.system?.ammunition?.type ?? null;
+      const ammo = [...(actor.items ?? [])].filter((i) => i.type === "consumable" && i.system?.type?.value === "ammo")
+        .map((i) => ({ id: i.id, name: i.name, qty: Number(i.system?.quantity) || 0, type: i.system?.type?.subtype ?? null }));
+      const selectedId = item.flags?.dnd5e?.last?.[activity.id]?.ammunition ?? null;
+      const d = P116.ammoDecision({ needsAmmo, ammoType, selectedId, ammo });
+      if (d.ok) return undefined;
+      ui.notifications.warn(`${item.name}: ${d.why}. No se gasta tu acción.`);
+      clientNote("ammo", { pc: actor.name, item: item.name, why: d.why, ammo: d.name ?? null, qty: 0 });
+      return false;
+    } catch (err) {
+      console.warn(`${MOD} | munición`, err);
+      return undefined;
+    }
+  }
+
   function onPreUseCover(activity) {
     try {
       if (game.user.isGM || activity?.type !== "attack") return undefined;
@@ -673,7 +721,7 @@ export function initCombat(ctx) {
       if (bypass.has(`c:${activity.uuid}`)) { bypass.delete(`c:${activity.uuid}`); return undefined; }
       const token = tokenOfActor(actor);
       const scene = token?.parent;
-      if (!scene?.getFlag?.(MOD, "watch") || !ctx.coverOf) return undefined;
+      if (!inDungeon(scene) || !ctx.coverOf) return undefined;
       const targets = [...(game.user?.targets ?? [])].map((t) => t.document).filter((t) => t?.parent?.id === scene.id && !ctx.isPC(t));
       if (!targets.length) return undefined;
       const RANK = { none: 0, half: 1, threeQuarters: 2, total: 3 };
@@ -698,9 +746,17 @@ export function initCombat(ctx) {
           let bonus = null;
           try { bonus = await netOf()?.request?.("dg.combat", { op: "cover", targetUuid: worst.t.uuid, level: worst.c.level, ac: worst.c.ac }, 10000); } catch (err) { bonus = { ok: false, error: err.message }; }
           bypass.add(`c:${activity.uuid}`);
+          // v1.1.6 (#5): la economía ya se comprobó en este uso (hook anterior): no se vuelve a preguntar al relanzar.
+          if (pending.has(activity.uuid)) bypass.add(activity.uuid);
           const r = await relaunch(activity, "cobertura");
           bypass.delete(`c:${activity.uuid}`);
-          if (!r.ok) ui.notifications.warn(`${item?.name ?? "Ataque"}: no se pudo lanzar el ataque tras la cobertura (${r.error}).`);
+          bypass.delete(activity.uuid);
+          if (!r.ok) {
+            ui.notifications.warn(`${item?.name ?? "Ataque"}: no se pudo lanzar el ataque tras la cobertura (${r.error}). No se gasta tu acción.`);
+            // v1.1.6 (#5): sin ataque no hay cobertura que caduque con él: se quita el efecto que se puso para este ataque.
+            if (bonus?.by === "módulo") netOf()?.request?.("dg.combat", { op: "cover-clear", targetUuid: worst.t.uuid }, 10000).catch(() => {});
+            pending.delete(activity.uuid);
+          }
           netOf()?.request?.("dg.combat", { op: "cover-note", ...note, bonusBy: bonus?.by ?? null, launched: r.ok, error: r.error }, 10000).catch(() => {});
         }).catch((err) => { console.warn(`${MOD} | cobertura`, err); clientNote("cover-error", { pc: actor.name, error: err?.message ?? String(err) }); });
       return false;
@@ -724,7 +780,7 @@ export function initCombat(ctx) {
       if (oaUses.has(activity.uuid)) {
         oaUses.delete(activity.uuid);
         const eco0 = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
-        pending.set(activity.uuid, { combatId: ec.combat.id, combatantId: ec.cbt.id, next: { ...eco0, reaction: (eco0.reaction || 0) + 1 }, kind: "reaction", note: "ataque de oportunidad" });
+        pending.set(activity.uuid, { at: Date.now(), combatId: ec.combat.id, combatantId: ec.cbt.id, next: { ...eco0, reaction: (eco0.reaction || 0) + 1 }, kind: "reaction", note: "ataque de oportunidad" });
         return undefined;
       }
       // v1.1.1 (punto 17): incapacitado (dormido, aturdido…): no puede actuar ni reaccionar.
@@ -772,7 +828,7 @@ export function initCombat(ctx) {
       if (chk.ok && chk.noConsume && usage && typeof usage === "object") usage.consume = { ...(typeof usage.consume === "object" ? usage.consume : {}), resources: false, spellSlot: false };
       if (chk.grant) clientNote("grant", { pc: actor.name, item: item?.name ?? null, used: chk.grant.used, total: chk.grant.total, created: !!chk.grant.created, consumed: !chk.noConsume, source: grantRule?.source ?? "registrada" });
       if (chk.ok) {
-        pending.set(activity.uuid, { combatId: ec.combat.id, combatantId: ec.cbt.id, next: chk.next, note: chk.note, kind: chk.kind,
+        pending.set(activity.uuid, { at: Date.now(), combatId: ec.combat.id, combatantId: ec.cbt.id, next: chk.next, note: chk.note, kind: chk.kind,
           lightExtra: !!chk.next?.lightExtraUsed && !eco.lightExtraUsed });
         return undefined;
       }
@@ -788,7 +844,7 @@ export function initCombat(ctx) {
         if (!yes) return;
         bypass.add(activity.uuid);
         const next = { ...eco, overrides: (eco.overrides || 0) + 1 };
-        pending.set(activity.uuid, { combatId: ec.combat.id, combatantId: ec.cbt.id, next, override: chk.why });
+        pending.set(activity.uuid, { at: Date.now(), combatId: ec.combat.id, combatantId: ec.cbt.id, next, override: chk.why });
         relaunch(activity, "economía");
       }).catch(() => {});
       return false;
@@ -803,7 +859,7 @@ export function initCombat(ctx) {
     if (!["attack", "save", "damage", "heal"].includes(activity?.type)) return null;
     const token = tokenOfActor(actor);
     const scene = token?.parent;
-    if (!scene?.getFlag?.(MOD, "watch")) return null;
+    if (!inDungeon(scene)) return null;
     const targets = [...(game.user?.targets ?? [])].map((t) => t.document).filter((t) => t?.parent?.id === scene.id);
     if (!targets.length) return null;
     const size = scene.grid?.size ?? 100, dist = scene.grid?.distance ?? 5;
@@ -837,6 +893,8 @@ export function initCombat(ctx) {
     // v1.0.0: una actividad de Correr (Dash, p. ej. en Acción astuta) duplica el movimiento del turno.
     // v1.0.2: también "esprintar"/"sprint".
     if (P.isDashUse({ name: activity?.name, itemName: itemOf(activity)?.name, identifier: activity?.identifier })) p.next = { ...p.next, dash: (p.next.dash || 0) + 1 };
+    // v1.1.6 (#19): Esconderse de Acción astuta (o una actividad de Esconderse): la tirada de Sigilo que la sigue no se cobra otra vez.
+    if (P116.isHideUse({ name: activity?.name, itemName: itemOf(activity)?.name })) p.next = { ...p.next, hidePaid: p.kind ?? "action" };
     // v1.1.0 (punto 8): Retirarse: este turno no provoca ataques de oportunidad.
     if (G.isDisengageUse({ name: activity?.name, itemName: itemOf(activity)?.name, identifier: itemOf(activity)?.system?.identifier })) p.next = { ...p.next, disengaged: true };
     // v1.0.2: conjuro o actividad de teletransporte (Paso brumoso, Puerta dimensional…): el siguiente movimiento no cuenta.
@@ -852,9 +910,9 @@ export function initCombat(ctx) {
     const prevEco = foundry.utils.deepClone(cbt.getFlag(MOD, "economy") ?? null);
     try { await cbt.setFlag(MOD, "economy", p.next); } catch (err) { console.warn(`${MOD} | economía: no se pudo anotar`, err); }
     const item = itemOf(activity);
-    if (activity?.type === "attack") ctx.v115?.()?.watchAttackRoll({ activity, combat: c, cbt, previous: prevEco, committed: p.next, item: item?.name ?? null });
+    if (activity?.type === "attack") ctx.v115?.()?.watchAttackRoll({ activity, combat: c, cbt, previous: prevEco, committed: p.next, item: item?.name ?? null, startedAt: p.at ?? null });
     // v1.1.4 (#13): cada uso deja en el log el hueco gastado (acción, ataque n/N, adicional, reacción, concesión).
-    { const n = p.next ?? {}; clientNote("economy", { pc: cbt.name, item: item?.name ?? null, activity: activity?.name ?? activity?.type ?? null, kind: p.kind ?? null, note: p.note ?? null, override: p.override ?? null,
+    { const n = p.next ?? {}; clientNote("economy", { pc: cbt.name, item: item?.name ?? null, activity: activity?.name ?? activity?.type ?? null, slot: p.kind ?? null, note: p.note ?? null, override: p.override ?? null,
       actions: n.actions ?? null, attacks: n.attacks ?? null, bonus: n.bonus ?? null, reaction: n.reaction ?? null, extraActions: n.extraActions ?? null }); }
     if (p.override) {
       ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: `<p><i>${esc(cbt.name)} usa ${esc(item?.name ?? "una acción")} aunque ${esc(p.override)}.</i></p>` });
@@ -886,6 +944,7 @@ export function initCombat(ctx) {
       const act = config?.subject;
       if (!act || act.type === "attack" || act.type === "save" || config.isCritical) return;
       const actor = act.actor ?? itemOf(act)?.actor;
+      if (!dungeonSceneOfActor(actor, game.scenes, "bonusCritDefault")) return; // v1.1.6 (#1)
       const targets = [...(game.user.targets ?? [])].map((t) => t.document?.actor?.uuid ?? t.actor?.uuid).filter(Boolean);
       if (!actor || targets.length !== 1) return;
       const last = lastAttack.get(`${actor.id}|${targets[0]}`);
@@ -993,7 +1052,7 @@ export function initCombat(ctx) {
   /** v1.1.2 (punto 7): ¿la casilla final la ocupa otra criatura? Los muertos, los NPC a 0 PG, los incapacitados y los Diminutos no ocupan. */
   function endOccupied(doc, changes) {
     const scene = doc.parent;
-    if (!scene?.getFlag?.(MOD, "watch")) return null;
+    if (!inDungeon(scene)) return null;
     const size = scene.grid?.size ?? 100;
     const x = changes.x ?? doc.x, y = changes.y ?? doc.y;
     const c0 = Math.round(x / size), r0 = Math.round(y / size);
@@ -1127,13 +1186,9 @@ export function initCombat(ctx) {
     if (!ec) return { ok: true, none: true };
     if (mode === "off") return { ok: true, kind: null, mode };
     const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
-    const order = actorFeatureIds(actor).includes("cunning-action") ? ["bonus", "action"] : ["action"];
-    for (const k of order) {
-      const chk = P.economyCheck(eco, { activation: k, isWeaponAttack: false }, { isTurn: ec.isTurn });
-      if (chk.ok) return { ok: true, kind: k, mode };
-    }
-    const chk = P.economyCheck(eco, { activation: "action", isWeaponAttack: false }, { isTurn: ec.isTurn });
-    return { ok: false, why: chk.why ?? "no te queda la acción", mode };
+    // v1.1.6 (#19): la actividad Esconderse de Acción astuta ya pagó la adicional → la tirada no se cobra otra vez.
+    const r = P116.hideCost({ eco, cunning: actorFeatureIds(actor).includes("cunning-action"), check: (e, use) => P.economyCheck(e, use, { isTurn: ec.isTurn }) });
+    return r.ok ? { ok: true, kind: r.kind, mode } : { ok: false, why: r.why, mode };
   }
 
   /** v1.1.5 (#1): tras la tirada de Sigilo en combate, apunta la acción (o la adicional) de Esconderse. */
@@ -1141,10 +1196,18 @@ export function initCombat(ctx) {
     const ec = actor ? economyContext(actor) : null;
     if (!ec) return null;
     const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
+    if (kind === "paid" || eco.hidePaid) {
+      // v1.1.6 (#19): ya pagado con la actividad de Esconderse; se gasta la marca (un Sigilo por pago).
+      const next = { ...eco, hidePaid: false, hideAt: Date.now() };
+      try { await ec.cbt.setFlag(MOD, "economy", next); } catch (err) { /* nada */ }
+      clientNote("economy", { pc: ec.cbt.name, item: "Esconderse (Sigilo)", activity: "Sigilo", slot: "pagado con la actividad", note: null, override,
+        actions: next.actions ?? null, attacks: next.attacks ?? null, bonus: next.bonus ?? null, reaction: next.reaction ?? null, extraActions: next.extraActions ?? null });
+      return next;
+    }
     const chk = P.economyCheck(eco, { activation: kind === "bonus" ? "bonus" : "action", isWeaponAttack: false }, { isTurn: ec.isTurn });
-    const next = chk.ok ? chk.next : { ...eco, overrides: (eco.overrides || 0) + 1 };
+    const next = { ...(chk.ok ? chk.next : { ...eco, overrides: (eco.overrides || 0) + 1 }), hideAt: Date.now() }; // v1.1.6 (#4): marca para el ejecutor
     try { await ec.cbt.setFlag(MOD, "economy", next); } catch (err) { console.warn(`${MOD} | esconderse: no se pudo anotar`, err); }
-    clientNote("economy", { pc: ec.cbt.name, item: "Esconderse (Sigilo)", activity: "Sigilo", kind: kind === "bonus" ? "bonus" : "action", note: null, override,
+    clientNote("economy", { pc: ec.cbt.name, item: "Esconderse (Sigilo)", activity: "Sigilo", slot: kind === "bonus" ? "bonus" : "action", note: null, override,
       actions: next.actions ?? null, attacks: next.attacks ?? null, bonus: next.bonus ?? null, reaction: next.reaction ?? null, extraActions: next.extraActions ?? null });
     return next;
   }
@@ -1242,7 +1305,7 @@ export function initCombat(ctx) {
     if (!actor || actor.type !== "character" || item?.type !== "weapon") return null;
     const token = tokenOfActor(actor);
     const scene = token?.parent;
-    if (!scene?.getFlag?.(MOD, "watch")) return null; // solo en las escenas del módulo
+    if (!inDungeon(scene)) return null; // solo en las escenas del módulo
     const modes = attackModesOf(activity, item);
     if (!modes.length) return null;
     const target = [...(game.user?.targets ?? [])][0]?.document ?? null;
@@ -1313,8 +1376,12 @@ export function initCombat(ctx) {
     // v1.0.2: daño de un ataque de la IA en curso: sin diálogo.
     Hooks.on("dnd5e.preRollDamage", (config, dialog) => { try { if (aiRollOf(config?.subject) && dialog && typeof dialog === "object") dialog.configure = false; } catch (err) { /* nada */ } });
     registerAiRollGuard(MOD);
-    Hooks.on("dnd5e.preUseActivity", (activity) => onPreUseCover(activity)); // v1.1.1 (punto 7)
+    // v1.1.6 (#5, #6): primero la munición y la economía; la ventana de cobertura solo sale si el ataque se puede hacer
+    // (log del 04/12, 14:14–14:15 y 18:33:16: la cobertura salía, ponía su efecto y luego la economía o la munición
+    // impedían el ataque, dejando el efecto y la acción gastada).
+    Hooks.on("dnd5e.preUseActivity", (activity) => onPreUseAmmo(activity));
     Hooks.on("dnd5e.preUseActivity", (activity, usage) => onPreUse(activity, usage)); // v1.1.2 (punto 4): usage para no consumir
+    Hooks.on("dnd5e.preUseActivity", (activity) => onPreUseCover(activity)); // v1.1.1 (punto 7)
     // v1.1.3 (#6): el modo se decide DESPUÉS de la economía (onPreUse crea `pending` con lightExtra: ataque extra de arma
     // Ligera / Nick → "offhand"); antes se decidía antes y el ataque de Nick se preparaba como principal.
     Hooks.on("dnd5e.preUseActivity", (activity, usage) => onPreUseMode(activity, usage));
@@ -1413,7 +1480,7 @@ export function initCombat(ctx) {
       if (!yes) { clientNote("savage", { pc: actor.name, feature: feat.name, option: "no" }); return false; }
       savageUsed.add(k);
       savagePending.set(actor.id, { activityId: act?.id ?? null, turnKey, feat });
-      if (Number(feat.system?.uses?.max) > 0) await feat.update({ "system.uses.spent": (Number(feat.system.uses.spent) || 0) + 1 }).catch(() => {});
+      if (Number(feat.system?.uses?.max) > 0) await feat.update({ "system.uses.spent": (Number(feat.system.uses.spent) || 0) + 1 }, { [MOD]: { v116: "savage" } }).catch(() => {});
       return true;
     }
     // Con Midi el daño puede tirarse solo justo tras el impacto: se pregunta en midi-qol.preDamageRoll (Midi lo espera).
@@ -1509,6 +1576,7 @@ export function initCombat(ctx) {
         const item = itemOf(act);
         const actor = act?.actor ?? item?.actor;
         if (!actor?.isOwner || actor.type !== "character" || !Array.isArray(config?.rolls)) return;
+        if (!dungeonSceneOfActor(actor, game.scenes, "type-damage")) return; // v1.1.6 (#1)
         // v1.1.1: Babele guarda el original en flags.babele.originalPayload.description (texto) o .system.description.value.
         const bp = item?.flags?.babele?.originalPayload ?? {};
         const desc = `${typeof bp.description === "string" ? bp.description : bp.system?.description?.value ?? ""} ${item?.system?.description?.value ?? ""}`;
@@ -1547,6 +1615,7 @@ export function initCombat(ctx) {
         const item = itemOf(activity);
         const actor = activity?.actor ?? item?.actor;
         if (!actor?.isOwner || !usage) return;
+        if (!dungeonSceneOfActor(actor, game.scenes, "keepConcentration")) return; // v1.1.6 (#1)
         const conc = actor.concentration ?? {};
         const on = [...(conc.items ?? [])].some((i) => i?.id === item?.id || i === item?.id)
           || list(conc.effects).some((e) => e?.origin === item?.uuid || String(e?.origin ?? "").startsWith(`${item?.uuid}.`));
@@ -1726,6 +1795,7 @@ export function initCombat(ctx) {
     waitOaResult, // v1.1.1
     commitUse: (activity) => onPostUse(activity), economyBypass: (uuid) => { if (uuid) bypass.add(uuid); }, // v1.1.4 (#25)
     hideCheck, hideCommit, standUp, standInfo, economyNote: (kind, data) => clientNote(kind, data), // v1.1.5 (#1, #2, #5)
-    clientInit, ensureArt, masteryOf, isWeaponAttack, itemOf, api, P, attackModesOf, movementCheck, movementRecord, moveCostFt
+    clientInit, ensureArt, masteryOf, isWeaponAttack, itemOf, api, P, attackModesOf, movementCheck, movementRecord, moveCostFt,
+    pcDisengaged // v1.1.6 (#19): main.mjs lo llamaba como combatApi.pcDisengaged, pero no se exportaba: Retirarse nunca evitaba los AO
   };
 }

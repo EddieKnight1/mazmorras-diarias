@@ -2,6 +2,57 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.6] - 2026-12-04
+
+Backlog 1.1.6: frontera de la mazmorra (decisión del usuario), retirada del contenido de prueba de las PoC y logs del
+04/12 (14:26, 16:52, 17:03 y 18:48; Yago, Laker y Xandor). Reglas puras en `rules/v116.mjs` (`tests/v116.test.mjs`);
+frontera en `dungeon/scope.mjs`; integración en `tests/v116-integration.test.mjs`.
+
+### Changed
+- **Frontera de la mazmorra (1):** todo lo del módulo (visión, combate, economía, integridad, críticos, agarres,
+  concentración, daños condicionales…) solo actúa en las escenas que son **instancias de una partida** (marca
+  `instance`). La marca `watch` ya no basta sola: al arrancar el ejecutor la quita de las escenas que no son instancias
+  (`scope-startup`). Poblar una escena que no es instancia da error. Diagnóstico: `api.scopeReport()`.
+- **PNJ muertos (11):** el token del PNJ muerto se oculta (solo el token; el actor no se toca) y ya no bloquea el paso.
+  El combatiente queda derrotado y oculto, también en los grupos de iniciativa. Cuenta para la victoria y la XP.
+  Ajuste *Ocultar el token de los PNJ muertos* (activado).
+- **Integridad (17):** no se anotan los cambios automáticos: Ensangrentado y carga (dnd5e), espacios de conjuro
+  gastados al lanzar, efectos creados por un objeto propio (Escudo de fe de Midi), usos que dnd5e devuelve cada turno y
+  los que cambia el propio módulo (`integrity-auto`).
+- **`pc-cast` (20):** anota el nivel real del lanzamiento (el del espacio gastado) y el espacio.
+
+### Fixed
+- **Combate colgado (12):** si el único hostil huía y volvía (o moría con la marca de huido), el combate no terminaba.
+  Ahora un huido que muere cuenta como derrotado y, si todos los hostiles huyeron, el combate se cierra (`huida`). Al
+  pasar de turno también se comprueba el final.
+- **Retirarse con la Acción astuta (19):** desde la 1.1.0 no evitaba los ataques de oportunidad (la función no se
+  exportaba). **Esconderse** con la Acción astuta gasta la acción adicional una sola vez (la actividad y la tirada de
+  Sigilo ya no se cobran por separado); sin acción ni adicional, el ejecutor lo deniega aunque el cliente no lo haga.
+- **Notas del cliente (3):** el campo `kind` de las notas pisaba su tipo: las de la economía salían como "nota
+  desconocida". Las desconocidas se registran (`pc-note-unknown`).
+- **Devolución falsa de la acción (15):** con Midi la tirada llega antes que `postUseActivity`; el vigilante de 10 s ya
+  la tiene en cuenta (antes devolvía la acción y permitía un ataque de más).
+- **Cobertura y economía (5):** la ventana de cobertura va después de la economía y la munición; si el relanzamiento
+  falla se borra el efecto de cobertura (`pc-cover-cleared`) y se libera el uso pendiente.
+- **Munición (6):** disparar sin munición se cancela con aviso (`pc-ammo`).
+- **Ataque furtivo (7):** el modo de la tirada se lee de la fórmula (Midi pone `2d20kh` sin tocar `advantageMode`).
+  Cada comprobación queda en el log (`pc-sneak-check`).
+- **Ataque que inicia un combate ya empezado:** se une al combate en vez de pedir otro.
+- **Ejecutor sin escena en pantalla (16):** abre la escena en curso al arrancar y cuando cambia (`executor-view`); antes
+  todos los ataques de la IA iban por el plan B.
+
+### Added
+- **Versión del cliente (14):** el ejecutor rechaza crear, unirse o empezar una partida desde un navegador con otra
+  versión del módulo (`client-version-mismatch`; "recarga la página").
+- **Ventana de tirada (18):** cada vez que se abre la ventana de ventaja / normal / desventaja de un PJ queda en el log
+  con el arma, el modo guardado y los motivos (`pc-roll-dialog`). Al empezar el turno de un PJ, el modo guardado de sus
+  armas vuelve al normal si era mano torpe o arrojada (`pc-attack-mode-reset`).
+- `tools/check-test-list.mjs`: la CI falla si una prueba de `tests/` no está en `npm test` o en los workflows (9).
+
+### Removed
+- **Contenido de prueba de las PoC (2):** escenas y montajes de PoC2/PoC3/PoC Encuentros (`setup`, `place`, `torch`,
+  `watch`…), la macro *Crear plantilla de prueba* (se borra al instalar las macros) y `buildTemplate`.
+
 ## [1.1.5] - 2026-12-04
 
 Backlog 1.1.5: log del 04/12 (1.1.4, Mina de Hein nivel 1, Yago contra el Lobo B) y decisiones del usuario sobre el

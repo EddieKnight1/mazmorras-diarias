@@ -12,7 +12,7 @@ import { Executor } from "./executor.mjs";
 import { DungeonSelectApp } from "./ui/select-app.mjs";
 import { RewardsConfigApp } from "./ui/rewards-config.mjs";
 import { completionStatus, aliveHostiles } from "./completion.mjs";
-import { buildTemplate, installMacros, show, ask } from "./testkit.mjs";
+import { installMacros, show, ask } from "./testkit.mjs";
 import { templateScenes } from "./instance.mjs";
 import { SETTING_REWARDS, mergeConfig, weightTable, shareOf, coinsText, TOTAL_WEIGHT } from "./rewards.mjs";
 import { ensureLootTables, simulateLevel, drawLoot } from "./loot.mjs";
@@ -25,6 +25,9 @@ export function initDungeon(baseCore) {
   const core = { ...baseCore, game: () => game };
   const MOD = core.MOD;
   // v0.6.1: main.mjs no cambia en esta versión; la versión real es la de module.json.
+  // v1.1.6 (#14): la versión del CÓDIGO cargado (main.mjs) viaja en cada petición; la del manifiesto puede ser más nueva
+  // que el código que tiene en caché un navegador sin recargar.
+  core.CODE_VERSION ??= core.VERSION;
   core.VERSION = game.modules.get(MOD)?.version ?? core.VERSION;
   const store = new Store(core);
   const net = new Net(core);
@@ -126,7 +129,7 @@ export function initDungeon(baseCore) {
   /* ---------- hooks (todas las cuentas) ---------- */
   Hooks.once("ready", () => {
     net.listen();
-    net.serve((type, userId, data, via) => executor.handle(type, userId, data, via));
+    net.serve((type, userId, data, via, v) => executor.handle(type, userId, data, via, v));
 
     // Cliente: avisos del ejecutor.
     // v0.6.1.1: la escena puede tardar en llegar al cliente; se espera hasta 10 s. Cada paso deja una traza en el
@@ -390,7 +393,6 @@ export function initDungeon(baseCore) {
         played: n, perDay: dailyCfg.perDay || null };
     },
     /** Pruebas (v0.6.0.2): plantilla "PoC Plantilla" con regiones del formato nuevo. */
-    async buildTemplate() { requireExec(); const sc = await buildTemplate(core); await executor.refreshTemplates(); return sc.name; },
     /** Macros de jugador y de GM (carpetas "Mazmorras diarias" y "· pruebas"). */
     async installMacros() { if (!game.user.isGM) throw new Error("Solo un GM."); return installMacros(); },
     /** Muestra un resultado en una ventana (para las macros). */

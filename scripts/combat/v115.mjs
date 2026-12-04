@@ -15,17 +15,20 @@
 //
 // ctx: { MOD, addEvent, isPC, isAlive, isExecutor, combatApi(), canSee(sc, a, b), tokenDistFt(sc, a, b) }
 
+import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V115 from "../rules/v115.mjs";
+import * as V116 from "../rules/v116.mjs"; // v1.1.6
 import { ownerUserOf } from "./prompt.mjs";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const toList = (x) => (Array.isArray(x) ? x : x && typeof x[Symbol.iterator] === "function" ? [...x] : []); // v1.1.6
 const INCAP = ["incapacitated", "paralyzed", "petrified", "stunned", "unconscious", "dead"];
 
 export function initV115(ctx) {
   const MOD = ctx.MOD;
   const isExec = () => !!ctx.isExecutor();
   let netRef = null;
-  const note = (kind, data) => { try { netRef?.request?.("dg.combat", { op: "pc-note", kind, ...data }, 10000)?.catch?.(() => {}); } catch (err) { /* sin red */ } };
+  const note = (kind, data) => { try { netRef?.request?.("dg.combat", { ...(data ?? {}), op: "pc-note", kind }, 10000)?.catch?.(() => {}); } catch (err) { /* sin red */ } }; // v1.1.6 (#3): el tipo, después
   const warn = (text) => { try { ui.notifications.warn(text); } catch (err) { /* nada */ } };
   const encounterCombats = () => game.combats.filter((c) => c.getFlag(MOD, "encounter"));
   /** ¿En qué combate del módulo está el actor? "none" | "waiting" (esperando iniciativa) | "started". */
@@ -53,7 +56,7 @@ export function initV115(ctx) {
       const actor = config?.subject;
       if (!actor || actor.type !== "character" || !actor.isOwner) return undefined;
       const scene = canvas?.scene;
-      if (!scene?.getFlag?.(MOD, "watch") || !tokenOf(actor, scene)) return undefined;
+      if (!inDungeon(scene) || !tokenOf(actor, scene)) return undefined;
       if (bypassStealth.has(actor.id)) { bypassStealth.delete(actor.id); return undefined; }
       const combat = combatStateOf(actor);
       const flag = actor.getFlag(MOD, "stealthUsed") ?? null;
@@ -94,7 +97,7 @@ export function initV115(ctx) {
       const actor = data?.subject;
       if (!actor || actor.type !== "character" || !actor.isOwner) return;
       const scene = canvas?.scene;
-      if (!scene?.getFlag?.(MOD, "watch")) return;
+      if (!inDungeon(scene)) return;
       const p = pendingHide.get(actor.id);
       pendingHide.delete(actor.id);
       if (p && Date.now() - p.at < 120000) {
@@ -107,17 +110,33 @@ export function initV115(ctx) {
 
   /* ---------- 2: la acción de un ataque sin tirada se devuelve ---------- */
   const watching = new Map(); // activity.uuid → { combatId, cbtId, previous, committed, at, timer, rolled, reverted, pc, item }
+  // v1.1.6 (#15): tiradas de ataque recientes por actividad y por objeto. Con Midi la tirada llega ANTES de postUseActivity
+  // (log del 04/12, 16:55:02): el vigilante no la veía y devolvía la acción del último ataque del turno (ataques de más).
+  const recentRolls = new Map(); // clave (uuid de la actividad u objeto) → [ms]
+  const keysOf = (activity) => [activity?.uuid, activity?.item?.uuid ?? activity?.parent?.parent?.uuid ?? null].filter(Boolean);
+  function noteRoll(activity) {
+    const now = Date.now();
+    for (const k of keysOf(activity)) {
+      const list = (recentRolls.get(k) ?? []).filter((t) => now - t < 120000);
+      list.push(now);
+      recentRolls.set(k, list);
+    }
+  }
+  const rollsOf = (activity) => keysOf(activity).flatMap((k) => recentRolls.get(k) ?? []);
 
   /**
    * Llamado por la economía (combat/index.mjs, onPostUse) justo después de anotar un uso de ataque.
    * @param {{ activity: object, combat: Combat, cbt: Combatant, previous: object|null, committed: object, item: string|null }} w
    */
-  function watchAttackRoll({ activity, combat, cbt, previous, committed, item }) {
+  function watchAttackRoll({ activity, combat, cbt, previous, committed, item, startedAt = null }) {
     try {
       if (game.user.isGM || !activity?.uuid || !cbt) return;
       const old = watching.get(activity.uuid);
       if (old?.timer) clearTimeout(old.timer);
-      const w = { combatId: combat?.id ?? null, cbtId: cbt.id, previous: previous ?? null, committed, at: Date.now(), rolled: false, reverted: false, pc: cbt.name, item };
+      // v1.1.6 (#15): la tirada ya llegó entre preUseActivity y este momento (Midi): no hay nada que vigilar.
+      const since = Number(startedAt) || Date.now();
+      if (V116.rolledSinceUse({ startedAt: since, rolls: rollsOf(activity) })) { watching.delete(activity.uuid); return; }
+      const w = { combatId: combat?.id ?? null, cbtId: cbt.id, previous: previous ?? null, committed, at: Date.now(), since, activity, rolled: false, reverted: false, pc: cbt.name, item };
       w.timer = setTimeout(() => onRollTimeout(activity.uuid).catch(() => {}), V115.ROLL_WAIT_MS);
       watching.set(activity.uuid, w);
     } catch (err) { /* nada */ }
@@ -137,6 +156,7 @@ export function initV115(ctx) {
     w.timer = null;
     const cbt = cbtOf(w);
     if (!cbt) { watching.delete(uuid); return; }
+    if (!w.rolled && V116.rolledSinceUse({ startedAt: w.since, rolls: rollsOf(w.activity) })) w.rolled = true; // v1.1.6 (#15)
     const dec = V115.economyRollDecision({ phase: "timeout", rolled: w.rolled, current: cbt.getFlag(MOD, "economy") ?? null, committed: w.committed });
     if (dec.action === "keep") { watching.delete(uuid); return; }
     if (dec.action === "skip") {
@@ -154,6 +174,7 @@ export function initV115(ctx) {
   }
 
   async function onAttackRolled(activity) {
+    noteRoll(activity); // v1.1.6 (#15)
     const uuid = activity?.uuid;
     const w = uuid ? watching.get(uuid) : null;
     if (!w) return;
@@ -214,12 +235,81 @@ export function initV115(ctx) {
     return r;
   }
 
+  /* ---------- v1.1.6 (#18): ventana de tirada (ventaja / normal / desventaja) ---------- */
+  const modesOf = (activity) => toList(activity?.attackModes).map((m) => String(m?.value ?? m ?? "")).filter(Boolean);
+  /** Al empezar su turno, el modo guardado de cada arma vuelve al normal (tras un ataque con la mano torpe o arrojado, dnd5e
+   *  recordaba ese modo y la primera tirada del turno abría la ventana: usuario, 04/12, dagas «siempre al iniciarse el turno»). */
+  async function resetAttackModes(combat, changed) {
+    try {
+      if (game.user.isGM || !combat?.started || !combat.getFlag(MOD, "encounter")) return;
+      if (!("turn" in (changed ?? {})) && !("round" in (changed ?? {}))) return;
+      const actor = combat.combatant?.actor;
+      if (!actor || actor.type !== "character" || !actor.isOwner || !inDungeon(canvas?.scene)) return;
+      const owner = ownerUserOf(actor, game.users);
+      if (owner && owner.id !== game.user.id) return;
+      const fixed = [];
+      for (const item of actor.items ?? []) {
+        if (item.type !== "weapon") continue;
+        const last = item.flags?.dnd5e?.last ?? {};
+        const upd = {};
+        for (const [actId, cfg] of Object.entries(last)) {
+          const mode = cfg?.attackMode;
+          if (!mode || !/offhand|thrown/i.test(String(mode))) continue;
+          const act = item.system?.activities?.get?.(actId);
+          const normal = V116.normalAttackMode(modesOf(act));
+          if (!normal || normal === mode) continue;
+          upd[`flags.dnd5e.last.${actId}.attackMode`] = normal;
+          fixed.push(`${item.name}: ${mode} → ${normal}`);
+        }
+        if (Object.keys(upd).length) await item.update(upd, { [MOD]: { v116: "attack-mode-reset" } }).catch(() => {});
+      }
+      if (fixed.length) note("attack-mode-reset", { pc: actor.name, changes: fixed });
+    } catch (err) { console.warn(`${MOD} | v1.1.6 modo de ataque`, err); }
+  }
+  /** Anota cada vez que se abre la ventana de configuración de una tirada de un PJ en la mazmorra, con el arma y el motivo. */
+  function onRollDialog(app) {
+    try {
+      if (game.user.isGM || !inDungeon(canvas?.scene)) return;
+      const cfg = app?.config ?? {};
+      const activity = cfg.subject?.documentName === "Activity" || cfg.subject?.item ? cfg.subject : null;
+      const item = activity?.item ?? null;
+      const actor = activity?.actor ?? item?.actor ?? (cfg.subject?.documentName === "Actor" ? cfg.subject : null);
+      if (!actor || actor.type !== "character" || !actor.isOwner) return;
+      const modes = modesOf(activity);
+      const stored = activity ? item?.flags?.dnd5e?.last?.[activity.id] ?? null : null;
+      const opt = app?.options ?? {};
+      const rolls = toList(cfg.rolls);
+      const reasons = [];
+      const midi = !!game.modules.get("midi-qol")?.active;
+      if (!midi) reasons.push("Midi-QOL no está activo");
+      if (modes.length > 1) reasons.push(`el arma tiene ${modes.length} modos (${modes.join(", ")})`);
+      if (stored?.attackMode && /offhand|thrown/i.test(String(stored.attackMode))) reasons.push(`modo guardado: ${stored.attackMode}`);
+      if (toList(opt.ammunitionOptions ?? cfg.ammunitionOptions).length > 1) reasons.push("elegir munición");
+      if (toList(opt.masteryOptions ?? cfg.masteryOptions).length > 1) reasons.push("elegir maestría");
+      const adv = rolls.map((r) => r?.options?.advantage ? "ventaja" : r?.options?.disadvantage ? "desventaja" : "normal");
+      const combat = encounterCombats().find((c) => c.combatants.some((x) => x.actor?.id === actor.id));
+      const myTurn = !!combat?.started && combat.combatant?.actor?.id === actor.id;
+      note("roll-dialog", { pc: actor.name, dialog: app?.constructor?.name ?? "?", weapon: item?.name ?? null, activity: activity?.name ?? activity?.type ?? null,
+        storedMode: stored?.attackMode ?? null, requestedMode: cfg.attackMode ?? null, modes, rollMode: adv, reasons: reasons.length ? reasons : ["sin motivo conocido"],
+        myTurn, round: combat?.round ?? null, turnStartMs: myTurn ? Date.now() - (turnStartedAt.get(actor.id) ?? Date.now()) : null });
+    } catch (err) { /* nada */ }
+  }
+  const turnStartedAt = new Map();
+
   function clientInit(net) {
     netRef = net ?? netRef;
     if (game.user.isGM) return;
+    Hooks.on("updateCombat", (combat, changed) => {
+      try { const a = combat?.combatant?.actor; if (a && ("turn" in (changed ?? {}) || "round" in (changed ?? {}))) turnStartedAt.set(a.id, Date.now()); } catch (err) { /* nada */ }
+      resetAttackModes(combat, changed).catch?.(() => {});
+    });
+    // dnd5e 6: AttackRollConfigurationDialog y las demás heredan de D20RollConfigurationDialog (AppV2 llama al hook de cada clase).
+    Hooks.on("renderD20RollConfigurationDialog", (app) => onRollDialog(app));
     Hooks.on("dnd5e.preRollSkillV2", (config) => onPreRollSkill(config));
     Hooks.on("dnd5e.rollSkillV2", (rolls, data) => onRollSkill(rolls, data));
     Hooks.on("dnd5e.rollAttackV2", (rolls, data) => { onAttackRolled(data?.subject).catch?.(() => {}); });
+    // v1.1.6 (#15): con Midi, la tirada también se anota desde su flujo (por si dnd5e no avisa o lo hace con otra copia).
+    Hooks.on("midi-qol.AttackRollComplete", (wf) => { try { if (wf?.activity) onAttackRolled(wf.activity).catch?.(() => {}); } catch (err) { /* nada */ } });
     Hooks.on("updateCombat", (combat, changed) => { onTurnChange(combat, changed).catch?.(() => {}); });
   }
 

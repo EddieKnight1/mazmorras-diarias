@@ -208,6 +208,12 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   falla (por ejemplo, te paraliza sin motivo), usa **Mazmorra: reportar un fallo** antes de corregirlo a mano. Los
   cambios a mano en tu ficha dentro de la mazmorra quedan guardados en el registro para revisarlos después (no se
   bloquean): el chat lo anuncia.
+- **Acción astuta (1.1.6):** *Correr*, *Retirarse* (ya evita los ataques de oportunidad) y *Esconderse* gastan la
+  acción adicional. Esconderse se cobra una vez (la actividad o la tirada de Sigilo, no las dos).
+- **Criaturas muertas (1.1.6):** su token desaparece del mapa (ya no estorba al moverse) y en la iniciativa quedan
+  derrotadas y ocultas.
+- **Versión (1.1.6):** si tu navegador tiene otra versión del módulo que el servidor, no podrás crear ni unirte a una
+  partida hasta recargar la página (Ctrl+F5).
 - Tu turno tiene un límite (por defecto 180 s, con aviso a los 120 s). Si se agota, pasa al siguiente.
 - Algunos encuentros tienen un **jefe**, que se anuncia al empezar. Derrotarlo no completa la mazmorra.
 
@@ -241,6 +247,10 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
 ## Ajustes principales
 
 *Configurar ajustes → Mazmorras diarias*:
+
+- **Nuevo en la 1.1.6:** *Ocultar el token de los PNJ muertos* (activado). El módulo solo actúa en las escenas que son
+  instancias de una partida; el contenido de prueba de las PoC se ha retirado (`api.scopeReport()` muestra qué se ha
+  descartado fuera de la mazmorra).
 
 - **Nuevos en la 1.1.2:** *Desviar ataques del monje* (activado), *distancia para redirigir* (5 ft, regla de casa),
   *ventana para librarse de Agarrado o Apresado* (activado), *Hex y Marca del cazador terminan con el combate*

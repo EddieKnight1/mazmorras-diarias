@@ -12,6 +12,7 @@
 //
 // ctx: { MOD, addEvent, say, isPC, hpOf, isAlive, isExecutor, tokenDistFt(sc,a,b), onPcDamaged(actor,b,a,raw,crit) }
 
+import { inInstance } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V113 from "../rules/v113.mjs";
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -61,6 +62,7 @@ export function initV113(ctx) {
       try {
         if (!wf?.isCritical) return;
         const hits = docsOf(wf.hitTargets);
+        if (!hits.length || !hits.every((t) => inInstance(t.parent, "v113-crit"))) return; // v1.1.6 (#1): solo en la mazmorra
         const imm = hits.map((t) => critImmunityOf(t.actor)).find(Boolean);
         if (!imm || hits.some((t) => !critImmunityOf(t.actor))) return; // con varios objetivos, solo si todos son inmunes
         wf.isCritical = false;
@@ -84,6 +86,7 @@ export function initV113(ctx) {
         if ((act?.actor ?? act?.item?.actor)?.type !== "character") return; // la IA ya lo resuelve en el ejecutor
         const targets = [...(game.user?.targets ?? [])].map((t) => t.document ?? t);
         if (targets.length !== 1) return;
+        if (!inInstance(targets[0].parent, "v113-crit-damage")) return; // v1.1.6 (#1)
         const imm = critImmunityOf(targets[0].actor);
         if (!imm) return;
         noCritConfigs.add(config);

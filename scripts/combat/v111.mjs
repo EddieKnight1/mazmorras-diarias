@@ -15,6 +15,7 @@
 // ctx: { MOD, addEvent, say, isPC, hpOf, isAlive, tokensOfActor, isExecutor, net, combatApi, aiActions, tokenDistFt,
 //        combatOfToken, rollPcSave }
 
+import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V from "../rules/v111.mjs";
 import * as V112 from "../rules/v112.mjs"; // v1.1.2
 import * as V113 from "../rules/v113.mjs"; // v1.1.3
@@ -37,7 +38,7 @@ export function initV111(ctx) {
   const effChanges = (e) => list(e?.changes ?? e?.system?.changes ?? e?._source?.changes ?? e?._source?.system?.changes);
   const effStatuses = (e) => [...(e?.statuses ?? [])];
   const actorOfEffect = (e) => (e?.parent instanceof Actor ? e.parent : e?.parent?.actor ?? null);
-  const watchedToken = (actor) => ctx.tokensOfActor(actor).find((t) => t.parent?.getFlag?.(MOD, "watch")) ?? null;
+  const watchedToken = (actor) => ctx.tokensOfActor(actor).find((t) => inDungeon(t.parent)) ?? null;
   const report = (e) => {
     if (isExec()) return ctx.addEvent(e);
     try { return ctx.net()?.request?.("dg.trace", { step: e.type, ...e }).catch(() => {}); } catch (err) { return null; }
@@ -358,7 +359,7 @@ export function initV111(ctx) {
   }
   /** El agarrador se mueve: si se aleja más allá de su alcance (5 ft, o el de la actividad), suelta. */
   async function checkGrappleDistance(tokenDoc) {
-    if (!isExec() || !tokenDoc?.actor || !tokenDoc.parent?.getFlag?.(MOD, "watch")) return;
+    if (!isExec() || !tokenDoc?.actor || !inDungeon(tokenDoc.parent)) return;
     for (const t of tokenDoc.parent.tokens) {
       if (!t.actor || t.id === tokenDoc.id) continue;
       const grab = list(t.actor.effects).find((e) => effStatuses(e).includes("grappled") && originOf(e).actor?.id === tokenDoc.actor.id);
@@ -530,7 +531,7 @@ export function initV111(ctx) {
       const actor = activity?.actor ?? item?.actor;
       if (!actor || actor.type !== "character" || !actor.isOwner || game.user.isGM) return null;
       const scene = canvas?.scene;
-      if (!scene?.getFlag?.(MOD, "watch")) return null;
+      if (!inDungeon(scene)) return null;
       const tok = (actor.isToken ? actor.token : null) ?? scene.tokens.find((t) => t.actor?.id === actor.id);
       const targets = [...(game.user.targets ?? [])].map((t) => t.document?.uuid).filter(Boolean);
       return { item, actor, tok, targets };
@@ -622,7 +623,7 @@ export function initV111(ctx) {
     const units = activity?.duration?.units ?? item.system?.duration?.units ?? "inst";
     if (!["inst", "", "instantaneous"].includes(units) || activity?.duration?.concentration) return;
     const scene = canvas?.scene;
-    if (!scene?.getFlag?.(MOD, "watch")) return;
+    if (!inDungeon(scene)) return;
     const k = `${item.uuid}|${Math.floor(Date.now() / 3000)}`;
     if (tplPending.has(k)) return;
     tplPending.add(k);
@@ -654,6 +655,7 @@ export function initV111(ctx) {
     Hooks.on("combatTurnChange", (combat, prior, current) => { onTurnChange(combat, prior, current).catch((err) => ctx.addEvent({ type: "error", where: "v111-turn", msg: err.message })); });
     Hooks.on("updateActor", (actor, changes) => {
       if (!isExec() || !foundry.utils.hasProperty(changes, "system.attributes.hp")) return;
+      if (!dungeonSceneOfActor(actor, game.scenes, "v111-hp")) return; // v1.1.6 (#1)
       const k = actor.uuid;
       const now = Number(actor.system?.attributes?.hp?.value);
       const prev = hpSeen.get(k);
