@@ -126,6 +126,9 @@ export const MACROS = [
     command: `await ${API}.reportIssue();` },
   { name: "Mazmorra: descanso corto", who: "jugador", img: "icons/svg/sleep.svg",
     command: `await ${API}.shortRest();` },
+  // v1.1.5 (#5): levantarse de Derribado (gasta la mitad de la velocidad en tu turno)
+  { name: "Mazmorra: levantarse", who: "jugador", img: "icons/svg/up.svg",
+    command: `await ${API}.standUp();` },
   // GM-Servidor
   { name: "Mazmorras GM · Borrar registro", who: "gm", img: "icons/svg/trash.svg",
     command: `await ${API}.reset(); ui.notifications.info("Registro borrado");` },

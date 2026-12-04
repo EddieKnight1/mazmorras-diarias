@@ -20,6 +20,7 @@ import * as G from "../rules/generic.mjs";
 import * as V112 from "../rules/v112.mjs"; // v1.1.2
 import * as V113 from "../rules/v113.mjs"; // v1.1.3
 import * as V114 from "../rules/v114.mjs"; // v1.1.4
+import * as V115 from "../rules/v115.mjs"; // v1.1.5
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -575,7 +576,9 @@ export function initCombat(ctx) {
       const KINDS = { "use-blocked": "pc-use-blocked", "cover-error": "pc-cover-error", grant: "pc-grant", savage: "pc-on-hit", heal: "pc-heal",
         "deflect-skip": "pc-reaction", "mark-choice": "pc-mark-choice", "relaunch-error": "pc-relaunch-error",
         economy: "pc-economy", "pc-cast": "pc-cast", "heal-retarget": "pc-heal-retarget", "damage-ignored": "pc-damage-ignored", "mark-move-denied": "mark-move-denied",
-        "use-cancelled": "pc-use-cancelled", ammo: "pc-ammo", maneuver: "pc-maneuver-use", "blade-cantrip": "pc-blade-cantrip" }; // v1.1.4
+        "use-cancelled": "pc-use-cancelled", ammo: "pc-ammo", maneuver: "pc-maneuver-use", "blade-cantrip": "pc-blade-cantrip", // v1.1.4
+        "economy-denied": "pc-economy-denied", "economy-revert": "pc-economy-revert", "economy-reapply": "pc-economy-reapply", // v1.1.5 (#2)
+        "stealth-denied": "stealth-reroll-denied", "stealth-roll": "pc-stealth-attempt", stand: "pc-stand", "stand-declined": "pc-stand-declined", "stand-denied": "pc-stand-denied" }; // v1.1.5 (#1, #5)
       const type = KINDS[data.kind];
       if (!type) err("bad-request", "Nota desconocida.");
       const clean = {};
@@ -773,6 +776,9 @@ export function initCombat(ctx) {
           lightExtra: !!chk.next?.lightExtraUsed && !eco.lightExtraUsed });
         return undefined;
       }
+      // v1.1.5 (#2): el bloqueo de la economía deja rastro (log del 04/12: el segundo intento con el arco no dejó nada).
+      clientNote("economy-denied", { pc: actor.name, item: item?.name ?? null, activity: activity?.name ?? activity?.type ?? null, why: chk.why, mode,
+        actions: eco.actions ?? null, attacks: eco.attacks ?? null, bonus: eco.bonus ?? null });
       if (mode === "strict") { ui.notifications.warn(`${item?.name ?? "Acción"}: ${chk.why}.`); return false; }
       foundry.applications.api.DialogV2.confirm({
         window: { title: "Economía de acciones" },
@@ -842,8 +848,11 @@ export function initCombat(ctx) {
         ui.notifications.info(`${cbt.name}: mueve el token hasta ${tpFt} ft en línea recta; no gasta movimiento.`);
       }
     }
+    // v1.1.5 (#2): registro anterior, para devolver la acción si el ataque no llega a tirarse.
+    const prevEco = foundry.utils.deepClone(cbt.getFlag(MOD, "economy") ?? null);
     try { await cbt.setFlag(MOD, "economy", p.next); } catch (err) { console.warn(`${MOD} | economía: no se pudo anotar`, err); }
     const item = itemOf(activity);
+    if (activity?.type === "attack") ctx.v115?.()?.watchAttackRoll({ activity, combat: c, cbt, previous: prevEco, committed: p.next, item: item?.name ?? null });
     // v1.1.4 (#13): cada uso deja en el log el hueco gastado (acción, ataque n/N, adicional, reacción, concesión).
     { const n = p.next ?? {}; clientNote("economy", { pc: cbt.name, item: item?.name ?? null, activity: activity?.name ?? activity?.type ?? null, kind: p.kind ?? null, note: p.note ?? null, override: p.override ?? null,
       actions: n.actions ?? null, attacks: n.attacks ?? null, bonus: n.bonus ?? null, reaction: n.reaction ?? null, extraActions: n.extraActions ?? null }); }
@@ -1105,6 +1114,76 @@ export function initCombat(ctx) {
     const txt = `${actor.name} corre (${kind === "bonus" ? "acción adicional" : "acción"}): movimiento ${next.moveFt || 0}/${speed * (1 + next.dash)} ft.`;
     ui.notifications.info(txt);
     return txt;
+  }
+
+  /**
+   * v1.1.5 (#1, decisión del usuario 04/12): en combate, esconderse es la acción de Esconderse (con Acción astuta, la
+   * acción adicional primero). Comprobación síncrona para dnd5e.preRollSkillV2. → { ok, kind, why, mode, none }
+   * none = no está en un combate empezado (no hay economía que mirar).
+   */
+  function hideCheck(actor) {
+    const mode = S("economyMode", "soft");
+    const ec = actor ? economyContext(actor) : null;
+    if (!ec) return { ok: true, none: true };
+    if (mode === "off") return { ok: true, kind: null, mode };
+    const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
+    const order = actorFeatureIds(actor).includes("cunning-action") ? ["bonus", "action"] : ["action"];
+    for (const k of order) {
+      const chk = P.economyCheck(eco, { activation: k, isWeaponAttack: false }, { isTurn: ec.isTurn });
+      if (chk.ok) return { ok: true, kind: k, mode };
+    }
+    const chk = P.economyCheck(eco, { activation: "action", isWeaponAttack: false }, { isTurn: ec.isTurn });
+    return { ok: false, why: chk.why ?? "no te queda la acción", mode };
+  }
+
+  /** v1.1.5 (#1): tras la tirada de Sigilo en combate, apunta la acción (o la adicional) de Esconderse. */
+  async function hideCommit(actor, kind = "action", override = null) {
+    const ec = actor ? economyContext(actor) : null;
+    if (!ec) return null;
+    const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
+    const chk = P.economyCheck(eco, { activation: kind === "bonus" ? "bonus" : "action", isWeaponAttack: false }, { isTurn: ec.isTurn });
+    const next = chk.ok ? chk.next : { ...eco, overrides: (eco.overrides || 0) + 1 };
+    try { await ec.cbt.setFlag(MOD, "economy", next); } catch (err) { console.warn(`${MOD} | esconderse: no se pudo anotar`, err); }
+    clientNote("economy", { pc: ec.cbt.name, item: "Esconderse (Sigilo)", activity: "Sigilo", kind: kind === "bonus" ? "bonus" : "action", note: null, override,
+      actions: next.actions ?? null, attacks: next.attacks ?? null, bonus: next.bonus ?? null, reaction: next.reaction ?? null, extraActions: next.extraActions ?? null });
+    return next;
+  }
+
+  /**
+   * v1.1.5 (#5): levantarse de Derribado gastando la mitad de la velocidad (regla 2024). Lo hace el cliente del dueño: anota
+   * el movimiento en la economía y quita el estado (todos los efectos que lo dan, como al moverse derribado).
+   * → { ok, costFt, leftFt, why }
+   */
+  async function standUp(actor, { source = "macro" } = {}) {
+    if (!actor) return { ok: false, why: "sin personaje" };
+    const ec = economyContext(actor);
+    const eco = ec ? P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn }) : null;
+    const hp = Number(actor.system?.attributes?.hp?.value);
+    const down = (Number.isFinite(hp) && hp <= 0) || ["unconscious", "dead"].some((s) => actor.statuses?.has?.(s));
+    const speed = speedFor(actor);
+    const dec = V115.standUpDecision({ prone: !!actor.statuses?.has?.("prone"), speedFt: speed, movedFt: eco?.moveFt ?? 0, dash: eco?.dash ?? 0,
+      inCombat: !!ec, isTurn: !!ec?.isTurn, down });
+    if (!dec.offer) {
+      clientNote("stand-denied", { pc: actor.name, why: dec.why, speedFt: speed, movedFt: eco?.moveFt ?? null, source });
+      return { ok: false, why: dec.why, costFt: dec.costFt };
+    }
+    if (ec && eco) {
+      const next = { ...eco, moveFt: (Number(eco.moveFt) || 0) + dec.costFt, stood: true };
+      try { await ec.cbt.setFlag(MOD, "economy", next); } catch (err) { console.warn(`${MOD} | levantarse: no se pudo anotar`, err); }
+    }
+    try { if (ctx.v111?.()) await ctx.v111().removeStatus(actor, "prone"); else await actor.toggleStatusEffect?.("prone", { active: false }); } catch (err) { /* nada */ }
+    clientNote("stand", { pc: actor.name, speedFt: speed, costFt: dec.costFt, leftFt: dec.leftFt, inCombat: !!ec, source, still: !!actor.statuses?.has?.("prone") });
+    ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: `<p><i>${esc(actor.name)} se levanta${dec.costFt ? ` (gasta ${dec.costFt} ft de movimiento; le quedan ${dec.leftFt} ft)` : ""}.</i></p>` });
+    return { ok: true, costFt: dec.costFt, leftFt: dec.leftFt };
+  }
+
+  /** v1.1.5 (#5): datos para la ventana de levantarse al empezar el turno. */
+  function standInfo(actor) {
+    const ec = actor ? economyContext(actor) : null;
+    const eco = ec ? P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn }) : null;
+    const hp = Number(actor?.system?.attributes?.hp?.value);
+    const down = (Number.isFinite(hp) && hp <= 0) || ["unconscious", "dead"].some((s) => actor?.statuses?.has?.(s));
+    return V115.standUpDecision({ prone: !!actor?.statuses?.has?.("prone"), speedFt: speedFor(actor), movedFt: eco?.moveFt ?? 0, dash: eco?.dash ?? 0, inCombat: !!ec, isTurn: !!ec?.isTurn, down });
   }
 
   /**
@@ -1646,6 +1725,7 @@ export function initCombat(ctx) {
     prompts, rollPcSave, masteryInfo, speedBreakdown, // v1.1.0
     waitOaResult, // v1.1.1
     commitUse: (activity) => onPostUse(activity), economyBypass: (uuid) => { if (uuid) bypass.add(uuid); }, // v1.1.4 (#25)
+    hideCheck, hideCommit, standUp, standInfo, economyNote: (kind, data) => clientNote(kind, data), // v1.1.5 (#1, #2, #5)
     clientInit, ensureArt, masteryOf, isWeaponAttack, itemOf, api, P, attackModesOf, movementCheck, movementRecord, moveCostFt
   };
 }

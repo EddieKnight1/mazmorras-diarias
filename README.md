@@ -151,10 +151,19 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   desactivado en el módulo o la pestaña de GM-Auto está oculta), cada jugador recibe un aviso con los límites y decide si
   entra. Quien no entra (o no responde en 45 s) sale de la sala sin gastar la partida. Si el creador no entra (o no
   responde), la sala no empieza y se le dice por qué; puede crearla de nuevo (1.1.4).
-- **Esconderse (Sigilo, 1.1.3):** tira **Sigilo** desde la ficha. Con 15 o más y si ningún hostil te ve, quedas
-  *Escondido* (tu siguiente ataque tiene ventaja y la IA no te elige hasta encontrarte con su Percepción pasiva). Si te
-  ven o sacas menos de 15, te llega un mensaje privado con el motivo. Para esconderte tienes que salir de su vista
-  (detrás de un muro, en la oscuridad si no ve en ella, o con cobertura).
+- **Esconderse (Sigilo, 1.1.3; reglas de la 1.1.5):** tira **Sigilo** desde la ficha. Con 15 o más y si ningún hostil
+  te ve, quedas *Escondido* con tu tirada como CD (tu siguiente ataque tiene ventaja y la IA no te elige). Si te ven o
+  sacas menos de 15, te llega un mensaje privado con el motivo. Para esconderte tienes que salir de su vista (detrás de
+  un muro, en la oscuridad si no ve en ella, o con cobertura).
+  - **Fuera de combate tienes un solo intento:** si te escondes, no puedes repetir la tirada para subir la CD; si fallas,
+    no puedes volver a intentarlo. El intento se recupera al empezar un combate y vuelves a tenerlo al terminarlo.
+  - **En combate** esconderte es tu acción (o tu acción adicional con *Cunning Action*) y puedes intentarlo cada turno.
+    Un fallo te quita el *Escondido* que tuvieras.
+  - **Cuando un hostil te ve escondido:** fuera de combate compara su Percepción pasiva con tu CD (igualarla basta para
+    encontrarte); si no te encuentra, no empieza el combate. Cada vez que te mueves a su vista, tira Percepción. En
+    combate siempre tira. Si alguno te encuentra, dejas de estar escondido, empieza el combate con todas las criaturas de
+    ese encuentro y todas saben dónde estás. Un hostil que no ve a nadie puede gastar su turno en **buscarte**.
+  - Ver a un hostil estando escondido no empieza el combate: empieza si te encuentran o si atacas.
 - **Armadura adamantina (1.1.3):** con ella equipada, cualquier crítico contra ti es un impacto normal (también el
   crítico automático contra Paralizado o Inconsciente). El aviso de defensas al entrar lo dice.
 - **Criaturas que se adhieren (Estirge, 1.1.3):** al impactarte se adhieren y, al empezar cada uno de sus turnos, te
@@ -166,6 +175,13 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
 - **Daños que acompañan a un impacto (1.1.4):** Ataque furtivo, Marca del cazador, Hex, Castigo divino, *Colossus
   Slayer* y las maniobras solo se pueden usar contra un objetivo al que **has impactado este turno** (tira primero el
   ataque). Los de "una vez por turno", una vez. Nunca contra tu propio token ni un aliado.
+  **Ataque furtivo (1.1.5):** además, necesitas ventaja en esa tirada, o un aliado a 5 ft del objetivo y no tener
+  desventaja, con un arma Sutil o a distancia. Su daño es del tipo de tu arma.
+- **Acción sin tirada (1.1.5):** si usas un ataque y al final no se tira (sin objetivo marcado, ventana cerrada…), a
+  los 10 s se te devuelve la acción. Si la tirada llega más tarde, se vuelve a anotar. Cuando la economía no te deja
+  hacer algo, siempre sale un aviso.
+- **Derribado (1.1.5):** al empezar tu turno derribado, una ventana te pregunta si te levantas (gasta la mitad de tu
+  velocidad). También puedes hacerlo más tarde con la macro **Mazmorra: levantarse**, o moviéndote como hasta ahora.
 - **Curaciones (1.1.4):** beber una poción te cura a ti (para dársela a otro, acércate a 5 ft y márcalo). Curar a un
   hostil pide confirmación.
 - **Hex y Marca del cazador (1.1.4):** mover la marca solo funciona si sigues concentrado en el conjuro; si terminó con

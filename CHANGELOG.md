@@ -2,6 +2,36 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.5] - 2026-12-04
+
+Backlog 1.1.5: log del 04/12 (1.1.4, Mina de Hein nivel 1, Yago contra el Lobo B) y decisiones del usuario sobre el
+Sigilo. Reglas puras en `rules/v115.mjs` (Node, `tests/v115.test.mjs`); hooks en `combat/v115.mjs`; integración en
+`tests/v115-integration.test.mjs`.
+
+### Changed
+- **Sigilo fuera de combate (1):** un solo intento. Escondido o tras fallar, la tirada se cancela con un aviso
+  (`stealth-reroll-denied`). El intento se recupera al empezar un combate y queda libre al terminarlo (`stealth-reset`).
+  En combate, cada intento es la acción de Esconderse (o la adicional con *Cunning Action*) y la cuenta la economía.
+  Un fallo quita el Escondido que hubiera.
+- **Encontrar a un PJ escondido (3):** fuera de combate, la primera vez que un hostil lo ve compara su Percepción
+  pasiva con la CD; después, cada vez que el PJ se mueve a su vista, tira Percepción. En combate siempre tira. Igualar
+  la CD basta. Si lo encuentran: fin del Escondido, combate con toda la región (`trigger: "stealth-found"`) y todas las
+  criaturas del combate saben dónde está (`stealth-found-known`). Si no, `stealth-kept` y sin combate. Un PJ escondido
+  que ve a un hostil ya no empieza el combate (`sighting-hidden-pc`). La IA sin objetivo puede gastar su turno en
+  **Buscar** (`ai-search`).
+
+### Fixed
+- **Acción gastada sin tirada (2):** si un ataque no llega a tirarse en 10 s, se devuelve la acción
+  (`pc-economy-revert`); si la tirada llega tarde, se vuelve a anotar (`pc-economy-reapply`). Los bloqueos de la
+  economía dejan rastro (`pc-economy-denied`).
+- **Ataque furtivo (4):** exige ventaja, o un aliado a 5 ft del objetivo sin desventaja, con arma Sutil o a distancia.
+  El daño de los acompañantes "del tipo del arma" usa el del arma del ataque.
+
+### Added
+- **Derribado (5):** ventana al empezar el turno para levantarse (mitad de la velocidad; `pc-stand`,
+  `pc-stand-declined`, `pc-stand-denied`) y macro **Mazmorra: levantarse** (instalar las macros de nuevo).
+- **Registro (6):** `pc-attack.advWhy` con los motivos de la ventaja o la desventaja.
+
 ## [1.1.4] - 2026-12-04
 
 Backlog 1.1.4: logs del 02/12, 03/12 y 04/12 (1.1.2 y 1.1.3, dnd5e 6.1.2, Midi-QOL 14.7.1), comentarios de los jugadores

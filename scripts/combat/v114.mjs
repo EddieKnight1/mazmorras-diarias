@@ -25,6 +25,7 @@
 //        rememberAttacker(npc, pc), startByAttack(scene, pcTok, targets, user), tokenInRegion(t, region), notice(userIds, text) }
 
 import * as V114 from "../rules/v114.mjs";
+import * as V115 from "../rules/v115.mjs"; // v1.1.5 (#4): requisitos del Ataque furtivo
 import { ownerUserOf } from "./prompt.mjs";
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -197,6 +198,15 @@ export function initV114(ctx) {
               note("damage-ignored", { pc: actor.name, item: item.name, target: t.name, why, client: true });
               return false;
             }
+            // v1.1.5 (#4): Ataque furtivo: ventaja, o aliado a 5 ft del objetivo sin desventaja; arma Sutil o a distancia.
+            if (rule.id === "sneak-attack" && last) {
+              const sd = V115.sneakAttackDecision({ advMode: last.advMode ?? null, allyNear: !!last.allyNear, weaponOk: last.weaponOk !== false });
+              if (!sd.ok) {
+                warn(`${item.name}: no se cumplen sus requisitos (${sd.why}).`);
+                note("damage-ignored", { pc: actor.name, item: item.name, target: t.name, why: `furtivo sin requisitos: ${sd.why}`, advMode: last.advMode ?? null, allyNear: !!last.allyNear, client: true });
+                return false;
+              }
+            }
           }
           if (rule.oncePerTurn) riderUsed.add(`${tk}|${actor.id}|${rule.id ?? item.id}`);
         } else if (targets.some((t) => t.id === tok.id || ctx.isPC(t)) && !activity.target?.template?.type) {
@@ -286,10 +296,16 @@ export function initV114(ctx) {
   }
 
   /** Resultado de un ataque del PJ en su cliente: impactos del turno, truco de hoja pendiente y munición. */
-  async function onClientAttack({ actor, item, targets, hit, crit }) {
+  async function onClientAttack({ actor, item, targets, hit, crit, advMode = null, rangeType = null, attackMode = null }) {
     const tok = tokenOfActor(actor);
     const tk = turnKeyOf(tok);
-    for (const t of targets) lastHits.set(`${actor.id}|${t.id}`, { hit: !!hit.get(t.id), crit: !!crit, turnKey: tk, at: Date.now(), damageType: weaponDamageType(item) });
+    // v1.1.5 (#4): modo final de la tirada, aliado a 5 ft del objetivo y arma (Sutil o a distancia), para el Ataque furtivo.
+    const weaponOk = V115.sneakWeaponOk({ properties: [...(item?.system?.properties ?? [])], rangeType, attackMode, itemType: item?.type ?? "" });
+    const allyNearOf = (t) => !!t?.parent && t.parent.tokens.some((x) => x.id !== tok?.id && x.id !== t.id && x.actor && !x.hidden && ctx.isAlive(x)
+      && (ctx.isPC(x) || x.disposition === CONST.TOKEN_DISPOSITIONS.FRIENDLY) && !INCAP.some((st) => x.actor?.statuses?.has?.(st))
+      && (ctx.tokenDistFt(t.parent, x, t) ?? 99) <= 5.01);
+    for (const t of targets) lastHits.set(`${actor.id}|${t.id}`, { hit: !!hit.get(t.id), crit: !!crit, turnKey: tk, at: Date.now(), damageType: weaponDamageType(item),
+      advMode, allyNear: allyNearOf(t), weaponOk });
     const bp = bladePending.get(actor.id);
     if (bp && item?.type === "weapon" && Date.now() - bp.at < 120000) {
       bladePending.delete(actor.id);
@@ -564,7 +580,9 @@ export function initV114(ctx) {
         const r = rolls?.[0];
         const targets = [...(game.user.targets ?? [])].map((t) => t.document).filter(Boolean);
         const hit = new Map(targets.map((t) => [t.id, !!r && !r.isFumble && (!!r.isCritical || r.total >= (Number(t.actor?.system?.attributes?.ac?.value) || 99))]));
-        onClientAttack({ actor, item, targets, hit, crit: !!r?.isCritical }).catch?.(() => {});
+        const am = Number(r?.options?.advantageMode ?? 0);
+        onClientAttack({ actor, item, targets, hit, crit: !!r?.isCritical, advMode: am > 0 ? "ventaja" : am < 0 ? "desventaja" : "normal",
+          rangeType: act?.attack?.type?.value ?? null, attackMode: r?.options?.attackMode ?? data?.attackMode ?? null }).catch?.(() => {});
       } catch (err) { /* nada */ }
     });
     if (midi) {
@@ -574,7 +592,12 @@ export function initV114(ctx) {
           if (!actor?.isOwner || actor.type !== "character") return;
           const targets = docsOf(wf.targets);
           const hits = new Set(docsOf(wf.hitTargets).map((t) => t.id));
-          onClientAttack({ actor, item: itemOf(wf.activity) ?? wf.item, targets, hit: new Map(targets.map((t) => [t.id, hits.has(t.id)])), crit: !!wf.isCritical }).catch?.(() => {});
+          // v1.1.5 (#4): modo de la tirada de Midi (2d20kh / 2d20kl); si no está, las marcas del workflow.
+          const am = Number(wf.attackRoll?.options?.advantageMode ?? NaN);
+          const advMode = Number.isFinite(am) ? (am > 0 ? "ventaja" : am < 0 ? "desventaja" : "normal")
+            : wf.advantage && !wf.disadvantage ? "ventaja" : wf.disadvantage && !wf.advantage ? "desventaja" : "normal";
+          onClientAttack({ actor, item: itemOf(wf.activity) ?? wf.item, targets, hit: new Map(targets.map((t) => [t.id, hits.has(t.id)])), crit: !!wf.isCritical,
+            advMode, rangeType: wf.activity?.attack?.type?.value ?? null, attackMode: wf.attackRoll?.options?.attackMode ?? wf.attackMode ?? null }).catch?.(() => {});
         } catch (err) { /* nada */ }
       });
       Hooks.on("midi-qol.DamageRollComplete", async (wf) => {
@@ -588,6 +611,26 @@ export function initV114(ctx) {
         } catch (err) { console.warn(`${MOD} | v1.1.4 dado de la maniobra`, err); }
       });
     }
+    // v1.1.5 (#4): el daño acompañante "del tipo del arma" (Ataque furtivo, Asesino de colosos, maniobras) usa el tipo del
+    // arma del último ataque al objetivo (log del 04/12, 11:39:40: el furtivo de una daga salió contundente).
+    Hooks.on("dnd5e.preRollDamageV2", (config) => {
+      try {
+        const act = config?.subject;
+        const item = itemOf(act);
+        const actor = act?.actor ?? item?.actor;
+        if (!actor?.isOwner || actor.type !== "character" || !canvas?.scene?.getFlag?.(MOD, "watch")) return;
+        const rule = V114.riderDamageRule({ identifier: item?.system?.identifier ?? "", name: item?.name ?? "", originalName: originalName(item), text: textOf(item), itemType: item?.type ?? "" });
+        if (rule?.damageType !== "weapon") return;
+        const t = [...(game.user?.targets ?? [])][0]?.document;
+        const type = t ? lastHits.get(`${actor.id}|${t.id}`)?.damageType : null;
+        if (!type) return;
+        for (const r of config.rolls ?? []) {
+          r.options ??= {};
+          if (Array.isArray(r.options.types) && !r.options.types.includes(type)) r.options.types = [...r.options.types, type];
+          r.options.type = type;
+        }
+      } catch (err) { /* nada */ }
+    });
     // 13: lanzamientos de los PJ (también los que no tienen ataque ni salvación) y conjuros desde objetos (varitas).
     Hooks.on("dnd5e.postUseActivity", (activity) => {
       try {

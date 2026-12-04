@@ -98,12 +98,14 @@ import * as V113 from "./rules/v113.mjs"; // v1.1.3
 import { initV113 } from "./combat/v113.mjs"; // v1.1.3
 import * as V114 from "./rules/v114.mjs"; // v1.1.4
 import { initV114 } from "./combat/v114.mjs"; // v1.1.4
+import * as V115 from "./rules/v115.mjs"; // v1.1.5
+import { initV115 } from "./combat/v115.mjs"; // v1.1.5
 import { registerMigrationSetting, migrateClientSettings, migrateWorld, legacyActiveWarning, OLD_ID } from "./migrate.mjs";
 import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFormula, pushSteps, untiePlan, bestSpeed, letterOf, pcTiePlan, openAiBody, rejectsReasoningParam, rejectsJsonFormat, repairJson, llmConfigWarnings, llmErrorHint, looksLikeXpAward } from "./combat/pure.mjs";
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.4";
+const VERSION = "1.1.5";
 
 const state = {
   startedAt: Date.now(),
@@ -1568,7 +1570,19 @@ async function evaluate(scene, trigger) {
   // bastaba con estar iluminado: 15 de los 21 avistamientos del registro del 27–28/11 fueron a más de 150 ft (hasta
   // 273 ft); "te ven desde Pekín". Una vez en combate, la memoria y la localización siguen igual.
   const triggerFt = Number(game.settings.get(MOD, "encounterTriggerFt")) || 0;
-  const triggering = triggerFt > 0 ? seen.filter((p) => !(Number(p.distFt) > triggerFt)) : seen;
+  // v1.1.5 (#3): un PJ escondido que ve a un hostil no empieza el combate (hasta la 1.1.4 nunca llegaba a pasar: moverse
+  // a la vista terminaba el Escondido). Empieza si le encuentran (stealthFound) o si ataca (startByAttack).
+  const hiddenPcIds = new Set(pcs.filter((t) => isEscondido(t)).map((t) => t.id));
+  const seenOpen = seen.filter((p) => !(p.dir === "pj" && hiddenPcIds.has(p.pcId)));
+  if (seenOpen.length < seen.length && !trigger.dryRun) {
+    state.hiddenSightNoted ??= new Set();
+    const key = `${scene.id}|${seen.filter((p) => !seenOpen.includes(p)).map((p) => `${p.pcId}>${p.hId}`).sort().join(",")}`;
+    if (!state.hiddenSightNoted.has(key)) {
+      state.hiddenSightNoted.add(key);
+      await addEvent({ type: "sighting-hidden-pc", scene: scene.name, pairs: seen.filter((p) => !seenOpen.includes(p)).map((p) => `${p.pc}→${p.h} (${p.distFt} ft)`), note: "el PJ escondido ve al hostil: no empieza el combate" });
+    }
+  }
+  const triggering = triggerFt > 0 ? seenOpen.filter((p) => !(Number(p.distFt) > triggerFt)) : seenOpen;
   if (triggering.length < seen.length && !trigger.dryRun && !triggering.length && !current) {
     state.farNoted ??= new Map();
     const key = seen.map((p) => `${p.pcId}|${p.hId}`).sort().join(",");
@@ -2827,6 +2841,9 @@ async function npcTurn(combat, cbt, key) {
     // v0.5.0 (decisiones del 13/10/2026): sin objetivo visible → a la última posición donde vio a un PJ; si nunca vio a
     // ninguno y entró al combate "por el ruido" (hostil de la región), hacia el PJ más cercano por camino.
     if (why === "sin-objetivo-visible") {
+      // v1.1.5 (#3): con un PJ escondido a la vista (si no lo estuviera), gasta la acción en Buscar.
+      const sr = await npcSearch(scene, combat, token, pcs, tell).catch((err) => { addEvent({ type: "error", where: "npcSearch", msg: err.message }); return null; });
+      if (sr) return sr;
       const r = await seekUnseen(scene, combat, key, cbt, token, grid, speedFt, blockers, walls, start, pcs, resolved, tell);
       if (r) return r;
     }
@@ -3013,23 +3030,26 @@ async function onStealthRoll(msg) {
   const total = Number(msg.rolls?.[0]?.total);
   await addEvent({ type: "pc-check", pc: token.name, skill: kind.skill, ability: kind.ability, tool: kind.tool, total: Number.isFinite(total) ? total : null, format: kind.format });
   if (String(kind.skill ?? "").toLowerCase() !== "ste") return;
-  if (!Number.isFinite(total)) { await addEvent({ type: "stealth-hide", pc: token.name, ok: false, total: null, why: "tirada sin total" }); return; }
-  if (total < STEALTH_DC) {
-    await addEvent({ type: "stealth-hide", pc: token.name, ok: false, total, why: `tirada ${total} < ${STEALTH_DC}` });
-    await whisperOwners(actor, `<p><i>${token.name} no consigue esconderse (Sigilo ${total} &lt; ${STEALTH_DC}).</i></p>`);
-    return;
-  }
-  const watchers = scene.tokens.filter((h) => isHostileCandidate(h) && canSee(scene, h, token, { ignoreStealth: true }).seen);
-  if (watchers.length) {
-    await addEvent({ type: "stealth-hide", pc: token.name, ok: false, total, why: `lo ve ${watchers.map((h) => h.name).join(", ")}` });
-    await whisperOwners(actor, `<p><i>${token.name} no puede esconderse: lo ve ${watchers.map((h) => h.name).join(", ")}. Para esconderte tienes que salir de su vista (detrás de un muro, en la oscuridad si no ve en ella, o con cobertura).</i></p>`);
+  // v1.1.5 (#1): fuera de combate solo hay un intento (se guarda la marca); un fallo quita el Escondido que tuviera.
+  const wasHidden = isEscondido(token);
+  const watchers = Number.isFinite(total) && total >= STEALTH_DC ? scene.tokens.filter((h) => isHostileCandidate(h) && canSee(scene, h, token, { ignoreStealth: true }).seen) : [];
+  const outcome = V115.stealthRollOutcome({ total: Number.isFinite(total) ? total : null, watchers: watchers.map((h) => h.name), wasHidden, dc: STEALTH_DC });
+  const combatState = v115?.combatStateOf(actor) ?? "none";
+  if (combatState === "none") await v115?.recordStealthAttempt(actor, scene, { total, ok: outcome.hidden }).catch(() => {});
+  if (!outcome.hidden) {
+    await addEvent({ type: "stealth-hide", pc: token.name, ok: false, total: Number.isFinite(total) ? total : null, why: outcome.why, combat: combatState, attemptUsed: combatState === "none" });
+    if (outcome.endsHiding) await endStealth(token, `falla al esconderse de nuevo (${outcome.why})`);
+    if (!Number.isFinite(total)) return;
+    const again = combatState === "none" ? " No puedes volver a intentarlo hasta después del próximo combate." : "";
+    if (watchers.length) await whisperOwners(actor, `<p><i>${token.name} no puede esconderse: lo ve ${watchers.map((h) => h.name).join(", ")}. Para esconderte tienes que salir de su vista (detrás de un muro, en la oscuridad si no ve en ella, o con cobertura).${again}</i></p>`);
+    else await whisperOwners(actor, `<p><i>${token.name} no consigue esconderse (Sigilo ${total} &lt; ${STEALTH_DC}).${again}</i></p>`);
     return;
   }
   const at = Date.now();
   await token.update({ [`flags.${MOD}.stealth`]: { total, at } }, { [MOD]: { setup: true } });
   if (!isEscondido(token)) await actor.toggleStatusEffect("hiding", { active: true });
   state.stealthMoved.delete(token.id);
-  await addEvent({ type: "stealth-hide", pc: token.name, ok: true, total });
+  await addEvent({ type: "stealth-hide", pc: token.name, ok: true, total, combat: combatState });
   await whisperOwners(actor, `<p><b>${token.name}</b> se esconde (Sigilo ${total}).</p>`);
 }
 
@@ -3055,8 +3075,13 @@ async function endStealth(tokenDoc, why, extra = {}) {
   }
 }
 
-// Hostiles que tendrían línea de visión de un PJ Escondido: si el PJ se movió a su vista, pierde el Escondido; si no,
-// cada hostil lo busca una vez (por escondite) con su Percepción pasiva.
+// v1.1.5 (#3, decisión del usuario 04/12): hostiles con línea de visión de un PJ Escondido.
+// - Fuera de combate: la primera vez que lo ve, su Percepción pasiva (una vez por escondite); después, cada vez que el PJ
+//   se mueve a su vista, una tirada de Percepción. Antes (hasta la 1.1.4) moverse a la vista de un hostil terminaba el
+//   Escondido sin ninguna prueba (log del 04/12, 11:36:30: Yago con 24 contra la pasiva 15 del lobo).
+// - En combate: sin pasiva; tirada al verlo la primera vez y cada vez que se mueve.
+// - Igualar la CD basta. Si alguno lo encuentra: termina el Escondido; fuera de combate empieza el combate con todas las
+//   criaturas de la región (joinRegionMates), y todas las del combate saben dónde está.
 async function checkStealth(scene) {
   const hidden = scene.tokens.filter((t) => isPC(t) && isEscondido(t) && !t.hidden);
   if (!hidden.length) return;
@@ -3065,21 +3090,81 @@ async function checkStealth(scene) {
     const st = stealthOf(pc) ?? { total: STEALTH_DC, at: 0 };
     const moved = state.stealthMoved.has(pc.id);
     state.stealthMoved.delete(pc.id);
+    const combat = ourCombat(scene.id);
+    const inCombat = !!combat && combat.combatants.some((c) => c.tokenId === pc.id);
+    const checked = [];
     for (const h of hostiles) {
+      if (!isEscondido(pc)) break;
       if (!canSee(scene, h, pc, { ignoreStealth: true }).seen) continue;
-      if (moved) { await endStealth(pc, `sale de su escondite a la vista de ${h.name}`, { by: h.name }); break; }
       const key = `${pc.id}|${h.id}|${st.at}`;
-      if (state.stealthChecked.has(key)) continue;
+      const mode = V115.stealthWatchMode({ inCombat, moved, checkedBefore: state.stealthChecked.has(key) });
+      if (!mode) continue;
       state.stealthChecked.add(key);
-      const passive = passivePerception(h);
-      if (passive >= st.total) {
-        await addEvent({ type: "stealth-found", pc: pc.name, by: h.name, passive, total: st.total });
-        await endStealth(pc, `${h.name} lo encuentra (Percepción pasiva ${passive} ≥ ${st.total})`, { by: h.name, passive, total: st.total });
-        break;
-      }
-      await addEvent({ type: "stealth-check", pc: pc.name, by: h.name, passive, total: st.total, found: false });
+      const r = mode === "pasiva" ? { total: passivePerception(h), d20: null } : await rollPerception(h, pc);
+      const found = V115.perceptionFinds(r.total, st.total);
+      await addEvent({ type: "stealth-check", pc: pc.name, by: h.name, mode, value: r.total, d20: r.d20 ?? null, total: st.total, found, inCombat, moved });
+      checked.push(`${h.name} ${r.total}`);
+      if (found) { await stealthFound(scene, pc, h, { mode, value: r.total, dc: st.total, inCombat }); break; }
     }
+    if (checked.length && isEscondido(pc)) await addEvent({ type: "stealth-kept", pc: pc.name, total: st.total, checks: checked, inCombat, moved });
   }
+}
+
+/** v1.1.5 (#3): tirada de Percepción de una criatura (la hace el ejecutor, sin ventana; solo la ve el GM). */
+async function rollPerception(h, pc) {
+  const a = h.actor;
+  const sk = a?.system?.skills?.prc;
+  const mod = Number.isFinite(Number(sk?.total)) ? Number(sk.total) : Number(a?.system?.abilities?.wis?.mod) || 0;
+  const roll = await new Roll(`1d20 ${mod >= 0 ? "+" : "-"} ${Math.abs(mod)}`).evaluate();
+  try {
+    await roll.toMessage({ speaker: { alias: h.name }, flavor: `Percepción: ¿encuentra a ${pc.name}?` }, { rollMode: CONST.DICE_ROLL_MODES?.PRIVATE ?? "gmroll" });
+  } catch (err) { /* sin chat */ }
+  return { total: roll.total, d20: roll.dice?.[0]?.total ?? null, mod };
+}
+
+/**
+ * v1.1.5 (#3): una criatura encuentra a un PJ escondido. Termina el Escondido; fuera de combate empieza el combate (con
+ * todas las criaturas de la región, que entran por joinRegionMates); todas las criaturas del combate recuerdan dónde está.
+ */
+async function stealthFound(scene, pc, h, { mode, value, dc, inCombat }) {
+  const why = `${h.name} lo encuentra (Percepción${mode === "pasiva" ? " pasiva" : ""} ${value} ≥ ${dc})`;
+  await addEvent({ type: "stealth-found", pc: pc.name, by: h.name, mode, value, total: dc, inCombat });
+  await endStealth(pc, why, { by: h.name, mode, value, total: dc });
+  let combat = ourCombat(scene.id);
+  if (!combat || !combat.combatants.some((c) => c.tokenId === pc.id)) {
+    const pcs = scene.tokens.filter((t) => isPC(t) && isAlive(t) && !isLeaving(t));
+    const seen = [{ dir: "npc", pc: pc.name, pcId: pc.id, h: h.name, hId: h.id, via: mode === "pasiva" ? "percepción pasiva" : "percepción", distFt: Math.round(tokenDistFt(scene, h, pc)) }];
+    await ensureCombat(scene, pcs, seen, { kind: "stealth-found", at: Date.now(), user: null });
+    combat = ourCombat(scene.id);
+  }
+  const g = gridInfo(scene);
+  if (!combat || !g.ok) return;
+  const npcs = combat.combatants.map((c) => scene.tokens.get(c.tokenId)).filter((t) => t && !isPC(t));
+  for (const n of npcs) rememberSighting(n, { token: pc, pc: pc.name }, combat, g);
+  await addEvent({ type: "stealth-found-known", pc: pc.name, combat: combat.id, npcs: npcs.map((n) => n.name), note: "todas las criaturas del combate saben dónde está" });
+}
+
+/**
+ * v1.1.5 (#3): Buscar (acción) de una criatura sin objetivo: tira Percepción contra cada PJ escondido que vería si no lo
+ * estuviera. → texto del resultado del turno o null si no busca.
+ */
+async function npcSearch(scene, combat, token, pcs, tell) {
+  const inSight = pcs.filter((p) => isAlive(p) && !p.hidden && isEscondido(p) && canSee(scene, token, p, { ignoreStealth: true }).seen);
+  const dec = V115.searchDecision({ visibleTargets: 0, hiddenInSight: inSight.map((p) => p.name) });
+  if (!dec.search) return null;
+  await tell(`<p><i>${token.name} busca a su alrededor.</i></p>`);
+  const res = [];
+  for (const pc of inSight) {
+    if (!isEscondido(pc)) continue;
+    const st = stealthOf(pc) ?? { total: STEALTH_DC, at: 0 };
+    const r = await rollPerception(token, pc);
+    const found = V115.perceptionFinds(r.total, st.total);
+    await addEvent({ type: "stealth-check", pc: pc.name, by: token.name, mode: "buscar", value: r.total, d20: r.d20, total: st.total, found, inCombat: true });
+    res.push(`${pc.name}: ${r.total} vs ${st.total}${found ? " (lo encuentra)" : ""}`);
+    if (found) { await stealthFound(scene, pc, token, { mode: "activa", value: r.total, dc: st.total, inCombat: true }); break; }
+  }
+  await addEvent({ type: "ai-search", npc: token.name, combat: combat.id, checks: res });
+  return `busca (${res.join("; ")})`;
 }
 
 // v0.5.1: marca de "apretándose" (posición final en un espacio de un tamaño menor).
@@ -6671,8 +6756,10 @@ function report() {
       grandes: by("ai-move").filter((e) => e.size).map((e) => `${e.npc} ${e.size}: ${e.ft} ft${e.squeezeCells?.length ? `, apretándose en ${e.squeezeCells.map((x) => `${x.c},${x.r}`).join(" ")}` : ""}${e.endsSqueezed ? " (termina apretado)" : ""}, ${e.action}`),
       apretado: by("ai-squeeze").map((e) => `${e.npc}: ${e.squeezing ? "se aprieta" : "deja de apretarse"}`),
       sigilo: [...by("stealth-hide").map((e) => `${e.pc}: ${e.ok ? `se esconde (${e.total})` : `no (${e.why})`}`),
-        ...by("stealth-check").map((e) => `${e.by} no encuentra a ${e.pc} (${e.passive} < ${e.total})`),
-        ...by("stealth-found").map((e) => `${e.by} encuentra a ${e.pc} (${e.passive} ≥ ${e.total})`),
+        // v1.1.5 (#3): pasiva, tirada o Buscar (`mode`), y los intentos de Sigilo cancelados.
+        ...by("stealth-check").filter((e) => !e.found).map((e) => `${e.by} no encuentra a ${e.pc} (${e.mode ?? "pasiva"} ${e.value ?? e.passive} < ${e.total})`),
+        ...by("stealth-found").map((e) => `${e.by} encuentra a ${e.pc} (${e.mode ?? "pasiva"} ${e.value ?? e.passive} ≥ ${e.total})`),
+        ...by("stealth-reroll-denied").map((e) => `${e.pc}: tirada de Sigilo cancelada (${e.why})`),
         ...by("stealth-ended").map((e) => `${e.pc} deja de estar escondido: ${e.why}`)],
       duplicados: by("combat-dedupe").map((e) => `${e.why}: ${e.removed.join(", ")}`),
       criticoJugador: by("pc-damage-applied").filter((e) => e.autoCritExpected).map((e) => `${e.pc}→${e.target}: ${e.crit ? "crítico" : "SIN crítico"} (${e.formulas?.join(", ")})`)
@@ -6765,6 +6852,7 @@ let v111 = null; // v1.1.1
 let v112 = null; // v1.1.2
 let v113 = null; // v1.1.3
 let v114 = null; // v1.1.4
+let v115 = null; // v1.1.5
 
 /** v0.7.0: empuja un token N casillas alejándolo del atacante (maestría Empujar), sin cruzar muros ni criaturas. */
 async function pushToken(scene, fromTok, tok, cells = 2) {
@@ -6828,7 +6916,8 @@ const combatCtx = {
   onPcDamaged: (...a) => onPcDamaged(...a), markPcDead: (...a) => markPcDead(...a), markDefeated: (t) => markDefeated(t),
   checkCombatEnd: (c, via) => checkCombatEnd(c, via), turnKey: (c) => turnKey(c), extendAiDeadline: (id, ms) => extendAiDeadline(id, ms),
   pushToken: (...a) => pushToken(...a), net: () => ext.net,
-  v111: () => v111, tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), coverOf: (sc, a, t) => coverOf(sc, a, t), tokensOfActor: (a) => tokensOfActor(a) // v1.1.1
+  v111: () => v111, tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), coverOf: (sc, a, t) => coverOf(sc, a, t), tokensOfActor: (a) => tokensOfActor(a), // v1.1.1
+  v115: () => v115 // v1.1.5 (#2): la economía avisa de cada uso de ataque para devolver la acción si no hay tirada
 };
 
 /** Encuentros de una instancia: repuebla si procede (como al activar una escena) y sortea con nivel, tamaño y dificultad forzados. */
@@ -6952,7 +7041,8 @@ function arrivalWarning(actor) {
 if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, addEvent, allEvents, flushEvents, untieSameActor, ensureCombat, evaluate, pcDownedTurn, onPcDamaged, castsSpell, messageKind, state, syncUnconscious, movementBlock, computeSightings, canSee, combinedMods, targetForAttack, gridInfo, locates, npcTurn,
   isLit, approachPath, doorsOnPath, closedDoors, moveWallsNoDoors, mapWarnings, doAttack, onPcRollMessage, onPcSaveUsage, applyAllyHealing, driveTurn, extendAiDeadline, checkStart, pcHpChanged, moduleVersions, report, getCombatApi: () => combatApi,
   checkCombatEnd, checkPcTurns, armPcTurn, npcHpLoss, runRiders, attackOptions, resolvePlan, getAiActions: () => aiActions, repairJson, arrivalWarning, npcSave, legendaryAfterTurn, oaAgainstPc, moveWithOa, parseEncounterRegion, mapWarnings2: mapWarnings, // v1.1.0
-  onStealthRoll, conditionMods, getV113: () => v113, getV111: () => v111 }; // v1.1.3
+  onStealthRoll, conditionMods, getV113: () => v113, getV111: () => v111, // v1.1.3
+  checkStealth, npcSearch, getV115: () => v115 }; // v1.1.5
 
 /* ======================= Init ======================= */
 
@@ -7077,6 +7167,7 @@ Hooks.once("init", () => {
     tokensOfActor: (a) => tokensOfActor(a), isExecutor: () => state.executor, net: () => ext.net, combatApi: () => combatApi, aiActions: () => aiActions,
     tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b),
     onPcAttack: (a) => v114?.onPcAttack(a), onPcHeal: (a) => v114?.onPcHeal(a), // v1.1.4
+    advWhy: (a, t, d) => v115?.advWhy(a, t, d) ?? null, // v1.1.5 (#6)
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   v111.executorHooks();
   // v1.1.3 (antes que la 1.1.2: el crítico se anula antes de que Desviar ataques lo lea): críticos anulados (adamantina), criaturas que se adhieren, Sigilo con dnd5e 6.
@@ -7101,6 +7192,10 @@ Hooks.once("init", () => {
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   v114.registerSettings();
   v114.executorHooks();
+  // v1.1.5: Sigilo (un intento fuera de combate, Esconderse en combate), acción devuelta sin tirada, levantarse, advWhy.
+  v115 = initV115({ MOD, addEvent: (e) => addEvent(e), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), isExecutor: () => state.executor,
+    combatApi: () => combatApi, canSee: (sc, a, b) => canSee(sc, a, b), tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b) });
+  v115.executorHooks();
   game.settings.registerMenu(MOD, "llmMenu", {
     name: "Backends LLM", label: "Configurar", icon: "fas fa-robot", restricted: true, type: LlmConfigApp,
     hint: "Nombre, tipo (openai_compat / gemini), URL, modelo y API key. Se guardan solo en este navegador: configúralos en el de GM-Servidor."
@@ -7218,7 +7313,8 @@ Hooks.once("ready", () => {
     // v1.0.0: repetir la migración desde mazmorra-poc-vision (force = true copia aunque ya haya valores nuevos)
     migrate: (force = false) => migrateWorld(MOD, { force }),
     // v1.1.4: macros de los jugadores (recargar un arma con cargador, reportar un fallo del módulo, descanso corto).
-    reload: (itemName = null) => v114?.reload(itemName), reportIssue: (text = "") => v114?.report(text), shortRest: () => v114?.shortRest()
+    reload: (itemName = null) => v114?.reload(itemName), reportIssue: (text = "") => v114?.report(text), shortRest: () => v114?.shortRest(),
+    standUp: () => v115?.standUp() // v1.1.5 (#5): macro «Mazmorra: levantarse»
   };
   // v0.7.0: hooks del cliente del combate (economía de acciones, crítico del daño extra, maestrías con Midi).
   combatApi?.clientInit(ext.net);
@@ -7226,6 +7322,7 @@ Hooks.once("ready", () => {
   v112?.clientInit(ext.net); // v1.1.2
   v113?.clientInit(ext.net); // v1.1.3
   v114?.clientInit(ext.net); // v1.1.4
+  v115?.clientInit(ext.net); // v1.1.5
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
   if (game.user.isGM) Object.assign(globalThis, { poc: game.modules.get(MOD).api, npc, enc, llm });
   refreshExecutor(true);

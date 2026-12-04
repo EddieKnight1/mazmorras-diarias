@@ -468,7 +468,8 @@ export function initV111(ctx) {
         await ctx.addEvent({ type: "pc-attack", pc: atk.name, item: data.item, activity: data.activity, target: tok.name, total: data.total, ac, hit, crit: !!data.crit, fumble: !!data.fumble, advMode: data.advMode ?? "normal",
           ...(targetDead ? { targetDead: true } : {}), ...(data.grant ? { grant: data.grant } : {}), ...(data.ammo ? { ammo: data.ammo } : {}),
           d20: data.d20 ?? null, formula: data.formula ? String(data.formula).slice(0, 80) : null, execId: data.execId ?? null,
-          ...(data.attackMode ? { attackMode: data.attackMode } : {}), ...(data.itemId ? { itemId: data.itemId } : {}), ...(data.critImmune ? { critCancelled: data.critImmune } : {}) });
+          ...(data.attackMode ? { attackMode: data.attackMode } : {}), ...(data.itemId ? { itemId: data.itemId } : {}), ...(data.critImmune ? { critCancelled: data.critImmune } : {}),
+          ...(() => { const w = ctx.advWhy?.(atk, tok, data); return Array.isArray(w) ? { advWhy: w } : {}; })() }); // v1.1.5 (#6)
         await onAttackResolved({ attacker: atk, target: tok, hit });
         // v1.1.4 (#5, #6, #25, #27): fin del Escondido, impactos del turno (daños acompañantes), trucos de hoja y maniobras.
         await ctx.onPcAttack?.({ attacker: atk, target: tok, hit, crit: !!data.crit, data }).catch?.((err) => ctx.addEvent({ type: "error", where: "v114-pc-attack", msg: err.message }));
@@ -559,7 +560,8 @@ export function initV111(ctx) {
         send({ kind: "attack", actorUuid: c.actor.uuid, tokenUuid: c.tok?.uuid, item: c.item?.name, activity: data.subject?.name ?? null, targets: c.targets,
           total: r.total, crit: !!r.isCritical, fumble: !!r.isFumble, advMode: am > 0 ? "ventaja" : am < 0 ? "desventaja" : "normal",
           d20, formula: r.formula ?? null, execId: execOf(rolls, data?.subject, "attack"),
-          attackMode: r.options?.attackMode ?? data?.attackMode ?? null, itemId: c.item?.id ?? null }); // v1.1.3 (#6)
+          attackMode: r.options?.attackMode ?? data?.attackMode ?? null, itemId: c.item?.id ?? null, // v1.1.3 (#6)
+          rangeType: data?.subject?.attack?.type?.value ?? null }); // v1.1.5 (#6): cuerpo a cuerpo o a distancia, para advWhy
       } catch (err) { /* nada */ }
     };
     const onDamage = (rolls, data) => {
