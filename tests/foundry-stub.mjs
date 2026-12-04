@@ -170,13 +170,13 @@ export function mkActor({ name, type = "npc", hp = 10, max = 10, ac = 12, owner 
   return a;
 }
 
-export function mkScene({ name = "S", walls = [], lights = [], darkness = 0, global = false } = {}) {
+export function mkScene({ name = "S", walls = [], lights = [], darkness = 0, global = false, instance = "run-test" } = {}) {
   const s = {
     id: nid("s"), name, grid: { size: 100, distance: 5, units: "ft", diagonals: 0, type: 1 }, width: 2000, height: 2000,
     environment: { darknessLevel: darkness, globalLight: { enabled: global } },
     walls: new Coll(walls.map((w) => ({ id: nid("w"), move: 20, sight: 20, light: 20, door: 0, ds: 0, dir: 0, ...w, async update(u) { Object.assign(this, u); } }))),
     lights: new Coll(lights.map((l) => ({ id: nid("l"), hidden: false, walls: true, rotation: 0, ...l }))),
-    tokens: new Coll(), regions: new Coll(), levels: new Coll(), flags: { "mazmorras-diarias": { watch: true } },
+    tokens: new Coll(), regions: new Coll(), levels: new Coll(), flags: { "mazmorras-diarias": { watch: true, instance: instance ?? undefined } },
     getFlag(m, k) { return this.flags?.[m]?.[k]; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; }
   };
   game.scenes.set(s.id, s);

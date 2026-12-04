@@ -14,6 +14,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - run: node tools/check-test-list.mjs "$PWD"
       - run: node tests/pure.test.mjs "$PWD"
       - run: node tests/v100.test.mjs "$PWD"
       - run: node tests/v101.test.mjs "$PWD"
@@ -22,6 +23,8 @@ jobs:
       - run: node tests/v110-loot.test.mjs "$PWD"
       - run: node tests/v111.test.mjs "$PWD"
       - run: node tests/v112.test.mjs "$PWD"
+      - run: node tests/v116.test.mjs "$PWD"
       - run: node tests/integration.test.mjs "$PWD" > integration.log 2>&1 || { tail -50 integration.log; exit 1; }
       - run: node tests/v110-integration.test.mjs "$PWD" > integration110.log 2>&1 || { tail -50 integration110.log; exit 1; }
       - run: node tests/v112-integration.test.mjs "$PWD" > integration112.log 2>&1 || { tail -50 integration112.log; exit 1; }
+      - run: node tests/v116-integration.test.mjs "$PWD" > integration116.log 2>&1 || { tail -50 integration116.log; exit 1; }
