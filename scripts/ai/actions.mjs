@@ -12,6 +12,7 @@ import { optionValue, castLevel, saveDamage, acReactionBonus } from "./tactics.m
 import { isDeathTrait, effectSleeps, immunityBlocks, conditionImmunities } from "../rules/v111.mjs"; // v1.1.1
 import { classifyTrait, traitCanUse } from "../rules/v112.mjs"; // v1.1.2 (punto 21)
 import * as V114 from "../rules/v114.mjs"; // v1.1.4
+import * as V117 from "../rules/v117.mjs"; // v1.1.7
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -380,6 +381,9 @@ export function initAiActions(ctx) {
   /** v1.1.2 (punto 12): aplica estados (sin efecto en la actividad) respetando las inmunidades. Devuelve los aplicados. */
   async function applyConditions(t, conditions, why) {
     const out = [];
+    // v1.1.7 (backlog 1.1.7 #20): los estados pueden llegar como Set, texto u objeto. Log del 07/12 (09:45:59): "conditions
+    // is not iterable" cortó el turno de los dos súcubos y el combate se colgó.
+    conditions = V117.conditionList(conditions);
     const imm = conditionImmunities(t.actor?.system?.traits?.ci ?? {}, list(t.actor?.items).filter((i) => i.type === "feat").map((i) => textOf(i)));
     for (const st of conditions) {
       if (immunityBlocks(imm, { statuses: [st], name: "", sourceName: why })) { out.push(`${st}: inmune`); continue; }
@@ -397,6 +401,12 @@ export function initAiActions(ctx) {
   }
   async function useConditionTrait(scene, token, t, item, info) {
     const combatApi = ctx.combatApi();
+    // v1.1.7 (#20): sin CD o sin estados el rasgo no se puede resolver: se registra y el turno sigue con otra acción.
+    info = { ...info, conditions: V117.conditionList(info?.conditions) };
+    if (!info.dc || !info.conditions.length) {
+      await ctx.addEvent({ type: "ai-use", npc: token.name, trait: item.name, family: "save-condition", target: t.name, skipped: true, why: !info.dc ? "sin CD en el texto" : "sin estados en el texto" });
+      return null;
+    }
     const sv = ctx.isPC(t) && combatApi?.rollPcSave
       ? await combatApi.rollPcSave(t.actor, t, { ability: info.ability, dc: info.dc, what: item.name, source: token, conditions: info.conditions }).catch((err) => ({ total: null, by: `error: ${err.message}` }))
       : await npcSaveRoll(t.actor, info.ability, info.dc, info.conditions).catch(() => ({ total: null }));

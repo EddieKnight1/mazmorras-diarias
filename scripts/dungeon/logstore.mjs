@@ -1,0 +1,177 @@
+// v1.1.7 (backlog 1.1.7 #30, #33 y #34): registro de eventos fuera del ajuste del mundo.
+//
+// Hasta la 1.1.6 todo el registro (hasta 4000 eventos, ~5 MB) vivía en un ajuste del mundo que el ejecutor reescribía
+// entero cada 4 s y Foundry reenviaba a todos los navegadores: tráfico y memoria crecientes con las horas, y los eventos
+// más antiguos se perdían sin aviso (log del 08/12: empezaba a mitad de una partida).
+//
+// Ahora:
+//  - el ejecutor escribe lotes en archivos JSON Lines en la carpeta de datos del mundo
+//    (`worlds/<mundo>/mazmorras-diarias-logs/<AAAA-MM-DD>/<HHMMSS>-<n>.jsonl`). Ningún otro navegador los recibe;
+//  - el ajuste del mundo `events` solo guarda un resumen pequeño (avisos y errores, los últimos 300);
+//  - si los archivos no se pueden escribir (permisos, sin FilePicker), se vuelve al ajuste (modo antiguo, con aviso);
+//  - qué se guarda lo decide la configuración (nivel y categorías, rules/v117.mjs `shouldLog`).
+// Foundry no permite borrar archivos desde un módulo: la retención es el rango que se lee al exportar; las carpetas
+// viejas las borra el GM a mano (lo dice el informe).
+
+import * as V117 from "../rules/v117.mjs";
+
+const SUMMARY_CAP = 300;
+const SETTING_CAP = 4000;
+const RECENT_CAP = 5000;
+
+/**
+ * @typedef {object} LogStoreDeps
+ * @property {string} MOD
+ * @property {() => boolean} isExecutor
+ * @property {(key: string) => any} get   lee un ajuste del módulo
+ * @property {(key: string, v: any) => Promise<any>} set   escribe un ajuste del módulo
+ * @property {() => string|null} worldId
+ * @property {() => any} filePicker   clase FilePicker de Foundry (o null en Node)
+ */
+
+export class LogStore {
+  /** @param {LogStoreDeps} deps */
+  constructor(deps) {
+    this.d = deps;
+    this.pending = [];
+    this.recent = [];
+    this.seq = 0;
+    this.dirs = new Set();
+    this.queue = Promise.resolve();
+    this.mode = null; // "files" | "setting" (se decide al primer volcado)
+    this.stats = { written: 0, filtered: 0, chunks: 0, failures: 0, lastFlushMs: null, flushMs: [] };
+  }
+
+  config() {
+    const c = this.d.get("logConfig") ?? {};
+    const preset = V117.logPreset(c.level ?? "info", c);
+    return { ...preset, minLevel: c.minLevel ?? "info", retentionDays: Number(c.retentionDays) || 14, storage: c.storage ?? "files" };
+  }
+
+  base() { return `worlds/${this.d.worldId() ?? "mundo"}/${this.d.MOD}-logs`; }
+
+  /**
+   * Añade un evento (si la configuración lo guarda). Devuelve true si se guarda.
+   * @param {object} entry
+   */
+  add(entry) {
+    if (!V117.shouldLog(entry, this.config())) { this.stats.filtered++; return false; }
+    this.pending.push(entry);
+    this.recent.push(entry);
+    if (this.recent.length > RECENT_CAP) this.recent.splice(0, this.recent.length - RECENT_CAP);
+    return true;
+  }
+
+  /** Eventos de esta sesión (memoria) más los pendientes: para el informe. */
+  sessionEvents() { return this.recent; }
+
+  async resolveMode() {
+    if (this.mode) return this.mode;
+    const want = this.config().storage;
+    this.mode = want === "files" && this.d.filePicker() ? "files" : "setting";
+    return this.mode;
+  }
+
+  async ensureDir(path) {
+    if (this.dirs.has(path)) return;
+    const FP = this.d.filePicker();
+    try { await FP.createDirectory("data", path, {}); } catch (err) { if (!/exist/i.test(String(err?.message ?? err))) throw err; }
+    this.dirs.add(path);
+  }
+
+  async writeChunk(batch) {
+    const FP = this.d.filePicker();
+    const at = Date.now();
+    const p = V117.logChunkPath({ base: this.base(), at, seq: this.seq++ });
+    await this.ensureDir(p.dir.split("/").slice(0, -1).join("/"));
+    await this.ensureDir(p.dir);
+    await this.ensureDir(p.dayDir);
+    const file = new File([V117.toJsonl(batch)], p.name, { type: "application/x-ndjson" });
+    const res = await FP.upload("data", p.dayDir, file, {}, { notify: false });
+    if (res === false || res?.status === "error") throw new Error(res?.message ?? "subida rechazada");
+    this.stats.chunks++;
+  }
+
+  async appendSetting(batch, cap) {
+    const arr = [...(this.d.get("events") ?? []), ...batch];
+    if (arr.length > cap) arr.splice(0, arr.length - cap);
+    await this.d.set("events", arr);
+  }
+
+  /** Vuelca lo pendiente. Se encadena: nunca dos escrituras a la vez. */
+  flush() {
+    this.queue = this.queue.then(async () => {
+      if (!this.pending.length || !this.d.isExecutor()) return;
+      const batch = this.pending.splice(0);
+      const t0 = Date.now();
+      const mode = await this.resolveMode();
+      try {
+        if (mode === "files") {
+          try {
+            await this.writeChunk(batch);
+            // Resumen pequeño en el ajuste: solo avisos y errores (para ver el estado sin abrir archivos).
+            const important = batch.filter((e) => ["warn", "error", "fatal"].includes(V117.classifyEvent(e.type, e).level));
+            if (important.length) await this.appendSetting(important, SUMMARY_CAP);
+          } catch (err) {
+            this.stats.failures++;
+            this.mode = "setting";
+            const note = { t: Date.now(), iso: new Date().toISOString(), type: "log-fallback", why: String(err?.message ?? err).slice(0, 200), note: "no se pudieron escribir los archivos del registro: se guarda en el ajuste del mundo (modo antiguo)" };
+            this.recent.push(note);
+            await this.appendSetting([...batch, note], SETTING_CAP);
+          }
+        } else {
+          const before = (this.d.get("events") ?? []).length;
+          await this.appendSetting(batch, SETTING_CAP);
+          const lost = Math.max(0, before + batch.length - SETTING_CAP);
+          if (lost) this.recent.push({ t: Date.now(), iso: new Date().toISOString(), type: "log-trimmed", lost, note: "registro en el ajuste del mundo lleno: se pierden los más antiguos" });
+        }
+        this.stats.written += batch.length;
+      } catch (err) {
+        this.stats.failures++;
+        console.error(`${this.d.MOD} | no se pudo guardar el registro`, err);
+      }
+      const ms = Date.now() - t0;
+      this.stats.lastFlushMs = ms;
+      this.stats.flushMs.push(ms);
+      if (this.stats.flushMs.length > 100) this.stats.flushMs.shift();
+    });
+    return this.queue;
+  }
+
+  /**
+   * Eventos guardados en archivos de los últimos `days` días (UTC), más los de la sesión que aún no estén en archivo.
+   * @param {{ days?: number, since?: number|null }} o
+   * @returns {Promise<object[]>}
+   */
+  async collect({ days = 3, since = null } = {}) {
+    await this.flush();
+    const mode = await this.resolveMode();
+    if (mode !== "files") return [...(this.d.get("events") ?? []), ...this.pending].filter((e) => !since || (e.t ?? 0) >= since);
+    const FP = this.d.filePicker();
+    const out = [];
+    const today = Date.now();
+    for (let i = Math.max(1, Math.floor(days)) - 1; i >= 0; i--) {
+      const dayDir = V117.logChunkPath({ base: this.base(), at: today - i * 86400000 }).dayDir;
+      let files = [];
+      try { files = (await FP.browse("data", dayDir))?.files ?? []; } catch (err) { continue; }
+      for (const f of [...files].sort()) {
+        if (!/\.jsonl$/.test(f)) continue;
+        try { const txt = await (await fetch(f, { cache: "no-store" })).text(); out.push(...V117.fromJsonl(txt)); } catch (err) { /* archivo ilegible */ }
+      }
+    }
+    out.sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
+    return out.filter((e) => !since || (e.t ?? 0) >= since);
+  }
+
+  status() {
+    const avg = this.stats.flushMs.length ? Math.round(this.stats.flushMs.reduce((s, x) => s + x, 0) / this.stats.flushMs.length) : null;
+    return { mode: this.mode ?? this.config().storage, folder: this.base(), level: this.config().level, ...this.stats, flushMs: undefined, avgFlushMs: avg, recent: this.recent.length, pending: this.pending.length };
+  }
+
+  async clear() {
+    this.pending.length = 0;
+    this.recent.length = 0;
+    await this.queue;
+    await this.d.set("events", []);
+  }
+}

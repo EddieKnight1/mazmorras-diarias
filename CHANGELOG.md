@@ -2,6 +2,60 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.7] - 2026-12-08
+
+Backlog 1.1.7: logs del 04/12 al 08/12, feedback de los jugadores y decisiones del usuario (08/12, 18:48 y 18:57).
+Reglas puras en `rules/v117.mjs` (`tests/v117.test.mjs`); zonas y flujos tardíos de Midi en `combat/v117.mjs`; ficha
+limpia en `dungeon/arrival.mjs`; registro en `dungeon/logstore.mjs` y `dungeon/ui/log-config.mjs`; integración en
+`tests/v117-integration.test.mjs`.
+
+### Fixed
+- **XP 0 al completar (9, GRAVE):** desde la 1.1.6 los muertos ocultos por el módulo no contaban: ninguna mazmorra
+  completada daba XP ni botín de criaturas. Ahora cuentan; los huidos vivos no (XP del grupo menos la de los que huyen).
+  Si las criaturas suman menos XP que los combates, queda `dg-rewards-mismatch`.
+- **Hex y Marca del cazador (10, GRAVE):** el daño extra se descartaba siempre (con dnd5e 6 el origen del efecto es la
+  concentración, no el conjuro). Arregla también *Curse Magic* del *Shadowmoor Hexer* (25).
+- **Poción que curaba al enemigo (11, GRAVE):** el cambio de objetivo no se aplicaba; ahora se comprueba y, si falla,
+  se cancela con aviso. La reversión se revisa a los 3, 8 y 15 s.
+- **Combate colgado (20, GRAVE):** un rasgo con estados en otro formato rompía el turno del súcubo (`conditions is not
+  iterable`) y el turno «abortado» no pasaba. Ahora se normaliza y un vigilante pasa o rehace el turno
+  (`ai-turn-watchdog`). Nueva macro **Mazmorra: combate atascado** (`combat-unstuck`).
+- **`markDefeated` (31):** ya no falla si Midi puso *Muerto* antes.
+- **War Caster (23):** salen los trucos de hoja (*Booming Blade*, *Green-Flame Blade*) y van primero.
+- **Concentración doble (17):** primero Midi; si Midi tira la salvación, el módulo no la pide (`concentration-delegated`).
+- **Variantes repetidas (3):** cada variante sale una vez; con una sola no se tira dado.
+- **Etiqueta «gasta espacio» (7):** solo en lanzamientos con espacio; varitas y objetos anotan `charges`.
+- **Munición (15):** con la pila guardada vacía se elige otra del mismo tipo con flechas.
+- **Integridad (13):** un espacio gastado espera 5 s a la nota del lanzamiento antes de avisar.
+- **Flujos de Midi tardíos (5):** los que empezaron con el combate ya cerrado no hacen daño ni ponen efectos
+  (`midi-late-workflow`).
+
+### Changed
+- **Daño directo (21):** bloqueado siempre (no hay GM humano que lo apruebe); queda como `integrity-hack`. La macro
+  *daño directo* se retira.
+- **Iniciativa (6):** automática para PJ y criaturas. Ventaja solo si está Escondido (Sigilo); si no, normal; nunca
+  desventaja (se quita la de sorpresa de la 1.1.4). `initiative-auto` con el modo de cada uno.
+- **Ficha limpia al entrar (12):** al llegar a INICIO se quitan estados, efectos temporales y cansancio
+  (`arrival-cleaned`). Lo quitado no vuelve al salir.
+- **Descansos (35):** en la mazmorra, 2 cortos como máximo y ningún largo; nunca en combate; fuera, sin límite. Se
+  cancelan con aviso (`pc-rest-denied`).
+- **Usos y espacios recuperados a mano (14):** se revierten, se avisa en el chat y se registran (`integrity-reverted`).
+- **Registro (30, 33):** sale del ajuste del mundo a archivos JSON Lines en la carpeta del mundo (sin límite de 4000 ni
+  reenvío a todos los navegadores; el ajuste guarda solo avisos y errores). Si no se pueden escribir, vuelve al ajuste
+  (`log-fallback`). La exportación lee los últimos días. Salud del ejecutor cada 15 min (`diag-health`).
+- **Imagen por defecto (29):** las criaturas sin retrato ni token reciben una imagen de Foundry (se sigue anotando
+  `art-missing`).
+
+### Added
+- **Espíritus guardianes y Spike Growth (22):** aura de 15 ft (salvación de Sabiduría al entrar o al terminar el turno,
+  mitad con éxito, mitad de velocidad) y 2d4 por cada 5 ft recorridos dentro.
+- **Reacciones en el plan B (24):** *Hellish Rebuke* y similares al recibir daño (el módulo pregunta y lanza). Aviso
+  único `dg-alt-mode-runtime` al pasar al plan B.
+- **Configuración del registro (34):** *Registro de eventos → Configurar* (nivel fatal/error/warn/info/debug o
+  personalizado por categorías, días que se exportan y dónde se guarda).
+- **Cobertura (28):** la ventana y `pc-cover` dicen qué la da (criatura o muro).
+- **`arrived` (19):** con la versión del módulo del jugador y del ejecutor.
+
 ## [1.1.6] - 2026-12-04
 
 Backlog 1.1.6: frontera de la mazmorra (decisión del usuario), retirada del contenido de prueba de las PoC y logs del

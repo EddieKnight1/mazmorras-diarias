@@ -18,11 +18,19 @@ export function aliveHostiles(core, scene) {
  * v0.6.1 (decisión 17/10): criaturas que dan XP al completar. Las elegidas del encuentro (flag `selected`), visibles
  * (las Hidden no cuentan) y derrotadas (0 PG o muertas), hayan pasado o no por un combate. Las invocaciones de los
  * hostiles no llevan `selected`, así que no dan XP.
+ * v1.1.7 (backlog 1.1.7 #9): un muerto que el módulo oculta (`deadHidden`, 1.1.6 #11) sí cuenta. Desde la 1.1.6 todas
+ * las mazmorras completadas entregaban 0 XP y ningún botín de criaturas. Los huidos vivos no cuentan (decisión del
+ * usuario del 08/12: XP del grupo menos la de los que huyen).
  */
 export function defeatedHostiles(core, scene) {
   const K = core.C();
-  return scene.tokens.filter((t) => !core.isPC(t) && t.disposition === K.HOSTILE && !t.hidden
+  return scene.tokens.filter((t) => !core.isPC(t) && t.disposition === K.HOSTILE && countsAsVisible(core, t)
     && t.getFlag(core.MOD, "selected") && t.actor && !core.isAlive(t));
+}
+
+/** v1.1.7 (#9): visible a efectos de la XP y la elección: no oculto, u oculto por el propio módulo al morir. */
+export function countsAsVisible(core, t) {
+  return !t.hidden || !!t.getFlag?.(core.MOD, "deadHidden");
 }
 
 export function completionStatus(core, scene) {

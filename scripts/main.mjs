@@ -101,13 +101,17 @@ import * as V114 from "./rules/v114.mjs"; // v1.1.4
 import { initV114 } from "./combat/v114.mjs"; // v1.1.4
 import * as V115 from "./rules/v115.mjs"; // v1.1.5
 import * as V116 from "./rules/v116.mjs"; // v1.1.6
+import * as V117 from "./rules/v117.mjs"; // v1.1.7
 import { initV115 } from "./combat/v115.mjs"; // v1.1.5
+import { initV117 } from "./combat/v117.mjs"; // v1.1.7 (#22)
+import { LogStore } from "./dungeon/logstore.mjs"; // v1.1.7 (#30, #33, #34)
+import { makeLogConfigApp } from "./dungeon/ui/log-config.mjs"; // v1.1.7 (#34)
 import { registerMigrationSetting, migrateClientSettings, migrateWorld, legacyActiveWarning, OLD_ID } from "./migrate.mjs";
 import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFormula, pushSteps, untiePlan, bestSpeed, letterOf, pcTiePlan, openAiBody, rejectsReasoningParam, rejectsJsonFormat, repairJson, llmConfigWarnings, llmErrorHint, looksLikeXpAward } from "./combat/pure.mjs";
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.6";
+const VERSION = "1.1.7";
 
 const state = {
   startedAt: Date.now(),
@@ -239,19 +243,25 @@ async function ensureExecutorView(why = "") {
 
 /* ======================= Registro persistido ======================= */
 
-let writeQueue = Promise.resolve();
-// v1.0.1: escritura agrupada. Antes cada evento copiaba el registro entero (hasta 4.000 eventos, varios MB) y lo
-// reescribía en el ajuste del mundo, que Foundry reenvía a todos los navegadores: cada turno de la IA esperaba a 6–10
-// escrituras así (turnos de 3–4 s solo para moverse). Ahora los eventos se acumulan en memoria y se guardan juntos cada
-// pocos segundos; `allEvents()` (informe y exportación) incluye los pendientes.
+// v1.0.1: escritura agrupada (los eventos se acumulan y se guardan cada pocos segundos).
+// v1.1.7 (backlog 1.1.7 #30, #33, #34): el almacenamiento vive en dungeon/logstore.mjs: archivos JSON Lines en la
+// carpeta del mundo (sin límite de 4000 ni reenvío a todos los navegadores), filtro por nivel y categorías, y vuelta
+// al ajuste del mundo si no se pueden escribir archivos.
 const EVENT_FLUSH_MS = 4000;
-const pendingEvents = [];
 let flushTimer = null;
+const logStore = new LogStore({
+  MOD,
+  isExecutor: () => isExecutor(),
+  get: (k) => { try { return game.settings.get(MOD, k); } catch (err) { return undefined; } },
+  set: (k, v) => game.settings.set(MOD, k, v),
+  worldId: () => game.world?.id ?? null,
+  filePicker: () => (globalThis.__MAZMORRA_TEST__ ? null : (foundry.applications?.apps?.FilePicker?.implementation ?? globalThis.FilePicker ?? null))
+});
 
 function addEvent(e) {
   const entry = { t: Date.now(), iso: new Date().toISOString(), vis: globalThis.document?.visibilityState ?? null, ...e };
   if (!isExecutor()) { log("(no ejecutor, no se guarda)", entry); return Promise.resolve(); }
-  pendingEvents.push(entry);
+  if (!logStore.add(entry)) return Promise.resolve();
   if (!flushTimer) flushTimer = setTimeout(() => { flushTimer = null; flushEvents(); }, EVENT_FLUSH_MS);
   return Promise.resolve();
 }
@@ -259,24 +269,28 @@ function addEvent(e) {
 function flushEvents() {
   clearTimeout(flushTimer);
   flushTimer = null;
-  writeQueue = writeQueue.then(async () => {
-    if (!pendingEvents.length) return;
-    const batch = pendingEvents.splice(0);
-    try {
-      const arr = [...(game.settings.get(MOD, "events") ?? []), ...batch];
-      if (arr.length > MAX_EVENTS) arr.splice(0, arr.length - MAX_EVENTS);
-      await game.settings.set(MOD, "events", arr);
-    } catch (err) {
-      console.error(`${MOD} | no se pudo guardar el registro`, err);
-    }
-  });
-  return writeQueue;
+  return logStore.flush();
 }
 
-/** Registro completo: lo guardado más lo que aún está en memoria. */
+/** v1.1.7 (#33): foto de la salud del navegador ejecutor (memoria JS, tamaños de mapas internos, tiempos). */
+function healthSnapshot() {
+  const mem = globalThis.performance?.memory;
+  const sizes = {};
+  for (const [k, v] of Object.entries(state)) if (v instanceof Map || v instanceof Set) sizes[k] = v.size;
+  return {
+    heapMB: mem ? Math.round(mem.usedJSHeapSize / 1048576) : null, heapLimitMB: mem ? Math.round(mem.jsHeapSizeLimit / 1048576) : null,
+    uptimeMin: Math.round((globalThis.performance?.now?.() ?? 0) / 60000), sizes, log: logStore.status(),
+    scenes: game.scenes?.size ?? null, messages: game.messages?.size ?? null, combats: game.combats?.size ?? null
+  };
+}
+
+/** Registro de esta sesión (memoria) más lo guardado en el ajuste: para el informe. La exportación lee los archivos. */
 function allEvents() {
   const saved = game.settings.get(MOD, "events") ?? [];
-  return pendingEvents.length ? [...saved, ...pendingEvents].slice(-MAX_EVENTS) : saved;
+  const mem = logStore.sessionEvents();
+  if (!mem.length) return saved;
+  const seen = new Set(mem.map((e) => `${e.t}|${e.type}`));
+  return [...saved.filter((e) => !seen.has(`${e.t}|${e.type}`)), ...mem].sort((a, b) => (a.t ?? 0) - (b.t ?? 0)).slice(-MAX_EVENTS);
 }
 
 /* ======================= Geometría (sin canvas) ======================= */
@@ -1780,6 +1794,9 @@ async function ensureCombatInner(scene, pcs, seen, trigger) {
       if (tk?.getFlag?.(MOD, "fled")) { await tk.unsetFlag(MOD, "fled").catch(() => {}); await addEvent({ type: "ai-flee-back", npc: tk.name, why: "vuelve al combate" }); }
     }
     const npcs = (created ?? []).filter((c) => c && !c.hasPlayerOwner && c.actor && c.token);
+    // v1.1.7 (#6): los PJ que se unen también tiran solos.
+    const pcsJoined = (created ?? []).filter((c) => c && c.hasPlayerOwner && c.actor);
+    if (pcsJoined.length) await autoInit(existing, pcsJoined, adv, "pj-joined");
     if (npcs.length) {
       await rollNpcInit(existing, npcs, adv, "npc-joined");
       await say(scene, `<p><b>${npcs.map((c) => c.name).join(", ")}</b> se une${npcs.length > 1 ? "n" : ""} al combate.</p>`);
@@ -1850,36 +1867,48 @@ async function rollInit(combat, combatantIds, why) {
   }
 }
 
-// Iniciativa de los hostiles; los de emboscada (ven sin ser vistos) tiran con ventaja.
+// v1.1.7 (backlog 1.1.7 #6, decisión del 08/12 18:57): iniciativa automática para PJ y criaturas. Ventaja SOLO si está
+// Escondido (Sigilo) al tirar; si no, tirada normal; NUNCA desventaja (se quitan la de sorpresa de la 1.1.4 y las que
+// añadiera dnd5e por estados). `adv` (emboscada por visión) ya no da ventaja: solo se anota.
 // dnd5e: Combatant5e#getInitiativeRoll → Actor5e#getInitiativeRoll, que usa _cachedInitiativeRoll si existe.
-async function rollNpcInit(combat, npcCombatants, adv, why) {
-  // v1.1.4 (#4): sorprendidos por un ataque (no detectaban al PJ): iniciativa con desventaja.
-  const surprised = npcCombatants.filter((c) => state.surprised?.has(c.tokenId) && !adv.has(c.tokenId));
-  const normal = npcCombatants.filter((c) => !adv.has(c.tokenId) && !surprised.includes(c)).map((c) => c.id);
-  const withAdv = npcCombatants.filter((c) => adv.has(c.tokenId));
-  if (normal.length) await rollInit(combat, normal, why);
-  for (const c of surprised) {
-    const actor = c.actor;
-    state.surprised.delete(c.tokenId);
-    try {
-      if (actor?.getInitiativeRoll) actor._cachedInitiativeRoll = actor.getInitiativeRoll({ disadvantage: true });
-      await rollInit(combat, [c.id], `${why}+sorprendido`);
-      await addEvent({ type: "initiative-set", combat: combat.id, name: c.name, initiative: combat.combatants.get(c.id)?.initiative ?? null, surprised: true, formula: actor?._cachedInitiativeRoll?.formula ?? null });
-    } finally {
-      if (actor) delete actor._cachedInitiativeRoll;
-    }
-  }
-  for (const c of withAdv) {
-    const actor = c.actor;
-    try {
-      if (actor?.getInitiativeRoll) actor._cachedInitiativeRoll = actor.getInitiativeRoll({ advantage: true });
-      await rollInit(combat, [c.id], `${why}+ventaja`);
-      await addEvent({ type: "initiative-advantage", combat: combat.id, name: c.name, initiative: combat.combatants.get(c.id)?.initiative ?? null, formula: actor?._cachedInitiativeRoll?.formula ?? null });
-    } finally {
-      if (actor) delete actor._cachedInitiativeRoll;
-    }
+function forcedInitiativeRoll(actor, hidden) {
+  const base = actor.getInitiativeRoll?.();
+  if (!base) return null;
+  const formula = V117.initiativeFormula(base.formula, { hidden });
+  try {
+    const R = base.constructor;
+    return new R(formula, base.data, { ...base.options, advantageMode: hidden ? 1 : 0, configured: true });
+  } catch (err) {
+    return new Roll(formula, base.data);
   }
 }
+
+async function autoInit(combat, combatants, adv, why) {
+  const list = combatants.filter((c) => c?.actor && (c.initiative === null || c.initiative === undefined));
+  if (!list.length) return;
+  const cached = [];
+  const modes = [];
+  for (const c of list) {
+    const hidden = isEscondido(c.token?.object ?? c.token);
+    try {
+      const r = forcedInitiativeRoll(c.actor, hidden);
+      if (r) { c.actor._cachedInitiativeRoll = r; cached.push(c.actor); }
+      modes.push(`${c.name}: ${V117.initiativeMode({ hidden }).mode}${adv?.has?.(c.tokenId) ? " (emboscada, sin ventaja)" : ""} [${r?.formula ?? "?"}]`);
+    } catch (err) {
+      modes.push(`${c.name}: normal (sin fórmula: ${err.message})`);
+    }
+  }
+  state.surprised?.clear?.();
+  try {
+    await rollInit(combat, list.map((c) => c.id), why);
+  } finally {
+    for (const a of cached) delete a._cachedInitiativeRoll;
+  }
+  await addEvent({ type: "initiative-auto", combat: combat.id, why, modes });
+}
+
+// Nombre antiguo (los hostiles que se unen): misma regla para todos.
+const rollNpcInit = (combat, npcCombatants, adv, why) => autoInit(combat, npcCombatants, adv, why);
 
 // v1.0.0: Foundry (v13+) agrupa en el registro de combate a los combatientes con el mismo actor base, la misma
 // disposición y la misma iniciativa. Agrupados, marcar a uno como derrotado (Midi) alcanzaba a los demás. Los empates
@@ -1915,12 +1944,13 @@ async function openEncounter(combat, scene, seen, adv = new Set()) {
   const pcs = combat.combatants.filter((c) => c.hasPlayerOwner);
   const quien = [...new Set(seen.map((p) => p.h))].join(", ");
   const ambush = adv.size ? `<p><b>¡Emboscada!</b> ${[...adv].map((id) => scene.tokens.get(id)?.name).join(", ")} os ha${adv.size > 1 ? "n" : ""} visto primero.</p>` : "";
-  const text = `¡Combate! Os enfrentáis a ${quien}. Tirad iniciativa en el registro de combate (${timeout} s). No podéis moveros hasta que empiece.`;
-  await say(scene, `<h3>¡Combate!</h3><p>Os enfrentáis a <b>${quien}</b>.</p>${ambush}<p>Tirad <b>iniciativa</b> en el registro de combate: ${pcs.map((c) => c.name).join(", ")}. Tenéis ${timeout} s; si no, se tirará automáticamente.</p><p>No podéis moveros hasta que empiece el combate.</p>`);
+  const text = `¡Combate! Os enfrentáis a ${quien}. La iniciativa se tira sola.`;
+  await say(scene, `<h3>¡Combate!</h3><p>Os enfrentáis a <b>${quien}</b>.</p>${ambush}<p>La <b>iniciativa</b> se tira sola para todos (ventaja solo si estabais escondidos con Sigilo).</p>`);
   game.socket.emit(`module.${MOD}`, { type: "encounter", sceneId: scene.id, combatId: combat.id, text });
   pullPlayers(scene, combat, "encuentro");
   await addEvent({ type: "encounter-open", scene: scene.name, combat: combat.id, deadline: new Date(deadline).toISOString(), pcs: pcs.map((c) => c.name), npcs: npcs.map((c) => c.name) });
   await rollNpcInit(combat, npcs, adv, "npc-auto");
+  await autoInit(combat, pcs, adv, "pj-auto"); // v1.1.7 (#6)
   armTimer(combat.id, deadline);
   await checkStart(combat);
 }
@@ -2271,19 +2301,26 @@ function coverOf(scene, attacker, target) {
     const aCorners = bodyCells(attacker, g).flatMap(corners);
     const tCells = bodyCells(target, g);
     const others = scene.tokens.filter((t) => t.id !== attacker.id && t.id !== target.id && !t.hidden && t.actor && isAlive(t))
-      .map((t) => { const p = posOf(t); return { x0: p.x + 1, y0: p.y + 1, x1: p.x + t.width * size - 1, y1: p.y + t.height * size - 1 }; });
+      .map((t) => { const p = posOf(t); return { name: t.name, x0: p.x + 1, y0: p.y + 1, x1: p.x + t.width * size - 1, y1: p.y + t.height * size - 1 }; });
     const rows = [];
+    const hits = new Map(); // v1.1.7 (#28): quién tapa (nombre → veces)
+    let wallHits = 0;
     for (const a of aCorners) {
       for (const cell of tCells) {
         let wall = 0, creature = 0;
         for (const q of corners(cell)) {
-          if (wallsBlock(scene, "sight", a, q, lvl).blocked) wall += 1;
-          else if (others.some((r) => segHitsRect(a, q, r))) creature += 1;
+          if (wallsBlock(scene, "sight", a, q, lvl).blocked) { wall += 1; wallHits += 1; }
+          else {
+            const r = others.find((o) => segHitsRect(a, q, o));
+            if (r) { creature += 1; hits.set(r.name, (hits.get(r.name) ?? 0) + 1); }
+          }
         }
         rows.push({ wall, creature, total: 4 });
       }
     }
-    return V111.coverFromCorners(rows);
+    const res = V111.coverFromCorners(rows);
+    const blockers = [...[...hits.keys()].map((name) => ({ kind: "token", name })), ...(wallHits ? [{ kind: "wall" }] : [])];
+    return { ...res, cause: V117.coverCause({ level: res.level, blockers }) };
   } catch (err) {
     console.warn(`${MOD} | cobertura`, err);
     return { level: "none", ac: 0 };
@@ -2540,7 +2577,10 @@ async function driveTurn(combat, via) {
         if (attacked || V114.frustrationCounts(result)) noteFrustration(state.frustration ??= new Map(), cbt.tokenId, lt, attacked);
       }
     }
-    await passTurnIf(combat, key, result);
+    const passed = await passTurnIf(combat, key, result);
+    // v1.1.7 (backlog 1.1.7 #20): si el turno no se pasó (p. ej. "abortado" con el turno ya movido), un vigilante comprueba
+    // en 3 s que el combate sigue avanzando. Log del 07/12 (09:49:05): el combate de los súcubos se quedó 20 min parado.
+    if (!passed) scheduleTurnProgress(combat.id, key, result);
     // v1.0.1: hostil que no avanza (sin camino o sin objetivo) varios turnos seguidos: se registra (ai-stuck) para poder
     // diagnosticarlo (comentario de los jugadores: "el fantasma se ha quedado mirando sin poder hacer pathfinding").
     {
@@ -2640,17 +2680,71 @@ function extendAiDeadline(combatId, ms) {
 // Pasa el turno solo si sigue siendo el mismo (evita pasar dos veces si llegan dos eventos).
 async function passTurnIf(combat, key, why) {
   state.passing ??= new Set();
-  if (state.passing.has(key) || combatClosing(combat)) return;
+  if (state.passing.has(key) || combatClosing(combat)) return false;
   const c = game.combats.get(combat.id);
-  if (!c || turnKey(c) !== key) return;
+  if (!c || turnKey(c) !== key) return false;
   state.passing.add(key);
   try {
     await c.nextTurn();
     await addEvent({ type: "ai-turn-passed", combat: c.id, key, why, now: c.combatant?.name ?? null, round: c.round });
+    return true;
   } catch (err) {
     state.counters.errors += 1;
     await addEvent({ type: "error", where: "nextTurn", msg: err.message });
+    return false;
   }
+}
+
+/**
+ * v1.1.7 (backlog 1.1.7 #20): "el combate está atascado", pedido por un jugador del combate. Comprueba el final y, si el
+ * turno actual es de un PNJ, lo juega o lo pasa (el mismo vigilante de avance, sin espera). No hace daño ni toca a nadie.
+ * @returns {Promise<string>} qué se hizo
+ */
+async function unstickCombat(combat, who) {
+  const c = game.combats.get(combat?.id);
+  if (!c || combatClosing(c)) return "sin combate";
+  const ended = await checkCombatEnd(c, "atascado");
+  if (ended) { await addEvent({ type: "combat-unstuck", combat: c.id, by: who, action: `cerrado (${ended})` }); return `combate cerrado (${ended})`; }
+  const cbt = c.combatant;
+  if (!cbt) return "sin turno";
+  if (cbt.hasPlayerOwner) { await addEvent({ type: "combat-unstuck", combat: c.id, by: who, action: "turno de un PJ", now: cbt.name }); return `es el turno de ${cbt.name}`; }
+  const k = turnKey(c);
+  if (state.aiBusy.get(c.id) === k) {
+    const startedAt = c.getFlag(MOD, "aiTurn")?.startedAt ?? Date.now();
+    if (Date.now() - startedAt < 30000) { await addEvent({ type: "combat-unstuck", combat: c.id, by: who, action: "turno de la IA en curso", now: cbt.name }); return `${cbt.name} está jugando su turno`; }
+    state.aiAbort.add(k);
+    state.aiBusy.delete(c.id);
+  }
+  state.aiDone.add(k);
+  await addEvent({ type: "combat-unstuck", combat: c.id, by: who, action: "pasar el turno", now: cbt.name });
+  await passTurnIf(c, k, "atascado");
+  return `se pasa el turno de ${cbt.name}`;
+}
+
+/**
+ * v1.1.7 (backlog 1.1.7 #20): vigilante de avance del combate. Tras un turno de la IA que no pasó el turno, comprueba que el
+ * combatiente actual tiene a alguien que lo juegue: si es un PNJ cuyo turno ya se jugó, lo pasa; si es un PNJ cuyo turno
+ * nadie empezó, lo empieza. Los turnos de los PJ los vigila su plazo (pcTurnSec).
+ * @param {string} combatId
+ * @param {string} key clave del turno que terminó sin pasar
+ * @param {string} result resultado de ese turno
+ */
+function scheduleTurnProgress(combatId, key, result, delayMs = 3000) {
+  setTimeout(async () => {
+    try {
+      const c = game.combats.get(combatId);
+      if (!c || !c.started || combatClosing(c) || !state.executor) return;
+      const cbt = c.combatant;
+      if (!cbt || cbt.hasPlayerOwner) return;
+      const k = turnKey(c);
+      if (state.aiBusy.get(c.id) === k) return; // otro turno en curso: lo vigila su propio plazo
+      const done = state.aiDone.has(k);
+      const w = V117.turnWatchdog({ result: done ? "abortado" : result, passed: false, stillCurrent: true });
+      await addEvent({ type: "ai-turn-watchdog", combat: c.id, after: key, now: cbt.name, key: k, action: done ? "pasar" : "jugar", why: done ? w.why ?? "turno ya jugado sin pasar" : "turno de PNJ sin empezar" });
+      if (done) await passTurnIf(c, k, "vigilante");
+      else driveTurn(c, "vigilante");
+    } catch (err) { await addEvent({ type: "error", where: "turn-progress", msg: err.message }); }
+  }, delayMs);
 }
 
 // Vigilante por eventos (la pestaña oculta retrasa los temporizadores, no los eventos).
@@ -3571,7 +3665,7 @@ async function useTrait(scene, token, targetToken, pick) {
   if (!corr) {
     // v1.1.2 (puntos 12 y 21): salvación con estado que solo está en el texto (Encantar de la Súcubo).
     const tc = aiActions?.textConditionTrait(item);
-    if (tc && !tc.unsupported && targetToken) return aiActions.useConditionTrait(scene, token, targetToken, item, tc);
+    if (tc && !tc.unsupported && targetToken) { const r = await aiActions.useConditionTrait(scene, token, targetToken, item, tc); if (r) return r; return "usa"; } // v1.1.7 (#20)
     await addEvent({ type: "ai-trait-unsupported", npc: token.name, trait: item?.name, target: targetToken?.name ?? null, family: tc?.family ?? null, why: tc?.why ?? "rasgo sin efecto automático", note: "rasgo sin efecto automático" });
     await say(scene, `<p>${esc(token.name)} usa <b>${esc(item?.name)}</b>.</p>`);
     return "usa";
@@ -3724,11 +3818,23 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   const skipMidi = (tabHidden && midiHidden === "planB" && !!combatApi?.useMidi()) || (!!pick.forcePlanB && !!combatApi?.useMidi()) || noCanvas;
   if (skipMidi && noCanvas && !(tabHidden && midiHidden === "planB") && !pick.forcePlanB) await addEvent({ type: "midi-skip-no-canvas", npc: token.name, target: targetToken.name, activity: pick.label, note: `${midiCanvas.why}: plan B` });
   else if (skipMidi) await addEvent({ type: "midi-skip-hidden-tab", npc: token.name, target: targetToken.name, activity: pick.label, note: pick.forcePlanB ? "conjuro de un hostil: lo resuelve el módulo" : "pestaña del ejecutor oculta: plan B" });
+  // v1.1.7 (backlog 1.1.7 #24): la 1.1.6 #16 prometía avisar cuando la partida pasa al plan B en marcha; no lo hacía.
+  // Una vez por escena: evento y aviso en el chat de la mazmorra.
+  if (skipMidi && !pick.forcePlanB && combatApi?.useMidi()) {
+    state.altRuntime ??= new Set();
+    if (!state.altRuntime.has(scene.id)) {
+      state.altRuntime.add(scene.id);
+      const why = noCanvas ? midiCanvas.why : "la pestaña de GM-Auto está oculta";
+      await addEvent({ type: "dg-alt-mode-runtime", scene: scene.name, why, npc: token.name });
+      await say(scene, `<p><i>Aviso: ${esc(why)}. Los ataques de las criaturas los resuelve el módulo (plan B) hasta que GM-Auto vuelva a tener la pestaña visible; el módulo te ofrecerá las reacciones al recibir daño.</i></p>`).catch(() => {});
+    }
+  }
   if (combatApi?.useMidi() && !skipMidi) {
     const combat = game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === token.id)) ?? null;
     const adv = !!cfg.advantage && !cfg.disadvantage, dis = !!cfg.disadvantage && !cfg.advantage;
     const tAtk = Date.now(); // v1.1.1 (punto 22): duración del workflow de Midi
-    v114?.guardConcentration(targetToken); // v1.1.4 (#18): la salvación de concentración la pide el módulo tras el daño
+    // v1.1.7 (#17, decisión del usuario 08/12): primero Midi. Ya no se bloquea la salvación de concentración de Midi antes
+    // del ataque (`guardConcentration`); el módulo solo la pide si Midi no lo hace (afterNpcHit).
     let r = await combatApi.npcAttack({ scene, combat, token, targetToken, pick, advantage: adv, disadvantage: dis }).catch(async (err) => {
       await addEvent({ type: "error", where: "npcAttackMidi", npc: token.name, msg: err.message });
       return null;
@@ -3836,6 +3942,10 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   await addEvent({ type: "ai-damage", npc: token.name, target: targetToken.name, raw, types: damages.map((d) => d.type), formulas: (dmg ?? []).map((r) => `${r.formula} = ${r.total}`), applied, hpBefore: before, hpAfter: after, crit, autoCrit,
     ...(dmods?.mods?.length ? { mods: dmods.mods } : {}) });
   if (applied) await v114?.afterNpcHit({ scene, attacker: token, target: targetToken, activity, before, after, raw, melee: pick.mode === "melee", via: "planB" }).catch((err) => addEvent({ type: "error", where: "v114-after-hit", msg: err.message }));
+  // v1.1.7 (backlog 1.1.7 #24): sin Midi nadie ofrece la reacción al recibir daño (Hellish Rebuke): la ofrece el módulo.
+  if (applied && isPC(targetToken) && (Number(after) || 0) > 0 && before !== null && after !== null && after < before) {
+    await planBDamageReaction({ scene, attacker: token, target: targetToken }).catch((err) => addEvent({ type: "error", where: "planB-reaction", msg: err.message }));
+  }
   if (isInvisible(token)) await endInvisibility(token, "causa daño");
   await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis} (${roll.total} vs CA ${ac}): <b>${autoCrit ? "¡crítico automático!" : crit ? "¡crítico!" : "impacta"}</b>, ${raw} de daño${applied ? ` (${targetToken.name}: ${after}/${hpOf(targetToken).max} PG)` : " (sin aplicar)"}.</p>`);
   // v0.7.0: efectos secundarios (efectos de la actividad, salvaciones del mismo ataque y drenajes del texto).
@@ -5568,6 +5678,44 @@ async function moveWithOa(scene, token, cells, g, ctx = {}) {
   }
   return moveWithRetry(scene, token, rest, g, ctx);
 }
+/**
+ * v1.1.7 (backlog 1.1.7 #24, decisión del usuario 08/12): reacción al recibir daño en el plan B. Pregunta al jugador por sus
+ * reacciones válidas (Hellish Rebuke…) si le queda la reacción; si elige una, su cliente la lanza contra el atacante
+ * (prompt "reaction", combat/index.mjs) y se gasta la reacción.
+ */
+async function planBDamageReaction({ scene, attacker, target }) {
+  const combat = game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === target.id)) ?? null;
+  if (!combat || !combatApi?.prompts) return;
+  const actor = target.actor;
+  const free = aiActions?.freeSlots?.(actor) ?? {};
+  const items = listOf(actor?.items).filter((i) => ["spell", "feat"].includes(i.type)).map((i) => {
+    const a = listOf(i.system?.activities)[0] ?? null;
+    const lv = Number(i.system?.level) || 0;
+    const uses = i.system?.uses;
+    return { id: i.id, name: i.name, type: i.type, activation: a?.activation?.type ?? i.system?.activation?.type ?? "", identifier: i.system?.identifier ?? "", text: textOfItem(i), level: lv,
+      slotFree: i.type !== "spell" || lv === 0 || Object.entries(free).some(([l, n]) => Number(l) >= lv && Number(n) > 0),
+      usesLeft: uses && Number(uses.max) > 0 ? Number(uses.max) - (Number(uses.spent) || 0) : null };
+  });
+  const options = V117.planBReactions(items, { reactionFree: reactionFree(combat, target.id), damaged: true, conscious: (Number(hpOf(target).value) || 0) > 0 });
+  if (!options.length) return;
+  const user = ownerOf(actor);
+  if (!user?.active) return;
+  const sec = Math.max(5, Number(S1("oaPromptSec", 30)) || 30);
+  extendAiDeadline(combat.id, (sec + 30) * 1000);
+  const buttons = [...options.map((o) => ({ id: `reaccion:${o.id}`, label: `${o.name} contra ${attacker.name}` })), { id: "no", label: "No" }];
+  const ans = await combatApi.prompts.ask({ userId: user.id, kind: "reaction", title: "Reacción", timeoutMs: Math.min(20, sec) * 1000,
+    html: `<p><b>${esc(attacker.name)}</b> te ha dañado (${esc(target.name)}).</p><p>¿Usas tu reacción?</p>`,
+    buttons, data: { targetUuid: attacker.uuid, pcUuid: actor.uuid } });
+  const chosen = ans.answered && String(ans.button ?? "").startsWith("reaccion") ? options.find((o) => `reaccion:${o.id}` === ans.button) : null;
+  let res = null;
+  if (chosen) {
+    spendReaction(combat, target.id);
+    res = await combatApi.waitOaResult?.(ans.id, 25000) ?? null;
+  }
+  await addEvent({ type: "pc-reaction", via: "módulo", pc: target.name, npc: attacker.name, offered: options.map((o) => o.name), answered: !!ans.answered, chosen: chosen?.name ?? null,
+    result: res ? { hit: res.hit ?? null, total: res.total ?? null, error: res.error ?? null, timeout: !!res.timeout } : null });
+}
+
 /** v1.1.4 (#24): conjuros que un PJ con War Caster puede lanzar como ataque de oportunidad (máximo 3). */
 function warCasterSpells(actor) {
   const items = listOf(actor?.items);
@@ -5575,14 +5723,22 @@ function warCasterSpells(actor) {
   if (!has) return [];
   const free = aiActions?.freeSlots?.(actor) ?? {};
   const prepared = (i) => Number(i.system?.level) === 0 || !!(i.system?.prepared ?? i.system?.preparation?.prepared) || ["always", "pact", "innate", "atwill"].includes(i.system?.method ?? i.system?.preparation?.mode);
-  return items.filter((i) => i.type === "spell" && prepared(i)).filter((i) => {
-    const a = listOf(i.system?.activities).find((x) => ["attack", "save", "damage"].includes(x.type));
-    if (!a) return false;
+  // v1.1.7 (backlog 1.1.7 #23, feedback del 05/12): los trucos de hoja (Booming Blade, Green-Flame Blade) son válidos: se
+  // lanzan con una acción y su ataque va contra una sola criatura (2024, Reactive Spell). Antes los descartaba el filtro
+  // (alcance personal, sin actividad de ataque) y la lista se cortaba en 3. Ahora van primero y sin límite.
+  const level = Number(actor?.system?.details?.level) || 1;
+  const out = items.filter((i) => i.type === "spell" && prepared(i)).map((i) => {
     const lv = Number(i.system?.level) || 0;
-    return V114.warCasterSpellOk({ activation: a.activation?.type ?? i.system?.activation?.type ?? "", targetCount: Number(a.target?.affects?.count) || 1, hasArea: !!(a.target?.template?.type),
+    if (lv === 0 && V114.bladeCantripOf({ identifier: i.system?.identifier ?? "", text: textOfItem(i), level })) return { item: i, blade: true, level: 0, name: i.name };
+    const a = listOf(i.system?.activities).find((x) => ["attack", "save", "damage"].includes(x.type));
+    if (!a) return null;
+    const ok = V114.warCasterSpellOk({ activation: a.activation?.type ?? i.system?.activation?.type ?? "", targetCount: Number(a.target?.affects?.count) || 1, hasArea: !!(a.target?.template?.type),
       targetType: a.target?.affects?.type ?? "creature", level: lv, slotFree: Object.entries(free).some(([l, n]) => Number(l) >= lv && Number(n) > 0) });
-  }).slice(0, 3);
+    return ok ? { item: i, blade: false, level: lv, name: i.name } : null;
+  }).filter(Boolean);
+  return V117.warCasterOrder(out).map((x) => x.item);
 }
+const textOfItem = (i) => `${i?.flags?.babele?.originalPayload?.system?.description?.value ?? ""} ${i?.system?.description?.value ?? ""}`;
 
 /**
  * v1.1.4 (#26): ¿el que reacciona (reactor) alcanza a quien se mueve (mover) cuando este está en `moverCell`? Muros de
@@ -5716,7 +5872,11 @@ async function markDefeated(tokenDoc) {
     if (already || plan.skip === "PJ") return;
     if (cbt && !cbt.defeated) await cbt.update({ defeated: true });
     // El estado va al actor del token (sintético si el token no está vinculado); con un token vinculado no se toca el actor.
-    if (plan.statusOnActor && tokenDoc.actor) await tokenDoc.actor.toggleStatusEffect("dead", { active: true, overlay: true });
+    // v1.1.7 (#31): carrera con Midi ("Mark defeated"): si Midi pone Muerto entre la comprobación y aquí, el id del estado
+    // ya existe y el error cortaba el resto (token sin ocultar, sin npc-defeated). Se vuelve a mirar y se ignora ese error.
+    if (plan.statusOnActor && tokenDoc.actor && !tokenDoc.actor.statuses?.has?.("dead")) {
+      try { await tokenDoc.actor.toggleStatusEffect("dead", { active: true, overlay: true }); } catch (err) { if (!V117.isDuplicateIdError(err)) throw err; }
+    }
     const first = !tokenDoc.getFlag?.(MOD, "deadHidden");
     if (first) await addEvent({ type: "npc-defeated", npc: tokenDoc.name, hidden: hideOn, linked: !!tokenDoc.actorLink });
     if (first) await say(tokenDoc.parent, `<p><b>${tokenDoc.name}</b> cae derrotado.</p>`);
@@ -6394,11 +6554,24 @@ function moduleVersions() {
   return { [MOD]: VERSION, "midi-qol": v("midi-qol"), dae: v("dae"), "times-up": v("times-up"), libWrapper: v("lib-wrapper"), socketlib: v("socketlib") };
 }
 
-function exportLog() {
+/**
+ * Exporta el registro a un JSON. v1.1.7: lee los archivos de los últimos `days` días (por defecto, los de la
+ * configuración del registro, máx. 30) y solo lo posterior al último borrado.
+ * @param {{ days?: number }} [o]
+ * @returns {Promise<string>} nombre del archivo
+ */
+async function exportLog({ days } = {}) {
+  const cfg = logStore.config();
+  const n = Math.min(30, Math.max(1, Number(days) || cfg.retentionDays || 14));
+  const since = game.settings.get(MOD, "logClearedAt") || null;
+  let events;
+  try { events = await logStore.collect({ days: n, since }); } catch (err) { events = allEvents(); }
+  if (!events.length) events = allEvents();
   const data = {
     module: MOD, version: game.modules.get(MOD)?.version, foundry: game.version,
     system: `${game.system.id} ${game.system.version}`, modules: moduleVersions(), exportedBy: game.user.name, exportedAt: new Date().toISOString(),
-    report: report(), events: allEvents()
+    log: { ...logStore.status(), days: n, since: since ? new Date(since).toISOString() : null },
+    report: report(), events
   };
   const json = JSON.stringify(data, null, 2);
   const name = `${MOD}-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
@@ -6412,9 +6585,10 @@ function exportLog() {
 }
 
 async function reset() {
-  pendingEvents.length = 0;
-  await writeQueue;
-  await game.settings.set(MOD, "events", []);
+  clearTimeout(flushTimer); flushTimer = null;
+  await logStore.clear();
+  // Los archivos no se pueden borrar desde un módulo: la exportación ignora lo anterior a esta marca.
+  try { await game.settings.set(MOD, "logClearedAt", Date.now()); } catch (err) { /* sin ajuste (pruebas) */ }
   for (const k of Object.keys(state.counters)) state.counters[k] = 0;
   state.last = null; state.lastAi = null;
   renderHud();
@@ -6425,12 +6599,9 @@ async function reset() {
 
 class ExportLogMenu extends foundry.applications.api.ApplicationV2 {
   render() {
-    try {
-      const name = exportLog();
-      ui.notifications.info(`${MOD}: registro exportado (${name}).`);
-    } catch (err) {
-      ui.notifications.error(`${MOD}: no se pudo exportar: ${err.message}`);
-    }
+    exportLog()
+      .then((name) => ui.notifications.info(`${MOD}: registro exportado (${name}).`))
+      .catch((err) => ui.notifications.error(`${MOD}: no se pudo exportar: ${err.message}`));
     return this;
   }
 }
@@ -6464,6 +6635,7 @@ let v112 = null; // v1.1.2
 let v113 = null; // v1.1.3
 let v114 = null; // v1.1.4
 let v115 = null; // v1.1.5
+let v117 = null; // v1.1.7 (#22)
 
 /** v0.7.0: empuja un token N casillas alejándolo del atacante (maestría Empujar), sin cruzar muros ni criaturas. */
 async function pushToken(scene, fromTok, tok, cells = 2) {
@@ -6520,15 +6692,18 @@ function mapWarnings(scene) {
 
 // v0.7.0: contexto para scripts/combat/ (funciones internas de este archivo).
 const combatCtx = {
-  MOD, state,
+  MOD, state, isExecutor: () => state.executor, // v1.1.7 (#5)
   addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html),
   isPC: (t) => isPC(t), hpOf: (t) => hpOf(t), isAlive: (t) => isAlive(t), hasStatus: (t, st) => hasStatus(t, st),
   isDead: (a) => isDeadActor(a), get SAVE_AUTOFAIL() { return SAVE_AUTOFAIL_STR_DEX; },
   onPcDamaged: (...a) => onPcDamaged(...a), markPcDead: (...a) => markPcDead(...a), markDefeated: (t) => markDefeated(t),
   checkCombatEnd: (c, via) => checkCombatEnd(c, via), turnKey: (c) => turnKey(c), extendAiDeadline: (id, ms) => extendAiDeadline(id, ms),
+  unstickCombat: (c, who) => unstickCombat(c, who), // v1.1.7 (#20)
   pushToken: (...a) => pushToken(...a), net: () => ext.net,
   v111: () => v111, tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), coverOf: (sc, a, t) => coverOf(sc, a, t), tokensOfActor: (a) => tokensOfActor(a), // v1.1.1
-  v115: () => v115 // v1.1.5 (#2): la economía avisa de cada uso de ataque para devolver la acción si no hay tirada
+  v115: () => v115, // v1.1.5 (#2): la economía avisa de cada uso de ataque para devolver la acción si no hay tirada
+  v114: () => v114, // v1.1.7 (#23): War Caster con trucos de hoja (ataque de oportunidad)
+  v117: () => v117 // v1.1.7 (#22): nivel real de los lanzamientos para Espíritus guardianes
 };
 
 /** Encuentros de una instancia: repuebla si procede (como al activar una escena) y sortea con nivel, tamaño y dificultad forzados. */
@@ -6656,7 +6831,7 @@ function arrivalWarning(actor) {
 }
 
 // Pruebas en Node (sin Foundry): expone el core y algunas funciones internas.
-if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, addEvent, allEvents, flushEvents, untieSameActor, ensureCombat, evaluate, pcDownedTurn, onPcDamaged, castsSpell, messageKind, state, syncUnconscious, movementBlock, computeSightings, canSee, combinedMods, targetForAttack, gridInfo, locates, npcTurn,
+if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, addEvent, allEvents, flushEvents, coverOf, autoInit, logStore, untieSameActor, ensureCombat, evaluate, pcDownedTurn, onPcDamaged, castsSpell, messageKind, state, syncUnconscious, movementBlock, computeSightings, canSee, combinedMods, targetForAttack, gridInfo, locates, npcTurn,
   isLit, approachPath, doorsOnPath, closedDoors, moveWallsNoDoors, mapWarnings, doAttack, onPcRollMessage, onPcSaveUsage, applyAllyHealing, driveTurn, extendAiDeadline, checkStart, pcHpChanged, moduleVersions, report, getCombatApi: () => combatApi,
   checkCombatEnd, checkPcTurns, armPcTurn, npcHpLoss, runRiders, attackOptions, resolvePlan, getAiActions: () => aiActions, repairJson, arrivalWarning, npcSave, legendaryAfterTurn, oaAgainstPc, moveWithOa, parseEncounterRegion, mapWarnings2: mapWarnings, // v1.1.0
   onStealthRoll, conditionMods, getV113: () => v113, getV111: () => v111, // v1.1.3
@@ -6814,6 +6989,12 @@ Hooks.once("init", () => {
   v115 = initV115({ MOD, addEvent: (e) => addEvent(e), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), isExecutor: () => state.executor,
     combatApi: () => combatApi, canSee: (sc, a, b) => canSee(sc, a, b), tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b) });
   v115.executorHooks();
+  // v1.1.7 (#22): Espíritus guardianes (emanación que se mueve) y Spike Growth (daño al moverse dentro).
+  v117 = initV117({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), hpOf: (t) => hpOf(t),
+    tokensOfActor: (a) => tokensOfActor(a), markDefeated: (t) => markDefeated(t), checkCombatEnd: (c, via) => checkCombatEnd(c, via), turnKey: (c) => turnKey(c),
+    isExecutor: () => state.executor, pointInRegion: (r, p) => pointInRegion(r, p), v114: () => v114,
+    combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
+  v117.executorHooks();
   game.settings.registerMenu(MOD, "llmMenu", {
     name: "Backends LLM", label: "Configurar", icon: "fas fa-robot", restricted: true, type: LlmConfigApp,
     hint: "Nombre, tipo (openai_compat / gemini), URL, modelo y API key. Se guardan solo en este navegador: configúralos en el de GM-Servidor."
@@ -6870,6 +7051,13 @@ Hooks.once("init", () => {
     config: true, type: Boolean, default: true
   });
   reg("events", { config: false, type: Array, default: [] });
+  // v1.1.7 (#30, #33, #34): configuración del registro y marca del último borrado.
+  reg("logConfig", { config: false, type: Object, default: { level: "info", storage: "files", retentionDays: 14 } });
+  reg("logClearedAt", { config: false, type: Number, default: 0 });
+  game.settings.registerMenu(MOD, "logConfigMenu", {
+    name: "Registro de eventos", label: "Configurar", hint: "Qué se guarda (nivel y categorías) y dónde. Integridad y errores se guardan siempre.",
+    icon: "fas fa-scroll", restricted: true, type: makeLogConfigApp({ MOD, store: logStore, addEvent })
+  });
   game.settings.registerMenu(MOD, "exportLogMenu", {
     name: "Exportar registro", label: "Exportar JSON", icon: "fas fa-file-export", restricted: true, type: ExportLogMenu,
     hint: "Descarga el registro de eventos para enviarlo. No hace falta la consola."
@@ -6957,6 +7145,8 @@ Hooks.once("ready", () => {
     if (globalThis.document.visibilityState === "hidden") flushEvents();
   });
   setTimeout(() => llmWarmup("arranque"), 5000);
+  // v1.1.7 (#33): salud del navegador ejecutor cada 15 min (memoria, tamaños, tiempos), para detectar degradación tras horas.
+  if (!globalThis.__MAZMORRA_TEST__) setInterval(() => { if (isExecutor()) addEvent({ type: "diag-health", ...healthSnapshot() }); }, 15 * 60 * 1000);
   // v1.0.0: migración desde el módulo de pruebas (una vez) y aviso si sigue activo.
   legacyActiveWarning(MOD);
   const clientCopied = migrateClientSettings(MOD);

@@ -61,9 +61,9 @@ export const MACROS = [
   // v0.6.2: huir (igual que la acción FLEE de la ficha)
   { name: "Mazmorra: huir", who: "jugador", img: "icons/svg/door-exit.svg",
     command: `await ${API}.dungeon.flee();` },
-  // v0.7.0: daño directo (condicional: Booming Blade al moverse, etc.) al objetivo marcado. Lo tira y aplica GM-Servidor.
-  { name: "Mazmorra: daño directo", who: "jugador", img: "icons/svg/explosion.svg",
-    command: `await ${API}.combat.directDamageDialog();` },
+  // v1.1.7 (#20, #21): el daño directo se retiró (bloqueado por seguridad). Si el combate se atasca, el ejecutor lo revisa.
+  { name: "Mazmorra: combate atascado", who: "jugador", img: "icons/svg/clockwork.svg",
+    command: `await ${API}.combat.unstuck();` },
   // v0.7.0: mi economía de acciones en este turno
   { name: "Mazmorra: mis acciones", who: "jugador", img: "icons/svg/clockwork.svg",
     command: `${API}.combat.myEconomy();` },
@@ -92,7 +92,7 @@ export const MACROS = [
   { name: "Mazmorras GM · Borrar registro", who: "gm", img: "icons/svg/trash.svg",
     command: `await ${API}.reset(); ui.notifications.info("Registro borrado");` },
   { name: "Mazmorras GM · Exportar registro", who: "gm", img: "icons/svg/book.svg",
-    command: `const f = ${API}.exportLog(); ui.notifications.info(\`Registro exportado: \${f}\`);` },
+    command: `const f = await ${API}.exportLog(); ui.notifications.info(\`Registro exportado: \${f}\`);` },
   { name: "Mazmorras GM · Liberar partidas de hoy", who: "gm", img: "icons/svg/clockwork.svg",
     command: `ui.notifications.info(await ${API}.dungeon.resetDaily());` },
   { name: "Mazmorras GM · Validar plantillas", who: "gm", img: "icons/svg/aura.svg",
@@ -157,7 +157,7 @@ export const MACROS = [
 ];
 
 /** v1.1.6 (#2): macros retiradas (se borran al volver a instalar). */
-export const RETIRED_MACROS = ["Mazmorras prueba · Crear plantilla de prueba"];
+export const RETIRED_MACROS = ["Mazmorras prueba · Crear plantilla de prueba", "Mazmorra: daño directo"]; // v1.1.7 (#21): daño directo
 
 export async function installMacros() {
   const L = CONST.DOCUMENT_OWNERSHIP_LEVELS;

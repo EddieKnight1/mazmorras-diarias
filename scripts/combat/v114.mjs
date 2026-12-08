@@ -28,6 +28,8 @@ import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips
 import * as V114 from "../rules/v114.mjs";
 import * as V115 from "../rules/v115.mjs"; // v1.1.5 (#4): requisitos del Ataque furtivo
 import * as V116 from "../rules/v116.mjs"; // v1.1.6 (#17, #20)
+import * as V117 from "../rules/v117.mjs"; // v1.1.7
+import { isSpiritGuardians } from "./v117.mjs"; // v1.1.7 (#22)
 import { ownerUserOf } from "./prompt.mjs";
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -108,14 +110,22 @@ export function initV114(ctx) {
   }
   const isMarkSpell = (item) => HEX_IDS.includes(String(item?.system?.identifier ?? "").toLowerCase()) || /\b(hex|maleficio|hunter'?s mark|marca del cazador)\b/i.test(`${item?.name ?? ""} ${originalName(item)}`);
 
-  /** ¿El objetivo lleva una marca viva (Hex, Marca del cazador) de este actor? */
+  /**
+   * ¿El objetivo lleva una marca viva (Hex, Marca del cazador) de este actor?
+   * v1.1.7 (backlog 1.1.7 #10): con dnd5e 6 la marca del objetivo tiene como origen el efecto de concentración del
+   * lanzador (`Actor.<id>.ActiveEffect.<id>`), no el objeto. La 1.1.6 solo entendía el objeto y descartaba siempre el daño
+   * de la marca (log del 05/12: 16 descartes con la concentración viva). Ahora vale el objeto, el efecto de concentración
+   * o las dependencias de esa concentración (`V117.markOnTarget`).
+   */
   function markActiveOn(actor, targetTok, item) {
-    const conc = concentrationsOf(actor);
-    const ids = new Set([String(item?.system?.identifier ?? "").toLowerCase()].filter(Boolean));
-    const alive = V114.markConcentrationAlive({ concentrations: conc, identifier: item?.system?.identifier ?? "", itemId: item?.id }) || conc.some((c) => isMarkSpell(c.item) && isMarkSpell(item));
-    if (!alive) return false;
-    return list(targetTok?.actor?.effects).some((e) => originActorIdOf(e) === actor.id && (() => { const it = originItemOf(e); return it && (ids.has(String(it.system?.identifier ?? "").toLowerCase()) || isMarkSpell(it)); })());
+    const conc = concentrationsOf(actor).filter((c) => (c.originItemId && c.originItemId === item?.id) || (isMarkSpell(c.item) && isMarkSpell(item)));
+    if (!conc.length) return false;
+    const concentrations = conc.map((c) => ({ id: c.effect.id, itemId: c.originItemId, dependents: list(c.effect.getFlag?.("dnd5e", "dependents") ?? c.effect.flags?.dnd5e?.dependents).map((d) => d?.uuid ?? d) }));
+    const itemIds = conc.map((c) => c.originItemId).filter(Boolean).concat(item?.id ? [item.id] : []);
+    const targetEffects = list(targetTok?.actor?.effects).map((e) => ({ id: e.id, uuid: e.uuid, origin: e.origin }));
+    return V117.markOnTarget({ targetEffects, casterId: actor.id, itemIds, concentrations: concentrations.map((c) => ({ ...c, itemId: c.itemId ?? item?.id ?? null })) });
   }
+
 
   function warn(text) { try { ui.notifications.warn(text); } catch (err) { /* nada */ } }
 
@@ -231,6 +241,34 @@ export function initV114(ctx) {
   }
 
   /* ---------- 3: curaciones ---------- */
+  /**
+   * v1.1.7 (backlog 1.1.7 #11): marca como único objetivo el token del PJ y lo comprueba. En el log del 04/12 (22:40:15)
+   * `game.user.updateTokenTargets` no cambió nada (en un try sin registro) y la poción curó a la serpiente.
+   * @returns {boolean} true si el único objetivo del usuario es ese token
+   */
+  function targetOnlySelf(tok) {
+    const ids = () => [...(game.user?.targets ?? [])].map((t) => t.id ?? t.document?.id);
+    const tries = [
+      () => canvas?.tokens?.setTargets?.([tok.id], { mode: "replace" }),
+      () => { const o = tok.object ?? canvas?.tokens?.get?.(tok.id); o?.setTarget?.(true, { releaseOthers: true, groupSelection: false }); },
+      () => game.user?.updateTokenTargets?.([tok.id])
+    ];
+    for (const f of tries) {
+      try { f(); } catch (err) { /* siguiente */ }
+      if (V117.retargetOk({ targetIds: ids(), selfId: tok.id })) return true;
+    }
+    return V117.retargetOk({ targetIds: ids(), selfId: tok.id });
+  }
+  /** Relanza la curación sobre el PJ solo si el cambio de objetivo funcionó; si no, la cancela sin gastar nada. */
+  function relaunchOnSelf(activity, actor, item, tok, from, why) {
+    if (!targetOnlySelf(tok)) {
+      ui.notifications.warn(`${item.name}: no se pudo cambiar el objetivo. Desmarca al enemigo (tecla T) y márcate a ti. No se ha gastado nada.`);
+      note("heal-retarget", { pc: actor.name, item: item.name, from, why, ok: false, note: "cambio de objetivo fallido: cancelado" });
+      return;
+    }
+    note("heal-retarget", { pc: actor.name, item: item.name, from, why, ok: true });
+    relaunch(activity);
+  }
   function healCheck(activity, item, actor, tok, targets) {
     const potion = item?.type === "consumable" && (item.system?.type?.value === "potion" || /poci[oó]n|potion/i.test(item.name ?? ""));
     const others = targets.filter((t) => t.id !== tok.id);
@@ -242,10 +280,8 @@ export function initV114(ctx) {
     const dec = V114.healTargetDecision({ potion, activityName: activity.name ?? "", targets: others.map((t) => ({ hostile: hostileTok(t), self: false })) });
     if (dec.action === "ok") return undefined;
     if (potion) {
-      try { game.user.updateTokenTargets?.([tok.id]); } catch (err) { /* nada */ }
       ui.notifications.info("La poción te cura a ti. Para dársela a otro, acércate (5 ft) y marca a un aliado.");
-      note("heal-retarget", { pc: actor.name, item: item.name, from: others.map((t) => t.name), why: dec.why });
-      relaunch(activity);
+      relaunchOnSelf(activity, actor, item, tok, others.map((t) => t.name), dec.why);
       return false;
     }
     foundry.applications.api.DialogV2.wait({ window: { title: "Curación" }, rejectClose: false,
@@ -253,7 +289,7 @@ export function initV114(ctx) {
       buttons: [{ action: "heal", label: "Curar igualmente" }, { action: "self", label: "Curarme a mí" }, { action: "cancel", label: "Cancelar", default: true }] })
       .then(async (choice) => {
         if (choice === "heal") { await request("heal-confirm", { actorUuid: actor.uuid, targetUuids: hostile.map((t) => t.uuid) }).catch(() => {}); relaunch(activity); }
-        else if (choice === "self") { try { game.user.updateTokenTargets?.([tok.id]); } catch (err) { /* nada */ } note("heal-retarget", { pc: actor.name, item: item.name, from: others.map((t) => t.name), why: "elige curarse" }); relaunch(activity); }
+        else if (choice === "self") relaunchOnSelf(activity, actor, item, tok, others.map((t) => t.name), "elige curarse");
         else note("use-cancelled", { pc: actor.name, item: item.name, why: "curar a un hostil: cancelado" });
       }).catch(() => {});
     return false;
@@ -304,6 +340,37 @@ export function initV114(ctx) {
       try { await act.use(); } catch (err) { console.warn(`${MOD} | truco de hoja`, err); } finally { setTimeout(() => bypass.delete(act.uuid), 2000); }
     })();
     return false;
+  }
+
+  /* ---------- v1.1.7 (#23): truco de hoja como ataque de oportunidad (War Caster) ---------- */
+  /** Datos del truco de hoja si el conjuro lo es (null si no). */
+  function bladeForOa(actor, spell) {
+    if (spell?.type !== "spell" || Number(spell.system?.level) !== 0) return null;
+    return V114.bladeCantripOf({ identifier: spell.system?.identifier ?? "", text: textOf(spell), level: charLevel(actor) });
+  }
+  /**
+   * Prepara el ataque con arma del truco de hoja lanzado como reacción: elige el arma (diálogo si hay varias), deja el
+   * truco pendiente para el impacto (igual que en el turno) y devuelve la actividad de ataque del arma. No gasta la acción:
+   * el ataque de oportunidad ya cuenta como reacción.
+   * @returns {Promise<{ act: object|null, weapon?: string, why?: string }>}
+   */
+  async function bladeForOaStart(actor, spell, target, blade) {
+    const tok = tokenOfActor(actor);
+    const melee = list(actor.items).filter((i) => i.type === "weapon" && i.system?.equipped && list(i.system?.activities).some((a) => a.type === "attack" && (a.attack?.type?.value ?? "melee") === "melee"));
+    if (!melee.length) return { act: null, why: "necesitas un arma cuerpo a cuerpo equipada" };
+    let weapon = melee[0];
+    if (melee.length > 1) {
+      const pact = melee.find((w) => /\b(pact|pacto)\b/i.test(w.name) || w.system?.properties?.has?.("pac"));
+      const pick = await foundry.applications.api.DialogV2.wait({ window: { title: spell.name }, rejectClose: false, content: `<p>¿Con qué arma haces el ataque de ${esc(spell.name)}?</p>`,
+        buttons: melee.slice(0, 4).map((w) => ({ action: w.id, label: w.name, default: w.id === (pact ?? melee[0]).id })) }).catch(() => null);
+      weapon = melee.find((w) => w.id === pick) ?? pact ?? melee[0];
+    }
+    const act = list(weapon.system?.activities).find((a) => a.type === "attack");
+    if (!act) return { act: null, why: "el arma no tiene ataque" };
+    const mod = Number(actor.system?.abilities?.[actor.system?.attributes?.spellcasting || "cha"]?.mod) || 0;
+    bladePending.set(actor.id, { blade, cantrip: spell.name, cantripId: spell.id, targetId: target.id, turnKey: turnKeyOf(tok), at: Date.now(), spellMod: mod, weapon: weapon.name, damageType: weaponDamageType(weapon) });
+    note("blade-cantrip", { pc: actor.name, item: spell.name, weapon: weapon.name, target: target.name, dice: blade.onHitDice, moveDice: blade.moveDice ?? 0, via: "War Caster" });
+    return { act, weapon: weapon.name };
   }
 
   /** Resultado de un ataque del PJ en su cliente: impactos del turno, truco de hoja pendiente y munición. */
@@ -417,7 +484,20 @@ export function initV114(ctx) {
     const actor = game.user.character ?? canvas?.tokens?.controlled?.[0]?.actor ?? null;
     if (!actor) { warn("Selecciona tu token."); return null; }
     if (inDungeon(canvas?.scene) && game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.actor?.id === actor.id))) { warn("No puedes descansar en combate."); return null; }
+    if (inDungeon(canvas?.scene)) {
+      const v = V117.restAllowed({ inInstance: true, long: false, inCombat: false, shortDone: shortRestsHere(actor) });
+      if (!v.ok) { warn(v.why); return null; }
+      const left = 2 - shortRestsHere(actor);
+      ui.notifications.info(`Descanso corto: te queda${left > 1 ? "n" : ""} ${left} en esta mazmorra (contando este).`);
+    }
     return actor.shortRest?.();
+  }
+
+  /** v1.1.7 (#35): descansos cortos hechos en la escena (instancia) actual del PJ. Lo anota el ejecutor en el actor. */
+  function shortRestsHere(actor) {
+    const f = actor?.getFlag?.(MOD, "shortRests");
+    const sceneId = tokenOfActor(actor)?.parent?.id ?? null;
+    return f && sceneId && f.scene === sceneId ? Number(f.n) || 0 : 0;
   }
 
   /* ---------- 28: integridad (cliente: los hooks pre* solo se llaman en quien hace el cambio) ---------- */
@@ -428,9 +508,25 @@ export function initV114(ctx) {
   const inRest = (actor) => { const r = restWindow.get(actor?.id); return !!r && Date.now() < r.until; };
   const pcInCombat = (actor) => game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.actor?.id === actor?.id));
   const viaActivity = (actor) => Date.now() - (recentUse.get(actor?.id) ?? 0) < 6000;
+  const SLOT_PATH = /^system\.spells\.(spell\d|pact)\.value$/;
   function integritySend(actor, ch, detail = {}) {
     try {
       if (ch?.[MOD] || detail.options?.[MOD]) return;
+      // v1.1.7 (#13): un espacio gastado sin lanzamiento previo suele ser un lanzamiento cuya nota llega después (Midi
+      // gasta antes). Se espera 5 s y se vuelve a mirar.
+      const slotDown = ch?.doc === "actor" && ch.paths?.length && ch.paths.every((p) => SLOT_PATH.test(p))
+        && ch.paths.every((p) => Number(detail.after?.[p]) < Number(detail.before?.[p]));
+      if (slotDown && !ch.graceDone) {
+        const spentAt = Date.now();
+        const castBefore = recentCast.get(actor.id) ?? null;
+        if (V117.slotChangeVerdict({ spentAt, castAt: castBefore, direction: "down", now: spentAt }) === "auto") return;
+        setTimeout(() => {
+          const castAt = recentCast.get(actor.id) ?? null;
+          if (V117.slotChangeVerdict({ spentAt, castAt, direction: "down", now: Date.now() }) === "auto") return;
+          integritySend(actor, { ...ch, graceDone: true }, detail);
+        }, 5200);
+        return;
+      }
       const lc = recentCast.get(actor.id);
       request("integrity", { actorUuid: actor.uuid, change: { ...ch, inRest: inRest(actor), inCombat: pcInCombat(actor), viaActivity: viaActivity(actor), recentCastMs: lc ? Date.now() - lc : null, reported: Date.now() - reportedAt < 120000 }, detail: { ...detail, options: undefined } }, 10000).catch(() => {});
     } catch (err) { /* sin red */ }
@@ -466,7 +562,7 @@ export function initV114(ctx) {
         // v1.1.6 (#17): dnd5e devuelve solo los usos «por turno» (log del 04/12 18:44:47, Ataque furtivo 1→0).
         const periods = list(item.system?.uses?.recovery).map((r) => String(r?.period ?? ""));
         const turnRecovery = paths.length === 1 && "system.uses.spent" in flat && Number(flat["system.uses.spent"]) < spentNow && periods.some((x) => /^turn/i.test(x));
-        integritySend(actor, hdPaths ? { doc: "actor", op: "update", paths: ["system.attributes.hd.spent"] } : { doc: "item", op: "update", paths, usesUp, quantityDown, nameHint: item.name, turnRecovery },
+        integritySend(actor, hdPaths ? { doc: "actor", op: "update", paths: ["system.attributes.hd.spent"] } : { doc: "item", op: "update", paths, usesUp, quantityDown, nameHint: item.name, turnRecovery, itemId: item.id, periods },
           { item: item.name, before: Object.fromEntries(paths.slice(0, 6).map((p) => [p, foundry.utils.getProperty(item, p)])), after: Object.fromEntries(paths.slice(0, 6).map((p) => [p, flat[p]])) });
       } catch (err) { /* nada */ }
     });
@@ -510,9 +606,16 @@ export function initV114(ctx) {
         request("integrity", { actorUuid: cbt.actor.uuid, change: { doc: "initiative" }, detail: { before: cbt.initiative, after: changes.initiative } }, 10000).catch(() => {});
       } catch (err) { /* nada */ }
     });
-    // Descansos (dnd5e 6): el corto se permite; el largo no.
+    // Descansos (dnd5e 6). v1.1.7 (#35, decisión del 08/12): en la mazmorra, como mucho 2 cortos y ningún largo; fuera,
+    // sin límite. Se cancela el descanso (los hooks pre* de dnd5e aceptan false), se avisa y se registra.
     const restStart = (actor, long) => {
       if (!pcInDungeon(actor) || !actor.isOwner) return;
+      const verdict = V117.restAllowed({ inInstance: true, long, inCombat: pcInCombat(actor), shortDone: shortRestsHere(actor) });
+      if (!verdict.ok) {
+        warn(verdict.why);
+        request("rest", { actorUuid: actor.uuid, phase: "denied", long, why: verdict.why }).catch(() => {});
+        return false;
+      }
       restWindow.set(actor.id, { long, until: Date.now() + 10 * 60 * 1000 });
       request("rest", { actorUuid: actor.uuid, phase: "start", long, hp: actor.system?.attributes?.hp?.value ?? null }).catch(() => {});
     };
@@ -661,7 +764,10 @@ export function initV114(ctx) {
         const slotKey = String(usage?.spell?.slot ?? "");
         const slotLvl = /^spell(\d)$/.exec(slotKey)?.[1] ?? (slotKey === "pact" ? actor.system?.spells?.pact?.level : null) ?? item.system?.castLevel ?? null;
         const base = Number(item.system?.level) || 0;
-        note("pc-cast", { pc: actor.name, spell: item.name, level: V116.castLevel({ base, slot: slotLvl }), baseLevel: base, slot: slotKey || null, activity: activity.name ?? activity.type, from,
+        // v1.1.7 (#7): `slot` solo si gasta un espacio de conjuro; desde una varita u objeto, `charges` con el objeto.
+        const consumesSlot = !from && base >= 1 && !!slotKey && usage?.consume?.spellSlot !== false && activity?.consumption?.spellSlot !== false;
+        const lab = V117.castSlotLabel({ itemType: "spell", level: base, consumesSlot, slotKey: slotKey || null, fromItem: from });
+        note("pc-cast", { pc: actor.name, spell: item.name, level: V116.castLevel({ base, slot: slotLvl }), baseLevel: base, slot: lab.slot, charges: lab.charges, activity: activity.name ?? activity.type, from,
           targets: [...(game.user.targets ?? [])].map((t) => t.name), concentration: !!(activity.duration?.concentration ?? item.system?.duration?.concentration) });
       } catch (err) { /* nada */ }
     });
@@ -723,13 +829,19 @@ export function initV114(ctx) {
     for (const { t, hp } of before ?? []) {
       if (!hostileTok(t) || !inModuleCombat(t)) continue;
       if (conf && Date.now() - conf.at < 60000 && conf.targets.includes(t.uuid)) continue;
-      setTimeout(async () => {
+      // v1.1.7 (#11): Midi puede aplicar la curación más tarde que 3 s (log del 04/12: la serpiente pasó de 6 a 11 después
+      // de la comprobación). Se mira a los 3, 8 y 15 s; se deshace una sola vez.
+      let done = false;
+      const check = async () => {
+        if (done) return;
         const now = ctx.hpOf(t).value;
         if (now === null || hp === null || now <= hp) return;
+        done = true;
         await t.actor.update({ "system.attributes.hp.value": hp }, { [MOD]: { v114: "heal-revert" } }).catch(() => {});
         await ctx.addEvent({ type: "pc-heal-reverted", pc: attacker.name, target: t.name, hp: `${now} → ${hp}`, why: "curación a un hostil sin confirmar" });
         await ctx.say(t.parent, `<p><i>${esc(attacker.name)} no puede curar a ${esc(t.name)} (hostil): se deshace la curación.</i></p>`);
-      }, 3000);
+      };
+      for (const ms of [3000, 8000, 15000]) setTimeout(() => { check().catch(() => {}); }, ms);
     }
   }
 
@@ -758,6 +870,20 @@ export function initV114(ctx) {
       return;
     }
     const dc = V114.concentrationDc(loss);
+    // v1.1.7 (backlog 1.1.7 #17, decisión del usuario 08/12): primero Midi. Si el daño es de un flujo de Midi y Midi (o
+    // dnd5e) pide la salvación de concentración, el módulo no la pide: solo anota el resultado. Si en unos segundos no hay
+    // rastro de la de Midi, la pide el módulo (feedback del 05/12: salían dos salvaciones por golpe).
+    const midiActive = !!game.modules.get("midi-qol")?.active;
+    if (via === "midi" && midiActive) {
+      const graceMs = 4000;
+      const seen = await waitConcentrationMessage(actor.id, graceMs);
+      const who = V117.concentrationAsker({ midiActive, viaMidi: true, midiSaveSeen: seen, waitedMs: seen ? 0 : graceMs, graceMs });
+      if (who.who === "midi") {
+        await ctx.addEvent({ type: "concentration-delegated", pc: target.name, spell, dc, via: "midi", why: who.why });
+        watchConcentrationOutcome({ actor, target, spell, dc, scene });
+        return;
+      }
+    }
     const timeoutMs = (Number(S("pcSaveTimeoutSec", 30)) || 30) * 1000;
     concGuard.set(actor.id, Date.now() + timeoutMs + 10000);
     const api = ctx.combatApi();
@@ -774,11 +900,61 @@ export function initV114(ctx) {
     concGuard.delete(actor.id);
   }
 
+  /* ---------- v1.1.7 (#17): rastro de la salvación de concentración de Midi o dnd5e ---------- */
+  const concMsgAt = new Map(); // actorId → ms del último mensaje de salvación de concentración
+  const concRollTotal = new Map(); // actorId → { total, at }
+  function noteConcentrationMessage(msg) {
+    try {
+      const actorId = msg?.speaker?.actor ?? null;
+      const roll = msg?.flags?.dnd5e?.roll ?? {};
+      const text = `${msg?.flavor ?? ""} ${msg?.content ?? ""} ${roll.type ?? ""}`;
+      const isConc = roll.type === "concentration" || /concentra/i.test(text);
+      if (!isConc) return;
+      const ids = new Set([actorId].filter(Boolean));
+      for (const t of list(msg?.flags?.["midi-qol"]?.targetUuids ?? [])) { const m = String(t).match(/Actor\.([^.]+)/); if (m) ids.add(m[1]); }
+      for (const id of ids) {
+        concMsgAt.set(id, Date.now());
+        const total = msg?.rolls?.[0]?.total;
+        if (Number.isFinite(Number(total))) concRollTotal.set(id, { total: Number(total), at: Date.now() });
+      }
+    } catch (err) { /* nada */ }
+  }
+  async function waitConcentrationMessage(actorId, ms) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      const at = concMsgAt.get(actorId);
+      if (at && at >= t0 - 1500) return true;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    const at = concMsgAt.get(actorId);
+    return !!(at && at >= t0 - 1500);
+  }
+  /** La salvación la lleva Midi: se anota si la concentración se pierde (el efecto desaparece) o se mantiene. */
+  function watchConcentrationOutcome({ actor, target, spell, dc, scene }) {
+    const t0 = Date.now();
+    const limit = ((Number(S("pcSaveTimeoutSec", 30)) || 30) + 15) * 1000;
+    const tick = async () => {
+      try {
+        const alive = concentrationsOf(actor).length > 0;
+        const r = concRollTotal.get(actor.id);
+        const total = r && r.at >= t0 - 1500 ? r.total : null;
+        if (!alive) return void await ctx.addEvent({ type: "concentration-lost", pc: target.name, spell, dc, total, by: "midi", via: "midi" });
+        if (total !== null && total >= dc) return void await ctx.addEvent({ type: "concentration-kept", pc: target.name, spell, dc, total, by: "midi", via: "midi" });
+        if (Date.now() - t0 > limit) return void await ctx.addEvent({ type: "concentration-kept", pc: target.name, spell, dc, total, by: "midi", via: "midi", note: "sin tirada vista: la concentración sigue" });
+        setTimeout(tick, 1000);
+      } catch (err) { /* nada */ }
+    };
+    setTimeout(tick, 1000);
+  }
+
   async function curseMagic({ attacker, target }) {
     const pc = target.actor;
     const items = list(pc.items).map((i) => ({ identifier: i.system?.identifier ?? "", name: `${i.name} ${originalName(i)}`, text: textOf(i) }));
     if (!V114.hasCurseMagic(items)) return;
-    const cursed = list(attacker.actor?.effects).some((e) => originActorIdOf(e) === pc.id && isMarkSpell(originItemOf(e)));
+    // v1.1.7 (backlog 1.1.7 #25): la marca de Hex en el hostil tiene como origen la concentración del PJ, no el objeto
+    // (dnd5e 6). Con la comprobación de la 1.1.4 Curse Magic no se aplicaba nunca. Se usa la de las marcas (#10).
+    const hexItems = list(pc.items).filter((i) => i.type === "spell" && isMarkSpell(i) && /\bhex\b|maleficio/i.test(`${i.name} ${i.system?.identifier ?? ""} ${originalName(i)}`));
+    const cursed = hexItems.some((it) => markActiveOn(pc, attacker, it));
     const tk = turnKeyOf(attacker);
     const k = `${tk}|${attacker.id}`;
     const prof = Number(pc.system?.attributes?.prof) || 2;
@@ -850,6 +1026,7 @@ export function initV114(ctx) {
     }
     const item = actor?.items?.get?.(itemId) ?? null;
     if (!item || actor?.type !== "character") return null;
+    if (isSpiritGuardians(item)) return null; // v1.1.7 (#22): emanación que sigue al clérigo (combat/v117.mjs), no la región
     const rule = V114.zoneRuleOf({ identifier: item.system?.identifier ?? "", name: originalName(item) || item.name, text: textOf(item) });
     if (!rule) {
       const conc = !!(item.system?.properties?.has?.("concentration") || item.system?.duration?.concentration);
@@ -1121,11 +1298,25 @@ export function initV114(ctx) {
     const inCombat = !!(tok && ctx.combatOfToken(tok));
     if (data.phase === "start") {
       restState.set(actor.id, { long: !!data.long, at: Date.now() });
-      if (data.long || inCombat) await suspicious(actor, user, { category: "descanso", why: data.long ? "descanso largo en la mazmorra (no permitido)" : "descanso corto en combate" }, { hp: data.hp });
+      // v1.1.7 (#35): el cliente ya cancela los no permitidos; si llega uno (cliente antiguo), es sospechoso.
+      const f = actor.getFlag(MOD, "shortRests");
+      const done = f?.scene === tok?.parent?.id ? Number(f?.n) || 0 : 0;
+      const v = V117.restAllowed({ inInstance: true, long: !!data.long, inCombat, shortDone: done });
+      if (!v.ok) await suspicious(actor, user, { category: "descanso", why: v.why }, { hp: data.hp });
+      return { ok: true };
+    }
+    if (data.phase === "denied") {
+      await ctx.addEvent({ type: "pc-rest-denied", pc: actor.name, user: user?.name ?? null, kind: data.long ? "largo" : "corto", why: data.why ?? null, inCombat });
       return { ok: true };
     }
     if (data.phase === "end") {
       restState.delete(actor.id);
+      // v1.1.7 (#35): cuenta de descansos cortos de esta instancia.
+      if (!data.long && tok?.parent?.id) {
+        const f = actor.getFlag(MOD, "shortRests");
+        const n = (f?.scene === tok.parent.id ? Number(f.n) || 0 : 0) + 1;
+        await actor.setFlag(MOD, "shortRests", { scene: tok.parent.id, n }).catch(() => {});
+      }
       await ctx.addEvent({ type: "pc-rest", pc: actor.name, user: user?.name ?? null, kind: data.long ? "largo" : "corto", dhp: data.dhp ?? null, dhd: data.dhd ?? null, hp: data.hp ?? null, inCombat });
       return { ok: true };
     }
@@ -1147,10 +1338,54 @@ export function initV114(ctx) {
     // v1.1.6 (#17): cambios automáticos (dnd5e, Midi, el propio módulo) no se atribuyen al jugador.
     const auto = V116.integrityAutoOrigin({ doc: ch.doc, op: ch.op, statuses: ch.statuses ?? [], paths: ch.paths ?? [], moduleOption: !!ch.moduleOption, recentCastMs: ch.recentCastMs ?? null, ownOrigin: !!ch.ownOrigin, viaActivity: ch.doc === "effect" && ch.op === "create" && !!ch.viaActivity, turnRecovery: !!ch.turnRecovery });
     if (auto) { await ctx.addEvent({ type: "integrity-auto", pc: actor.name, doc: ch.doc, op: ch.op, why: auto }); return { ok: true }; }
+    // v1.1.7 (#14, decisión del 08/12 18:57): usos o espacios recuperados a mano se revierten, se avisa y se registran.
+    if (await revertRecovery(actor, user, ch, data.detail ?? {})) return { ok: true };
     const c = V114.integrityClassify(ch);
     if (!c.suspicious) return { ok: true };
     await suspicious(actor, user, c, data.detail ?? {});
     return { ok: true };
+  }
+
+  /**
+   * v1.1.7 (#14): revierte usos de un objeto o espacios de conjuro recuperados a mano (fuera de un descanso permitido, de
+   * una recuperación por turno o del propio módulo). Espera a que el cambio llegue y solo revierte si sigue igual.
+   * @returns {Promise<boolean>} true si se ha revertido
+   */
+  async function revertRecovery(actor, user, ch, detail) {
+    const changes = [];
+    if (ch.doc === "item" && ch.op === "update" && ch.itemId && (ch.paths ?? []).includes("system.uses.spent")) {
+      const before = Number(detail.before?.["system.uses.spent"]), after = Number(detail.after?.["system.uses.spent"]);
+      const v = V117.manualRecovery({ kind: "uses", before, after, inRest: !!ch.inRest, viaModule: !!ch.moduleOption, turnRecovery: !!ch.turnRecovery, recovery: ch.periods ?? [] });
+      if (v.revert) changes.push({ kind: "uses", item: ch.itemId, path: "system.uses.spent", before, after, why: v.why, label: ch.nameHint ?? "objeto" });
+    }
+    if (ch.doc === "actor" && ch.op === "update") {
+      for (const p of (ch.paths ?? []).filter((x) => SLOT_PATH.test(x))) {
+        const before = Number(detail.before?.[p]), after = Number(detail.after?.[p]);
+        const v = V117.manualRecovery({ kind: "slots", before, after, inRest: !!ch.inRest, viaModule: !!ch.moduleOption, viaActivity: !!ch.viaActivity });
+        if (v.revert) changes.push({ kind: "slots", path: p, before, after, why: v.why, label: p.split(".")[2] });
+      }
+    }
+    if (!changes.length) return false;
+    await new Promise((r) => setTimeout(r, 1500));
+    const done = [];
+    for (const c of changes) {
+      try {
+        if (c.kind === "uses") {
+          const it = actor.items.get(c.item);
+          if (!it || Number(foundry.utils.getProperty(it, c.path)) !== c.after) continue;
+          await it.update({ [c.path]: c.before }, { [MOD]: { v117: "revert" } });
+        } else {
+          if (Number(foundry.utils.getProperty(actor, c.path)) !== c.after) continue;
+          await actor.update({ [c.path]: c.before }, { [MOD]: { v117: "revert" } });
+        }
+        done.push(c);
+      } catch (err) { await ctx.addEvent({ type: "error", where: "integrity-revert", pc: actor.name, msg: err.message }); }
+    }
+    if (!done.length) return false;
+    const tok = ctx.tokensOfActor(actor)?.[0] ?? null;
+    await ctx.addEvent({ type: "integrity-reverted", pc: actor.name, user: user?.name ?? null, changes: done.map((c) => `${c.label}: ${c.kind === "uses" ? "gastados" : "disponibles"} ${c.before} → ${c.after} → ${c.before} (${c.why})`), scene: tok?.parent?.name ?? null });
+    await ctx.say(tok?.parent ?? null, `<p><i>${esc(actor.name)}: los usos y espacios no se recuperan a mano en la mazmorra; se ha deshecho el cambio (${done.map((c) => esc(c.label)).join(", ")}).</i></p>`);
+    return true;
   }
 
   async function suspicious(actor, user, c, detail = {}) {
@@ -1165,6 +1400,7 @@ export function initV114(ctx) {
 
   /* ---------- hooks del ejecutor ---------- */
   function executorHooks() {
+    Hooks.on("createChatMessage", (msg) => { if (isExec()) noteConcentrationMessage(msg); }); // v1.1.7 (#17)
     Hooks.on("updateCombat", (combat, changed) => { onTurnChange(combat, changed ?? {}).catch((err) => ctx.addEvent({ type: "error", where: "v114-turn", msg: err.message })); });
     // 1: zonas.
     Hooks.on("createRegion", (region) => {
@@ -1294,5 +1530,5 @@ export function initV114(ctx) {
   function guardConcentration(tok, ms = 60000) { if (tok?.actor && ctx.isPC(tok)) concGuard.set(tok.actor.id, Date.now() + ms); }
 
   return { registerSettings, clientInit, guardConcentration, executorHooks, handleRequest, OPS, onPcAttack, onPcHeal, afterNpcHit, npcDamageMods, edgeMods, npcTurnStart,
-    reload, report: reportIssue, shortRest, zones };
+    reload, report: reportIssue, shortRest, zones, markActiveOn, isMarkSpell, bladeForOa, bladeForOaStart };
 }

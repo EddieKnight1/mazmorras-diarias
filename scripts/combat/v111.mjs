@@ -17,6 +17,7 @@
 
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V from "../rules/v111.mjs";
+import * as V117 from "../rules/v117.mjs"; // v1.1.7 (#3, #7)
 import * as V112 from "../rules/v112.mjs"; // v1.1.2
 import * as V113 from "../rules/v113.mjs"; // v1.1.3
 import * as V114 from "../rules/v114.mjs"; // v1.1.4
@@ -391,11 +392,16 @@ export function initV111(ctx) {
     // v1.1.2 (punto 18): la elección va ligada al LANZAMIENTO (su efecto de concentración), no al actor: un lanzamiento
     // nuevo (gasta espacio: otra concentración) vuelve a preguntar; mover la marca (misma concentración) la reutiliza.
     const conc = concentrationOf(src.actor, src.item);
-    for (const g of groups) {
+    for (const g0 of groups) {
+      // v1.1.7 (#3): variantes repetidas (mismo nombre) cuentan una vez; con una sola, no se tira ni se pregunta.
+      const uniq = V117.dedupeVariants(g0.options.map((o) => ({ ...o, name: o.label })));
+      const g = { ...g0, options: uniq };
+      const isNpc = !!src.actor && src.actor.type !== "character";
       const key = `${src.actor?.id ?? origin}|${g.root}|${conc?.id ?? "sin-concentracion"}`;
       const dec = V112.markChoiceDecision({ consumesSlot: !conc || !choices.has(key), remembered: choices.get(key) ?? null });
       let pick = dec.ask ? null : dec.use;
       let how = pick ? "recordada (mismo lanzamiento)" : null;
+      if (!pick && g.options.length === 1) { pick = g.options[0].label; how = "única opción"; }
       // v1.1.4 (#2): una criatura no pregunta a nadie: tira el dado de tantas caras como opciones (Sombra: 1d4 de Fuerza).
       if (!pick && src.actor && src.actor.type !== "character") {
         const roll = 1 + Math.floor(Math.random() * g.options.length);
@@ -414,9 +420,10 @@ export function initV111(ctx) {
         how = ans.answered ? "jugador" : owner ? "plazo (la primera)" : "sin jugador (la primera)";
         choices.set(key, pick);
       }
-      const drop = g.options.filter((o) => o.label !== pick).map((o) => o.id).filter((id) => actor.effects.get(id));
+      const keep = g.options.find((o) => o.label === pick)?.id ?? null;
+      const drop = g0.options.filter((o) => o.id !== keep).map((o) => o.id).filter((id) => actor.effects.get(id));
       if (drop.length) await actor.deleteEmbeddedDocuments("ActiveEffect", drop, { [MOD]: { v111: true } }).catch(() => {});
-      await ctx.addEvent({ type: "effect-choice", actor: actor.name, root: g.root, options: g.options.map((o) => o.label), chosen: pick, how, removed: drop.length, concentration: conc?.id ?? null, why: dec.why });
+      await ctx.addEvent({ type: "effect-choice", actor: actor.name, root: g.root, options: g.options.map((o) => o.label), duplicates: g0.options.length - g.options.length, chosen: pick, how, removed: drop.length, concentration: conc?.id ?? null, why: isNpc ? "criatura (sin espacios de conjuro)" : dec.why });
       if (scene) await ctx.say(scene, `<p><i>${esc(g.root)} sobre ${esc(actor.name)}: ${esc(V.optionLabelEs(pick))}.</i></p>`);
     }
   }

@@ -20,7 +20,8 @@ import { DgError, CODES } from "./net.mjs";
 import { validateAll, startCells, cloneTemplate, placePcToken, deleteInstance, instanceLeftovers, findOrphans, removePcFromCombats, sceneCombats, deleteCombats } from "./instance.mjs";
 import { EXIT, canFlee, scanPresence, purgeMailbox, exitText, graceKind, graceLeftSec } from "./exits.mjs";
 import { ensureFleeItem } from "./flee-item.mjs";
-import { completionStatus, defeatedHostiles } from "./completion.mjs";
+import { completionStatus, countsAsVisible, defeatedHostiles } from "./completion.mjs";
+import { cleanSheet } from "./arrival.mjs"; // v1.1.7 (#12)
 import { snapshotActor, planRestore, applyRestore } from "./restore.mjs";
 import { SETTING_REWARDS, mergeConfig, planRewards, shareOf, creatureXp, deliverToActor, coinsText, RIGHT_LABEL, splitEven, toCoins } from "./rewards.mjs";
 import { ensureLootTables, drawLoot, fallbackLoot } from "./loot.mjs";
@@ -334,7 +335,7 @@ export class Executor {
       case "dg.leave": return this.reqLeave(userId, data);
       case "dg.cancel": return this.reqCancel(userId, data);
       case "dg.start": return this.reqStart(userId, data);
-      case "dg.arrived": return this.reqArrived(userId, data);
+      case "dg.arrived": return this.reqArrived(userId, { ...(data ?? {}), clientVersion: v ?? null });
       case "dg.trace": return { ok: true }; // v0.6.1.1: traza del cliente (ya queda en dg-request)
       case "dg.flee": return this.reqFlee(userId, data);
       case "dg.kick": return this.reqKick(userId, data);
@@ -539,7 +540,7 @@ export class Executor {
     return { runId };
   }
 
-  async reqArrived(userId, { runId, sceneId } = {}) {
+  async reqArrived(userId, { runId, sceneId, clientVersion = null } = {}) {
     let late = false;
     await this.store.mutate((s) => {
       const run = s.runs[runId];
@@ -555,7 +556,8 @@ export class Executor {
       // v1.0.2: PG con los que entra el PJ.
       const am = this.store.run(runId)?.members?.find((x) => x.userId === userId);
       const hp = am && this.core.pcHpSnapshot ? this.core.pcHpSnapshot([this.g.actors.get(am.actorId)])[0] ?? null : null;
-      this.event({ type: "arrived", run: runId, user: this.userName(userId), hp });
+      // v1.1.7 (#19): con la versión del módulo en el navegador del jugador.
+      this.event({ type: "arrived", run: runId, user: this.userName(userId), hp, clientVersion, executorVersion: this.core.CODE_VERSION ?? this.core.VERSION ?? null });
       // v1.1.0 (punto 23, log del 30/11: Pulga entró con velocidad 0 por un efecto de su ficha): aviso al llegar.
       try {
         const warn = am ? this.core.arrivalWarning?.(this.g.actors.get(am.actorId)) : null;
@@ -725,6 +727,17 @@ export class Executor {
         await actor.toggleStatusEffect("hiding", { active: false });
         this.event({ type: "hiding-cleared", run: run.id, actor: actor.name });
       }
+      // v1.1.7 (#12, decisión del usuario 08/12): ficha limpia. Fuera todos los estados y efectos temporales y el
+      // agotamiento, antes del snapshot (lo quitado no vuelve al salir). Los efectos de sus objetos no se tocan.
+      try {
+        const clean = await cleanSheet(this.core, actor);
+        if (clean.removed.length || clean.exhaustion) {
+          this.event({ type: "arrival-cleaned", run: run.id, actor: actor.name, removed: clean.removed, exhaustion: clean.exhaustion });
+          this.notice([m.userId], `Entras con la ficha limpia: se han quitado ${[...clean.removed, clean.exhaustion ? `agotamiento ${clean.exhaustion}` : null].filter(Boolean).join(", ")}.`, "info");
+        }
+      } catch (err) {
+        this.event({ type: "error", where: "arrival-clean", actor: actor.name, msg: err.message });
+      }
       // v0.6.2: acción FLEE en la ficha (una sola, por flag; decisión 27). Antes del snapshot: no es un efecto.
       try {
         const fl = await ensureFleeItem(this.core, actor);
@@ -821,7 +834,7 @@ export class Executor {
       }
       await this.store.mutate((s) => { if (s.runs[run.id]) s.runs[run.id].steps.encounters = true; });
       // v0.6.0.1: sin ninguna criatura elegida la mazmorra terminaría al instante. Se cierra sin gastar la partida.
-      const chosen = scene.tokens.filter((t) => t.getFlag(this.core.MOD, "selected") && !t.hidden).length;
+      const chosen = scene.tokens.filter((t) => t.getFlag(this.core.MOD, "selected") && countsAsVisible(this.core, t)).length;
       if (!chosen) {
         await this.store.mutate((s) => {
           const r = s.runs[run.id];
@@ -879,6 +892,11 @@ export class Executor {
     plan.xp.creatures = creatures;
     plan.xp.combats = Number(run.xp) || 0;
     plan.xp.source = scene ? "criaturas derrotadas" : "combates (sin escena)";
+    // v1.1.7 (#9): red de seguridad. Si las criaturas derrotadas suman menos que los combates (sin contar huidos, que
+    // tampoco suman en combat-end), algo no se ha contado: queda en el registro para el GM.
+    if (scene && xpTotal < (Number(run.xp) || 0)) {
+      this.event({ type: "dg-rewards-mismatch", run: run.id, xpCreatures: xpTotal, xpCombats: Number(run.xp) || 0, creatures: creatures.map((c) => `${c.name} ${c.xp}`) });
+    }
     await this.addLoot(plan, run, scene, defeated, cfg, { roll });
     plan.at = Date.now();
     return plan;

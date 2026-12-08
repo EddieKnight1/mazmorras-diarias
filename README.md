@@ -41,7 +41,8 @@ Las actualizaciones aparecen en Foundry como cualquier otro módulo.
      los ataques de Midi no terminan; el módulo los resuelve entonces con su plan B, sin reacciones de los jugadores
      (ajuste *Ataques de la IA con la pestaña del ejecutor oculta*).
 2. **Macros.** En GM-Servidor: `await dg.installMacros()`.
-   - Las de jugador (*Mazmorra: abrir*, *huir*, *mis acciones*, *correr*, *daño directo*) las ven todos.
+   - Las de jugador (*Mazmorra: abrir*, *huir*, *mis acciones*, *correr*, *combate atascado*) las ven todos. La macro
+     *daño directo* se retiró en la 1.1.7: se borra al volver a instalar las macros.
    - Las de GM y las de pruebas, solo los GM.
 3. **Plantillas.** Son escenas en la carpeta `Encuentros/Plantillas diarias` (ajustable), con:
    - una región **INICIO** con sitio para todos los jugadores de la sala;
@@ -204,10 +205,23 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   **Mazmorra: recargar** (una acción en tu turno; fuera de combate no gasta nada).
 - **Zonas de conjuro (1.1.4):** *Web* y familia: quien empieza su turno dentro o entra hace la salvación; si falla queda
   Apresado mientras siga dentro. La zona termina con la concentración.
-- **Descansos (1.1.4):** los cortos están permitidos (macro **Mazmorra: descanso corto**); los largos no. Si el módulo
-  falla (por ejemplo, te paraliza sin motivo), usa **Mazmorra: reportar un fallo** antes de corregirlo a mano. Los
-  cambios a mano en tu ficha dentro de la mazmorra quedan guardados en el registro para revisarlos después (no se
-  bloquean): el chat lo anuncia.
+- **Descansos (1.1.7):** dentro de la mazmorra, como mucho **2 descansos cortos** (macro **Mazmorra: descanso corto**) y
+  **ningún descanso largo**; nunca en combate. Fuera de la mazmorra, sin límite. Un descanso no permitido se cancela con
+  aviso. Si el módulo falla (por ejemplo, te paraliza sin motivo), usa **Mazmorra: reportar un fallo** antes de
+  corregirlo a mano. Los cambios a mano en tu ficha dentro de la mazmorra quedan en el registro y el chat lo anuncia.
+- **Usos y espacios recuperados a mano (1.1.7):** se deshacen solos, con aviso en el chat (fuera de un descanso
+  permitido o de lo que devuelve dnd5e cada turno).
+- **Daño directo (1.1.7):** ya no existe. Si un jugador lo pide desde la consola, se bloquea y queda en el registro como
+  posible trampa. Si un combate se queda atascado, usa **Mazmorra: combate atascado**.
+- **Iniciativa (1.1.7):** se tira sola para todos (PJ y criaturas). Ventaja solo si estás **escondido** (Sigilo) al
+  empezar el combate; si no, tirada normal. Nunca hay desventaja.
+- **Ficha limpia al entrar (1.1.7):** al llegar a INICIO se quitan los estados y los efectos temporales que traigas de
+  fuera (veneno, cansancio, conjuros…). Lo quitado no vuelve al salir.
+- **Concentración (1.1.7):** si Midi tira la salvación, el módulo no la vuelve a pedir.
+- **Zonas (1.1.7):** *Espíritus guardianes* (salvación de Sabiduría al entrar o al terminar el turno dentro, mitad de
+  velocidad) y *Spike Growth* (2d4 por cada 5 ft que se mueve dentro).
+- **Plan B (1.1.7):** con la pestaña del ejecutor oculta, el módulo te ofrece tus reacciones al recibir daño
+  (*Hellish Rebuke*).
 - **Acción astuta (1.1.6):** *Correr*, *Retirarse* (ya evita los ataques de oportunidad) y *Esconderse* gastan la
   acción adicional. Esconderse se cobra una vez (la actividad o la tirada de Sigilo, no las dos).
 - **Criaturas muertas (1.1.6):** su token desaparece del mapa (ya no estorba al moverse) y en la iniciativa quedan
@@ -247,6 +261,13 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
 ## Ajustes principales
 
 *Configurar ajustes → Mazmorras diarias*:
+
+- **Nuevo en la 1.1.7: Registro de eventos → Configurar.** Un desplegable de nivel (*fatal, error, warn, info, debug*)
+  marca solo las categorías que se guardan; *personalizado* deja elegirlas. La integridad y los errores se guardan
+  siempre. El registro va a archivos JSON Lines en la carpeta del mundo (`mazmorras-diarias-logs/<día>/`): sin el límite
+  de 4000 eventos y sin reenviarse a todos los navegadores. *Exportar registro* junta los archivos de los últimos días
+  (14 por defecto); *Borrar registro* marca desde dónde exportar (Foundry no deja a un módulo borrar archivos: las
+  carpetas viejas se borran a mano). Si no se pueden escribir archivos, vuelve al modo antiguo (ajuste del mundo).
 
 - **Nuevo en la 1.1.6:** *Ocultar el token de los PNJ muertos* (activado). El módulo solo actúa en las escenas que son
   instancias de una partida; el contenido de prueba de las PoC se ha retirado (`api.scopeReport()` muestra qué se ha
