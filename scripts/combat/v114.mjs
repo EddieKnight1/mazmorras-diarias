@@ -29,6 +29,7 @@ import * as V114 from "../rules/v114.mjs";
 import * as V115 from "../rules/v115.mjs"; // v1.1.5 (#4): requisitos del Ataque furtivo
 import * as V116 from "../rules/v116.mjs"; // v1.1.6 (#17, #20)
 import * as V117 from "../rules/v117.mjs"; // v1.1.7
+import * as V118 from "../rules/v118.mjs"; // v1.1.8 (#12, #13, #16)
 import { isSpiritGuardians } from "./v117.mjs"; // v1.1.7 (#22)
 import { ownerUserOf } from "./prompt.mjs";
 
@@ -127,14 +128,46 @@ export function initV114(ctx) {
   }
 
 
+  /**
+   * v1.1.8 (#13): criaturas de la escena que aún llevan la marca de esas concentraciones (origen = el efecto de
+   * concentración, una de sus dependencias o el objeto del conjuro). → [{ name, hp, alive }]
+   */
+  function markBearers(actor, concs, scene) {
+    const concIds = new Set(concs.map((c) => c.effect.id));
+    const itemUuids = new Set(concs.map((c) => c.item?.uuid).filter(Boolean));
+    const deps = new Set(concs.flatMap((c) => list(c.effect.getFlag?.("dnd5e", "dependents") ?? c.effect.flags?.dnd5e?.dependents).map((d) => d?.uuid ?? d)));
+    const out = [];
+    for (const t of scene?.tokens ?? []) {
+      if (!t.actor || t.actor.id === actor.id) continue;
+      const marked = list(t.actor.effects).some((e) => {
+        if (deps.has(e.uuid)) return true;
+        const o = V117.parseOrigin(e.origin);
+        return (o.actorId === actor.id && o.effectId && concIds.has(o.effectId)) || [...itemUuids].some((u) => String(e.origin ?? "").startsWith(u));
+      });
+      if (marked) out.push({ name: t.name, hp: Number(t.actor.system?.attributes?.hp?.value ?? 0), alive: ctx.isAlive(t) });
+    }
+    return out;
+  }
+
   function warn(text) { try { ui.notifications.warn(text); } catch (err) { /* nada */ } }
 
+  const relaunched = new Map(); // v1.1.8 (#16): `${actorId}|${itemId}` → ms del último relanzamiento
   async function relaunch(activity) {
     const item = itemOf(activity);
     const actor = activity?.actor ?? item?.actor;
     const live = actor?.items?.get?.(item?.id)?.system?.activities?.get?.(activity?.id) ?? activity;
+    // v1.1.8 (#16): un solo relanzamiento por actor y objeto (log del 09/12 10:25:15: la poción de Darian se tiró tres
+    // veces tras el cambio de objetivo y los PG quedaron con la última de las tres). Además se relanza cuando termina la
+    // cadena de hooks del uso cancelado, no dentro de ella.
+    const key = `${actor?.id}|${item?.id}`;
+    if (!V118.relaunchAllowed({ last: relaunched.get(key) ?? null })) {
+      note("use-cancelled", { pc: actor?.name ?? null, item: item?.name ?? null, why: "relanzamiento repetido descartado" });
+      return null;
+    }
+    relaunched.set(key, Date.now());
     bypass.add(live.uuid);
-    try { return await live.use(); } catch (err) { console.warn(`${MOD} | v1.1.4 relanzar`, err); return null; } finally { setTimeout(() => bypass.delete(live.uuid), 2000); }
+    await new Promise((r) => setTimeout(r, 0));
+    try { return await live.use(); } catch (err) { console.warn(`${MOD} | v1.1.4 relanzar`, err); return null; } finally { setTimeout(() => bypass.delete(live.uuid), 4000); }
   }
 
   /** Antes de usar una actividad (solo PJ del jugador en una escena de la mazmorra). false = se cancela el uso. */
@@ -183,15 +216,29 @@ export function initV114(ctx) {
       // 3: curaciones.
       if (kind === "heal") return healCheck(activity, item, actor, tok, targets);
 
-      // 29: mover la marca sin la concentración del conjuro (regla de casa: Hex y Marca del cazador terminan con el combate).
+      // 29 / v1.1.8 (#12, #13): mover la marca. Reglas 2024 (decisión del usuario 09/12 20:48; se retira la regla de casa del
+      // 02/12): solo con la concentración viva de ese conjuro y con el objetivo anterior a 0 PG (la acción adicional la
+      // controla la economía por turno). Lanzamiento = gasta espacio **o un uso del objeto** (el *Hex* gratuito de
+      // *Shadowmoor Hexer* se bloqueaba como «mover la marca»: log del 09/12, 12:07:46).
       if (isMarkSpell(item) && kind !== "damage") {
         const leveled = item.type === "spell" && Number(item.system?.level) > 0;
-        const consumes = leveled && activity.consumption?.spellSlot !== false && !(usage?.consume?.spellSlot === false);
-        if (!consumes && !V114.markConcentrationAlive({ concentrations: concentrationsOf(actor), identifier: item.system?.identifier ?? "", itemId: item.id })
-          && !concentrationsOf(actor).some((c) => isMarkSpell(c.item))) {
-          warn(`${item.name} terminó al acabar el combate anterior (regla de la mazmorra). Lánzalo de nuevo (gasta un espacio).`);
-          note("mark-move-denied", { pc: actor.name, item: item.name, activity: activity.name ?? kind });
-          return false;
+        const consumesSlot = leveled && activity.consumption?.spellSlot !== false && !(usage?.consume?.spellSlot === false)
+          && !["atwill", "innate"].includes(String(item.system?.method ?? item.system?.preparation?.mode ?? "")); // "always" (siempre preparado) sí gasta espacio
+        const useTargets = list(activity.consumption?.targets).map((t) => String(t?.type ?? ""));
+        const usesMax = Number(item.system?.uses?.max) || 0;
+        const consumesUses = useTargets.some((t) => /itemUses|activityUses/.test(t)) || (usesMax > 0 && !consumesSlot && usage?.consume?.resources !== false && !/nuev|new|move|mover/i.test(activity.name ?? ""));
+        const useKind = V118.markUseKind({ consumesSlot, consumesUses, activityConcentration: !!activity.duration?.concentration, activityName: activity.name ?? "" });
+        if (useKind === "move") {
+          const concs = concentrationsOf(actor).filter((c) => isMarkSpell(c.item) || V114.markConcentrationAlive({ concentrations: [c], identifier: item.system?.identifier ?? "", itemId: item.id }));
+          const alive = concs.length > 0;
+          const bearers = alive ? markBearers(actor, concs, scene) : [];
+          const dec = V118.moveMarkDecision({ concentrationAlive: alive, bearers });
+          if (!dec.ok) {
+            warn(!alive ? `${item.name} ya no está activo (terminó por duración o perdiste la concentración). Lánzalo de nuevo.`
+              : `${item.name}: la marca solo se mueve cuando su objetivo cae a 0 PG (${bearers.filter((b) => (b.hp ?? 1) > 0).map((b) => b.name).join(", ")} sigue en pie).`);
+            note("mark-move-denied", { pc: actor.name, item: item.name, activity: activity.name ?? kind, why: dec.why });
+            return false;
+          }
         }
       }
 
@@ -1318,6 +1365,8 @@ export function initV114(ctx) {
         await actor.setFlag(MOD, "shortRests", { scene: tok.parent.id, n }).catch(() => {});
       }
       await ctx.addEvent({ type: "pc-rest", pc: actor.name, user: user?.name ?? null, kind: data.long ? "largo" : "corto", dhp: data.dhp ?? null, dhd: data.dhd ?? null, hp: data.hp ?? null, inCombat });
+      // v1.1.8 (#7, #13): el descanso corto avanza 1 hora el reloj de la instancia (caducan los efectos y las marcas de 1 h).
+      if (!data.long && tok?.parent) Hooks.callAll(`${MOD}.instanceTime`, { scene: tok.parent, seconds: 3600, why: "descanso corto", actor: actor.name });
       return { ok: true };
     }
     if (data.phase === "hit-die") {
@@ -1342,7 +1391,19 @@ export function initV114(ctx) {
     if (await revertRecovery(actor, user, ch, data.detail ?? {})) return { ok: true };
     const c = V114.integrityClassify(ch);
     if (!c.suspicious) return { ok: true };
-    await suspicious(actor, user, c, data.detail ?? {});
+    // v1.1.8 (#18): solo las rutas que cambian de verdad (08/12 17:52:30: «monedas editadas» con antes = después). Una
+    // actualización de la ficha entera (p. ej. una resincronización con un importador) se anota con lo que cambió.
+    const d = data.detail ?? {};
+    if (d.before && d.after && typeof d.before === "object" && typeof d.after === "object" && !Array.isArray(d.before)) {
+      const changed = V118.realChanges(d.before, d.after);
+      if (!changed.length) { await ctx.addEvent({ type: "integrity-auto", pc: actor.name, doc: ch.doc, op: ch.op, why: "sin cambios reales (mismos valores)" }); return { ok: true }; }
+      const pick = (o) => Object.fromEntries(changed.map((k) => [k, o?.[k]]));
+      const bulk = Object.keys(d.before).length >= 20;
+      await suspicious(actor, user, bulk ? { ...c, why: `${c.why} (ficha completa reescrita: ${changed.length} cambio${changed.length === 1 ? "" : "s"})` } : c,
+        { ...d, before: pick(d.before), after: pick(d.after), ...(bulk ? { bulkPaths: Object.keys(d.before).length } : {}) });
+      return { ok: true };
+    }
+    await suspicious(actor, user, c, d);
     return { ok: true };
   }
 

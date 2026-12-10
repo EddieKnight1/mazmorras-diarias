@@ -2,6 +2,54 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.8] - 2026-12-10
+
+Backlog 1.1.8: errores vistos con la 1.1.7 (08/12), logs del 08 y 09/12, feedback de Xajmar y decisiones del usuario
+(09/12: huidas, reglas 2024 para *Hex* y *Marca del cazador*, texto 2024 de la *Capa de desplazamiento*). Reglas puras en
+`rules/v118.mjs` (`tests/v118.test.mjs`); reloj de la instancia y Capa de desplazamiento en `combat/v118.mjs`;
+integración en `tests/v118-integration.test.mjs`; regresión de las reglas de la 1.1.3–1.1.7 en `tests/v113-117.test.mjs`.
+
+### Fixed
+- **Registro en archivos (10, GRAVE):** Foundry 14 rechazaba los lotes `.jsonl` («disallowed extension») y el registro
+  volvía al ajuste del mundo (4000 eventos). Ahora son `.json` (un array con un evento por línea). Si la extensión no se
+  admite, pasa al modo antiguo sin intentar la subida; el aviso sale una vez por sesión y guardar la configuración ya no
+  reintenta la subida salvo que cambie «Dónde se guarda».
+- **Configuración del registro (9):** las casillas de categorías no cambiaban con el nivel (todas marcadas siempre).
+  Ahora marcan lo que se guarda de verdad; en *personalizado*, el nivel mínimo vuelve a marcarlas. `diag-health` pasa a
+  *partida*, para verse con *info*.
+- ***Hex* gratuito de *Shadowmoor Hexer* (12, GRAVE):** se bloqueaba como «mover la marca» («terminó al acabar el combate
+  anterior»). Un uso que gasta el uso del objeto (o la actividad principal del conjuro) es un lanzamiento.
+- **Poción relanzada tres veces (16):** tras el cambio de objetivo, la curación se tiraba varias veces y los PG quedaban
+  con la última. Ahora un solo relanzamiento por actor y objeto, fuera de la cadena de hooks del uso cancelado.
+- **Huidos en bucle (11):** un huido visto de nuevo abría combates sin hostiles que se cerraban solos (8 en 54 s). Ahora
+  vuelve como hostil; un huido que nadie ve no abre combate.
+- **Integridad (18):** sin alertas cuando antes y después son iguales; una ficha reescrita entera se anota solo con lo
+  que cambió.
+- **IA (1, 5):** no dispara a distancia a quien no ve (se acerca); ataca desde donde está si el objetivo ya está a su
+  alcance real (10 ft de una criatura grande).
+
+### Changed
+- ***Hex* y *Marca del cazador* (13): reglas 2024.** Se retira la regla de casa del 02/12 (terminaban con el combate).
+  La concentración dura según el nivel del espacio (*Hex*: 1/4/8/24 h; *Marca del cazador*: 1/8/24 h) y caduca con el
+  reloj de la instancia. Mover la marca solo con el objetivo a 0 PG (y la acción adicional).
+- **Huidas (11):** decisión del usuario (09/12): la huida solo es efectiva si ningún PJ ve a la criatura al terminar su
+  turno; si alguien la ve, sigue en combate (`ai-flee-seen`) y se la puede matar. Los ataques de oportunidad que la
+  alcanzan se resuelven con su daño antes de decidir.
+- **LLM (3):** cola por servidor (una petición a la vez por defecto; el plazo cuenta al salir de la cola;
+  `llm-queue-timeout`). Dos calentamientos fallidos → `llm-backend-down` hasta que responda (reintento cada 10 min); los
+  caídos solo se usan si no hay otro.
+- **IA (6):** el cálculo de camino evita las zonas dañinas (*Spike Growth*, *Espíritus guardianes*) si hay otro camino.
+
+### Added
+- **Reloj de la instancia (7):** 6 s por ronda y 1 h por descanso corto (uno por grupo). Caducan los efectos temporales
+  de PJ y PNJ (`effect-expired why: tiempo`, `concentration-expired`); los de objetos y los que dependen de una
+  concentración viva, no. `mark-duration` con el nivel y la duración de cada marca.
+- **Capa de desplazamiento (14, texto 2024):** desventaja en los ataques de la IA contra el portador (con Midi y con el
+  plan B); se apaga al recibir daño hasta el inicio de su turno (`item-passive-off`/`item-passive-on`); se suprime con
+  velocidad 0; exige sintonía.
+- ***Validar plantillas* (2):** aviso si INICIO está a la vista de una región de encuentro.
+- **Pruebas (4):** regresión de las reglas puras de la 1.1.3, 1.1.4, 1.1.5 y 1.1.7, en `npm test` y en los dos workflows.
+
 ## [1.1.7] - 2026-12-08
 
 Backlog 1.1.7: logs del 04/12 al 08/12, feedback de los jugadores y decisiones del usuario (08/12, 18:48 y 18:57).

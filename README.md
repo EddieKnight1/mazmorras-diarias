@@ -146,8 +146,12 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   Atletismo o Acrobacias contra la CD de escape (gasta tu acción). Al terminar tu turno, si un estado permite repetir la
   salvación, se te pide la tirada.
 - **No puedes terminar tu movimiento** en la casilla de otra criatura (sí atravesarla). Los cadáveres no ocupan.
-- **Hex y Marca del cazador (regla de casa 1.1.2):** terminan con el combate. En el siguiente combate hay que lanzarlos
-  otra vez (gasta espacio y vuelve a preguntar la característica); mover la marca no pregunta.
+- **Hex y Marca del cazador (1.1.8, reglas 2024):** ya **no** terminan con el combate. La concentración dura según el
+  espacio: *Hex* 1 h (nivel 1), 4 h (nivel 2), 8 h (niveles 3–4) y 24 h (nivel 5+); *Marca del cazador* 1 h (niveles
+  1–2), 8 h (3–4) y 24 h (5+). Los lanzamientos gratuitos (dote *Shadowmoor Hexer*, *Enemigo predilecto*) son de nivel 1.
+  Dentro de la mazmorra el tiempo avanza 6 s por ronda de combate y 1 h por descanso corto: un *Hex* de nivel 1 se agota
+  en un descanso corto; uno de nivel 3, no. Mover la marca solo se puede cuando su objetivo cae a 0 PG (con tu acción
+  adicional); mover la marca no vuelve a preguntar la característica.
 - **Modo alternativo (1.1.2):** si al iniciar la sala el ejecutor no puede usar Midi-QOL (no está activo, está
   desactivado en el módulo o la pestaña de GM-Auto está oculta), cada jugador recibe un aviso con los límites y decide si
   entra. Quien no entra (o no responde en 45 s) sale de la sala sin gastar la partida. Si el creador no entra (o no
@@ -185,8 +189,8 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   velocidad). También puedes hacerlo más tarde con la macro **Mazmorra: levantarse**, o moviéndote como hasta ahora.
 - **Curaciones (1.1.4):** beber una poción te cura a ti (para dársela a otro, acércate a 5 ft y márcalo). Curar a un
   hostil pide confirmación.
-- **Hex y Marca del cazador (1.1.4):** mover la marca solo funciona si sigues concentrado en el conjuro; si terminó con
-  el combate anterior, lánzalo de nuevo. *Eldritch Blast* gasta la acción con el primer rayo y te da los demás rayos de
+- **Hex y Marca del cazador (1.1.4, 1.1.8):** mover la marca solo funciona si sigues concentrado en el conjuro y su
+  objetivo ha caído a 0 PG; si la concentración terminó (por duración o al perderla), lánzalo de nuevo. *Eldritch Blast* gasta la acción con el primer rayo y te da los demás rayos de
   tu nivel en el mismo turno (también si usas una copia del conjuro). *Thirsting Blade* da dos ataques solo con el arma
   del pacto.
 - **Trucos de hoja (1.1.4):** *Booming Blade* y *Green-Flame Blade* hacen el ataque con tu arma como parte del
@@ -209,6 +213,12 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   **ningún descanso largo**; nunca en combate. Fuera de la mazmorra, sin límite. Un descanso no permitido se cancela con
   aviso. Si el módulo falla (por ejemplo, te paraliza sin motivo), usa **Mazmorra: reportar un fallo** antes de
   corregirlo a mano. Los cambios a mano en tu ficha dentro de la mazmorra quedan en el registro y el chat lo anuncia.
+- **Capa de desplazamiento (1.1.8, texto 2024):** equipada y sintonizada, los ataques de las criaturas contra ti tienen
+  desventaja. Si recibes daño (de cualquier fuente), deja de funcionar hasta el principio de tu siguiente turno; con
+  velocidad 0 (agarrado, apresado, paralizado…) no funciona. La desventaja no se suma a otra (oscuridad, invisible).
+- **Hostiles que huyen (1.1.8):** una criatura que huye solo sale del combate si al terminar su turno **ningún PJ la
+  ve**. Si alguno la ve, sigue en combate: se la puede atacar y matar (con su XP y su botín). Un ataque de oportunidad
+  que la alcanza se resuelve con su daño antes de que se vaya. Si vuelves a verla, vuelve a ser un hostil normal.
 - **Usos y espacios recuperados a mano (1.1.7):** se deshacen solos, con aviso en el chat (fuera de un descanso
   permitido o de lo que devuelve dnd5e cada turno).
 - **Daño directo (1.1.7):** ya no existe. Si un jugador lo pide desde la consola, se bloquea y queda en el registro como
@@ -262,9 +272,15 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
 
 *Configurar ajustes → Mazmorras diarias*:
 
+- **Nuevo en la 1.1.8:** *Hex y Marca del cazador terminan con el combate* se retira (reglas 2024). En *Backends LLM*,
+  cada servidor atiende una petición a la vez (cola); uno que falla dos calentamientos seguidos queda en pausa hasta que
+  responda. *Validar plantillas* avisa si INICIO está a la vista de una región de encuentro.
+
 - **Nuevo en la 1.1.7: Registro de eventos → Configurar.** Un desplegable de nivel (*fatal, error, warn, info, debug*)
-  marca solo las categorías que se guardan; *personalizado* deja elegirlas. La integridad y los errores se guardan
-  siempre. El registro va a archivos JSON Lines en la carpeta del mundo (`mazmorras-diarias-logs/<día>/`): sin el límite
+  marca las categorías que se guardan con ese nivel (1.1.8: *warn* = partida, IA, PJ, efectos, integridad y errores;
+  *info* añade combate; *debug* añade diagnóstico); *personalizado* parte del nivel mínimo y deja elegirlas. La
+  integridad y los errores se guardan siempre. El registro va a archivos JSON (1.1.8: `.json`, un evento por línea; la
+  1.1.7 usaba `.jsonl`, que Foundry no deja subir) en la carpeta del mundo (`mazmorras-diarias-logs/<día>/`): sin el límite
   de 4000 eventos y sin reenviarse a todos los navegadores. *Exportar registro* junta los archivos de los últimos días
   (14 por defecto); *Borrar registro* marca desde dónde exportar (Foundry no deja a un módulo borrar archivos: las
   carpetas viejas se borran a mano). Si no se pueden escribir archivos, vuelve al modo antiguo (ajuste del mundo).
@@ -275,7 +291,7 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
 
 - **Nuevos en la 1.1.2:** *Desviar ataques del monje* (activado), *distancia para redirigir* (5 ft, regla de casa),
   *ventana para librarse de Agarrado o Apresado* (activado), *Hex y Marca del cazador terminan con el combate*
-  (activado) y *registrar el intercambio con el LLM* (activado; sin claves ni cabeceras, 32 KB por entrada).
+  (retirado en la 1.1.8) y *registrar el intercambio con el LLM* (activado; sin claves ni cabeceras, 32 KB por entrada).
 
 - **Partidas diarias:**
   - *partidas por día* (0 = sin límite);

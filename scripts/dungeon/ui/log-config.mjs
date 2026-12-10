@@ -50,6 +50,7 @@ export function makeLogConfigApp({ MOD, store, addEvent }) {
     async _renderHTML() {
       const c = this.cfg;
       const level = c.level ?? "info";
+      // v1.1.8 (#9): las casillas muestran lo que se guarda de verdad con el nivel (antes, todas marcadas siempre).
       const preset = V117.logPreset(level, c);
       const st = store.status();
       const el = document.createElement("div");
@@ -64,6 +65,7 @@ export function makeLogConfigApp({ MOD, store, addEvent }) {
           <label>Nivel mínimo</label>
           <select data-f="minLevel">${V117.LOG_LEVELS.map((k) => `<option value="${k}" ${(c.minLevel ?? "info") === k ? "selected" : ""}>${k}</option>`).join("")}</select></div>
         <fieldset style="margin:.5rem 0"><legend>Categorías que se guardan</legend>
+          ${level === "custom" ? "" : `<p style="font-size:90%;margin:0 0 .25rem">Las marca el nivel. Para elegirlas a mano, nivel <i>Personalizado</i>.</p>`}
           ${V117.LOG_CATEGORIES.map((k) => `<label style="display:block"><input type="checkbox" data-cat="${k}" ${preset.categories[k] ? "checked" : ""}
             ${level !== "custom" || V117.LOG_ALWAYS.has(k) ? "disabled" : ""}> ${esc(CAT_LABEL[k] ?? k)}</label>`).join("")}
         </fieldset>
@@ -74,13 +76,27 @@ export function makeLogConfigApp({ MOD, store, addEvent }) {
             <option value="files" ${(c.storage ?? "files") === "files" ? "selected" : ""}>Archivos en la carpeta del mundo (recomendado)</option>
             <option value="setting" ${c.storage === "setting" ? "selected" : ""}>Ajuste del mundo (antiguo, máx. 4000 eventos)</option>
           </select></div>
+        ${st.fallbackWhy ? `<p style="font-size:90%;margin:.5rem 0;color:#b00">No se pueden escribir los archivos: ${esc(st.fallbackWhy)}.</p>` : ""}
         <p style="font-size:90%;margin:.5rem 0">Ahora: modo <b>${esc(st.mode)}</b>, ${st.written} eventos guardados en esta sesión,
           ${st.filtered} descartados por el filtro, ${st.chunks} archivos, ${st.failures} fallos${st.avgFlushMs !== null ? `, ${st.avgFlushMs} ms por volcado` : ""}.</p>
         <button type="button" data-action="save"><i class="fas fa-save"></i> Guardar</button>`;
       el.querySelector("[data-f=level]").addEventListener("change", (ev) => {
         this.#read();
+        const prev = this.cfg.level ?? "info";
         this.cfg.level = ev.target.value;
         if (ev.target.value !== "custom") this.cfg.categories = V117.logPreset(ev.target.value).categories;
+        else {
+          // v1.1.8 (#9): al pasar a personalizado, se parte del nivel que había (mínimo y casillas de ese nivel).
+          if (V117.LOG_LEVELS.includes(prev)) this.cfg.minLevel = prev;
+          this.cfg.categories = V117.logPreset(this.cfg.minLevel ?? "info").categories;
+        }
+        this.render();
+      });
+      // v1.1.8 (#9): en personalizado, cambiar el nivel mínimo vuelve a marcar las casillas con la tabla de ese nivel.
+      el.querySelector("[data-f=minLevel]")?.addEventListener("change", (ev) => {
+        this.#read();
+        this.cfg.minLevel = ev.target.value;
+        this.cfg.categories = V117.logPreset(ev.target.value).categories;
         this.render();
       });
       return el;
@@ -110,8 +126,11 @@ export function makeLogConfigApp({ MOD, store, addEvent }) {
         retentionDays: Math.min(30, Math.max(1, Number(c.retentionDays) || 14)),
         storage: c.storage === "setting" ? "setting" : "files"
       };
+      const before = game.settings.get(MOD, "logConfig") ?? {};
       await game.settings.set(MOD, "logConfig", clean);
-      store.mode = null; // se vuelve a decidir en el próximo volcado
+      // v1.1.8 (#10): solo se vuelve a decidir el modo si cambia «Dónde se guarda» (antes se reintentaba la subida en cada
+      // guardado y el error rojo salía otra vez: log del 08/12, un `log-fallback` tras cada `log-config`).
+      if ((before.storage ?? "files") !== clean.storage) { store.mode = null; store.fallbackWhy = null; }
       await addEvent({ type: "log-config", ...clean });
       ui.notifications.info(`${MOD}: configuración del registro guardada (nivel ${level}).`);
     }

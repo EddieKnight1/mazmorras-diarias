@@ -265,6 +265,7 @@ export function classifyEvent(type, e = {}) {
   let category = "partida";
   if (/^(error|ai-error|fatal)/.test(t)) category = "errores";
   else if (/^integrity/.test(t)) category = "integridad";
+  else if (t === "diag-health") category = "partida"; // v1.1.8 (#9): la salud del ejecutor se ve con *info*
   else if (/^(diag-|eval$|token-update$|dg-request$|dg-trace$|scope-)/.test(t)) category = "diagnostico";
   else if (/^(ai-|llm-|npc-)/.test(t)) category = "ia";
   else if (/^pc-|^stealth|^concentration/.test(t)) category = "pj";
@@ -279,15 +280,31 @@ export function classifyEvent(type, e = {}) {
 }
 
 /**
- * Configuración del registro a partir del nivel elegido. "personalizado" deja las categorías tal cual.
+ * v1.1.8 (backlog 1.1.8 #9): categorías que tienen algún tipo de evento de cada nivel, según `classifyEvent`. Es la tabla
+ * que marca las casillas: con la 1.1.7 todas salían marcadas con cualquier nivel (el usuario lo vio el 08/12). La tabla
+ * y `shouldLog` salen de la misma clasificación; `tests/v118.test.mjs` comprueba que no discrepan.
+ */
+export const LOG_CATEGORY_MIN_LEVEL = {
+  errores: "error", integridad: "warn", partida: "warn", ia: "warn", pj: "warn", efectos: "warn", combate: "info", diagnostico: "debug"
+};
+
+/**
+ * Configuración del registro a partir del nivel elegido.
+ * v1.1.8 (#9): con un nivel fijo se marcan las categorías que tienen eventos de ese nivel o más graves (integridad y
+ * errores, siempre). Con "custom": las casillas guardadas; si no hay, las del nivel mínimo (`current.minLevel`).
  * @param {string} level  "debug" | "info" | "warn" | "error" | "fatal" | "custom"
- * @param {{ categories?: Record<string, boolean> }} [current]
+ * @param {{ categories?: Record<string, boolean>, minLevel?: string }} [current]
  * @returns {{ level: string, categories: Record<string, boolean> }}
  */
 export function logPreset(level, current = {}) {
   const lv = LOG_LEVELS.includes(level) ? level : level === "custom" ? "custom" : "info";
+  const rank = (l) => LOG_LEVELS.indexOf(l);
+  const base = lv === "custom" ? (LOG_LEVELS.includes(current?.minLevel) ? current.minLevel : "info") : lv;
   const categories = {};
-  for (const c of LOG_CATEGORIES) categories[c] = lv === "custom" ? (current.categories?.[c] ?? true) : true;
+  for (const c of LOG_CATEGORIES) {
+    const byLevel = rank(LOG_CATEGORY_MIN_LEVEL[c] ?? "info") <= rank(base);
+    categories[c] = lv === "custom" ? (current?.categories?.[c] ?? byLevel) : byLevel;
+  }
   for (const c of LOG_ALWAYS) categories[c] = true;
   return { level: lv, categories };
 }
@@ -310,7 +327,7 @@ export function shouldLog(e, cfg = {}) {
 }
 
 /**
- * Nombre del archivo de un lote del registro: `<carpeta>/<AAAA-MM-DD>/<HHMMSS>-<seq>.jsonl` (hora UTC).
+ * Nombre del archivo de un lote del registro: `<carpeta>/<AAAA-MM-DD>/<HHMMSS>-<seq>.json` (hora UTC).
  * @param {{ base: string, at: number, seq: number }} o
  * @returns {{ dir: string, dayDir: string, file: string, name: string }}
  */
@@ -318,7 +335,8 @@ export function logChunkPath({ base, at, seq = 0 }) {
   const d = new Date(at);
   const p = (n, w = 2) => String(n).padStart(w, "0");
   const day = `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
-  const name = `${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}-${p(seq, 4)}.jsonl`;
+  // v1.1.8 (#10): `.json`. Foundry 14 no deja subir `.jsonl` («disallowed extension», log del 08/12 18:33–18:36).
+  const name = `${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}-${p(seq, 4)}.json`;
   const dayDir = `${base}/${day}`;
   return { dir: base, dayDir, file: `${dayDir}/${name}`, name };
 }
@@ -344,6 +362,52 @@ export function fromJsonl(text = "") {
     try { out.push(JSON.parse(line)); } catch (err) { /* línea rota: se ignora */ }
   }
   return out;
+}
+
+/**
+ * v1.1.8 (#10): eventos a un array JSON válido con un evento por línea (`[\n{…},\n{…}\n]`): se puede leer con
+ * `JSON.parse` y seguir buscando línea a línea.
+ * @param {object[]} events
+ * @returns {string}
+ */
+export function toJsonArray(events = []) {
+  const rows = list(events).map((e) => JSON.stringify(e));
+  return rows.length ? `[\n${rows.join(",\n")}\n]\n` : "[]\n";
+}
+
+/**
+ * Lee un lote del registro: array JSON (1.1.8) o JSON Lines (1.1.7). Las líneas rotas se ignoran.
+ * @param {string} text
+ * @returns {object[]}
+ */
+export function fromJsonArray(text = "") {
+  const t = String(text ?? "").trim();
+  if (!t) return [];
+  if (t.startsWith("[")) {
+    try { const a = JSON.parse(t); if (Array.isArray(a)) return a.filter((e) => e && typeof e === "object"); } catch (err) { /* línea a línea */ }
+    const out = [];
+    for (const line of t.split(/\r?\n/)) {
+      const l = line.trim().replace(/^\[/, "").replace(/,$/, "").replace(/\]$/, "").trim();
+      if (!l) continue;
+      try { out.push(JSON.parse(l)); } catch (err) { /* rota */ }
+    }
+    return out;
+  }
+  return fromJsonl(t);
+}
+
+/**
+ * v1.1.8 (#10): ¿Foundry deja subir un archivo con esta extensión? `allowed` = `CONST.UPLOADABLE_FILE_EXTENSIONS` (objeto
+ * extensión → MIME o lista). Sin la lista (Node, versión antigua) se da por buena.
+ * @param {string} name
+ * @param {Record<string,string>|string[]|null} allowed
+ * @returns {boolean}
+ */
+export function uploadExtensionAllowed(name, allowed) {
+  const ext = String(name ?? "").toLowerCase().split(".").pop();
+  if (!allowed) return true;
+  const keys = Array.isArray(allowed) ? allowed : Object.keys(allowed);
+  return keys.map((k) => String(k).toLowerCase().replace(/^\./, "")).includes(ext);
 }
 
 /* ======================= 35: descansos ======================= */

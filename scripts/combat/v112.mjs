@@ -412,7 +412,9 @@ export function initV112(ctx) {
 
   function executorHooks() {
     Hooks.on("combatTurnChange", (combat, prior, current) => { onTurnChange(combat, prior, current).catch((err) => ctx.addEvent({ type: "error", where: "v112-turn", msg: err.message })); });
-    Hooks.on(`${MOD}.combatEnd`, ({ scene }) => { if (isExec() && S("endMovableMarks", true)) endMovableMarks(scene, "fin del combate").catch((err) => ctx.addEvent({ type: "error", where: "v112-marks", msg: err.message })); });
+    // v1.1.8 (backlog 1.1.8 #13, decisión del usuario 09/12 20:48): se retira la regla de casa del 02/12 (las marcas
+    // movibles terminaban con el combate). Con las reglas 2024 la concentración dura según el espacio (combat/v118.mjs).
+    // `endMovableMarks` queda solo para la macro y las pruebas antiguas.
     registerMidiHooks();
   }
 

@@ -245,7 +245,10 @@ export function initV117(ctx) {
   /** Diagnóstico: auras activas. */
   function report() { return [...auras.values()].map((a) => ({ spell: a.spell, pc: a.source, dice: a.dice, type: a.type, dc: a.dc })); }
 
-  return { executorHooks, noteCast, handlesSpell, report, auras };
+  /** v1.1.8 (#13): último lanzamiento anotado de un actor (nivel real del espacio). */
+  const castLevelOf = (actorId) => castLevels.get(actorId) ?? null;
+
+  return { executorHooks, noteCast, handlesSpell, report, auras, castLevelOf };
 }
 
 /**

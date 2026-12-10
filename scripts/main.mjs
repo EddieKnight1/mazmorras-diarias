@@ -104,6 +104,8 @@ import * as V116 from "./rules/v116.mjs"; // v1.1.6
 import * as V117 from "./rules/v117.mjs"; // v1.1.7
 import { initV115 } from "./combat/v115.mjs"; // v1.1.5
 import { initV117 } from "./combat/v117.mjs"; // v1.1.7 (#22)
+import { initV118 } from "./combat/v118.mjs"; // v1.1.8 (#7, #13, #14)
+import * as V118 from "./rules/v118.mjs"; // v1.1.8
 import { LogStore } from "./dungeon/logstore.mjs"; // v1.1.7 (#30, #33, #34)
 import { makeLogConfigApp } from "./dungeon/ui/log-config.mjs"; // v1.1.7 (#34)
 import { registerMigrationSetting, migrateClientSettings, migrateWorld, legacyActiveWarning, OLD_ID } from "./migrate.mjs";
@@ -111,7 +113,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.7";
+const VERSION = "1.1.8";
 
 const state = {
   startedAt: Date.now(),
@@ -255,7 +257,10 @@ const logStore = new LogStore({
   get: (k) => { try { return game.settings.get(MOD, k); } catch (err) { return undefined; } },
   set: (k, v) => game.settings.set(MOD, k, v),
   worldId: () => game.world?.id ?? null,
-  filePicker: () => (globalThis.__MAZMORRA_TEST__ ? null : (foundry.applications?.apps?.FilePicker?.implementation ?? globalThis.FilePicker ?? null))
+  filePicker: () => (globalThis.__MAZMORRA_TEST__ ? null : (foundry.applications?.apps?.FilePicker?.implementation ?? globalThis.FilePicker ?? null)),
+  // v1.1.8 (#10): extensiones que Foundry deja subir y aviso único al GM si el registro vuelve al ajuste del mundo.
+  allowedExtensions: () => globalThis.CONST?.UPLOADABLE_FILE_EXTENSIONS ?? null,
+  notifyGM: (text) => { try { if (game.user?.isGM) ui.notifications?.warn?.(`${MOD}: ${text}`); } catch (err) { /* nada */ } }
 });
 
 function addEvent(e) {
@@ -1762,7 +1767,20 @@ async function startByAttack(scene, pcTok, targets, user = null, { join = false 
 async function ensureCombatInner(scene, pcs, seen, trigger) {
   const scope = game.settings.get(MOD, "combatScope");
   const pcIds = scope === "party" ? pcs.map((t) => t.id) : [...new Set(seen.map((p) => p.pcId))];
-  const hIds = [...new Set(seen.map((p) => p.hId))];
+  // v1.1.8 (#11): un huido que un PJ vuelve a ver entra como hostil (pierde la marca de huido). Antes solo se quitaba al
+  // sumarse a un combate existente: en uno nuevo quedaba sin hostiles y se cerraba solo (09/12 10:19–10:20, el bugbear:
+  // 8 combates de ronda 1 en 54 s). Un huido que solo ve él al PJ (nadie le ve) no entra.
+  const pcSees = (id) => seen.some((p) => p.hId === id && p.dir === "pj");
+  const cand = [...new Set(seen.map((p) => p.hId))].map((id) => scene.tokens.get(id)).filter(Boolean);
+  const gate = V118.combatWithFled(cand.map((t) => ({ fled: !!t.getFlag?.(MOD, "fled"), seen: pcSees(t.id) })));
+  if (!gate.create) { await addEvent({ type: "combat-skip", scene: scene.name, reason: gate.why }); return; }
+  const hIds = cand.filter((t) => !t.getFlag?.(MOD, "fled") || pcSees(t.id)).map((t) => t.id);
+  const fledSeen = cand.filter((t) => t.getFlag?.(MOD, "fled") && pcSees(t.id) && isAlive(t));
+  for (const t of fledSeen) {
+    await t.unsetFlag(MOD, "fled").catch(() => {});
+    await t.unsetFlag(MOD, "fleeing").catch(() => {});
+    await addEvent({ type: "ai-flee-back", npc: t.name, why: "visto de nuevo" });
+  }
   const wanted = [...pcIds, ...hIds];
   const adv = game.settings.get(MOD, "npcAmbushAdvantage") ? ambushIds(seen) : new Set();
 
@@ -2359,6 +2377,10 @@ function conditionMods(scene, attacker, target, distFt = null) {
     if (e4?.advantage) out.advantage = true;
     if (e4?.disadvantage) out.disadvantage = true;
     if (e4?.why?.length) out.why.push(...e4.why);
+    // v1.1.8 (#14): Capa de desplazamiento del objetivo (texto 2024): desventaja si está activa.
+    const dp = v118?.displacementMods(target);
+    if (dp?.disadvantage) out.disadvantage = true;
+    if (dp?.why?.length) out.why.push(...dp.why);
     // v1.1.1 (punto 1): marcas de ventaja/desventaja (Saeta guiada, Debilitar, Hostigar…).
     const mk = v111?.marksFor(attacker, target);
     if (mk?.advantage) out.advantage = true;
@@ -2857,6 +2879,8 @@ async function npcTurn(combat, cbt, key) {
   const mvTraits = V112.movementTraits(listOf(actor.items).filter((i) => i.type === "feat").map((i) => ({ name: i.name, identifier: i.system?.identifier ?? "",
     text: `${i.flags?.babele?.originalPayload?.description ?? ""} ${i.system?.description?.value ?? ""}` })));
   if (mvTraits.incorporeal && !blockers.body) blockers.incorporeal = true;
+  // v1.1.8 (#6): casillas de zonas dañinas (Spike Growth, Espíritus guardianes): la IA las evita si hay otro camino.
+  try { blockers.danger = dangerCells(scene, grid, token); } catch (err) { blockers.danger = null; }
   let walls = moveWalls(scene, token.level ?? null);
   // v0.5.1: criatura de varias casillas → camino con todas sus casillas (y apretándose si hace falta).
   blockers.body = makeBody(scene, grid, token, blockers, walls);
@@ -2912,7 +2936,10 @@ async function npcTurn(combat, cbt, key) {
     // v0.6.1.2 (decisión 21): un PJ del combate que no está Escondido está localizado aunque no se le vea (oscuridad,
     // muro…): el hostil va hacia él y le ataca con desventaja.
     if (!v.seen && !locates(v)) { cand.push({ ...info, why: `no lo ve (${v.reason})` }); continue; }
-    let goals = goalsFor(scene, grid, pc, primary, blockers, walls);
+    // v1.1.8 (#1): a distancia contra un PJ que no ve: se acerca hasta 5 ft (para verlo) en vez de disparar desde lejos
+    // (04/12, Esqueleto D: tres disparos sin verlo, los tres sin tirada en Midi).
+    const blindRanged = primary.mode === "ranged" && !v.seen;
+    let goals = goalsFor(scene, grid, pc, blindRanged ? { ...primary, mode: "melee", reachFt: grid.distance } : primary, blockers, walls);
     // v1.1.0 (punto 5): a distancia, fuera del alcance cuerpo a cuerpo de los PJ si hay sitio.
     if (role === "distancia" && !blockers.body && goals instanceof Set) goals = keepAwayGoals(goals, pcs, grid);
     let path = findPath(scene, grid, start, goals, blockers, walls);
@@ -2922,6 +2949,13 @@ async function npcTurn(combat, cbt, key) {
     if (!path && doorWalls && doorWalls.length !== walls.length) {
       const p2 = findPath(scene, grid, start, goalsFor(scene, grid, pc, primary, blockers, doorWalls), blockers, doorWalls);
       if (p2) { path = p2; path.doors = doorsOnPath(scene, grid, p2.cells, closedDoors(scene, token.level ?? null)); }
+    }
+    // v1.1.8 (#5): sin camino, pero el PJ ya está a su alcance real (10 ft de la Gelatina negra 2×2, 05/12 21:32:53):
+    // ataca desde donde está.
+    if (!path) {
+      const here = V118.attackFromHere({ ranged: primary.mode === "ranged", sees: !!v.seen, distFt: tokenDistFt(scene, token, pc),
+        reachFt: primary.mode === "melee" ? (Number(primary.reachFt) || 5) : (Number(primary.rangeFt) || 5), longFt: Number(primary.longFt) || null });
+      if (here.ok) path = { cells: [start], costFt: 0, reached: true, here: true };
     }
     // v0.5.0: ventaja o desventaja que tendría contra él (cuerpo a cuerpo: desde 5 ft; distancia: desde lejos).
     const m = combinedMods(scene, token, pc, primary.mode === "melee" ? 5 : 30);
@@ -3078,6 +3112,13 @@ async function runAttacks(scene, combat, key, cbt, token, grid, planList, prefer
     }
     const tgt = targetForAttack(scene, grid, token, atk, preferred, pcs, walls);
     if (!tgt) { results.push("sin-objetivo"); await addEvent({ type: "ai-attack", npc: token.name, activity: atk.label, note: "ningún objetivo a alcance" }); continue; }
+    // v1.1.8 (#1): nunca un ataque a distancia contra un objetivo que no ve si está a más de 5 ft (se acercó; si aún no le
+    // ve, espera a verle). A 5 ft le ataca con desventaja (localizado).
+    if (atk.mode === "ranged" && !canSee(scene, token, tgt.token).seen && tokenDistFt(scene, token, tgt.token) > grid.distance + 0.01) {
+      results.push("sin-objetivo");
+      await addEvent({ type: "ai-attack", npc: token.name, activity: atk.label, target: tgt.token.name, note: "no ve al objetivo: no dispara (se acerca)" });
+      continue;
+    }
     // v0.5.0: un combatiente oculto (hostil de la región aún no visto) se descubre al atacar.
     if (cbt.hidden) await revealCombatant(combat, cbt, "ataca");
     results.push(await doAttack(scene, token, tgt.token, atk, { disadvantage: tgt.disadvantage, why: tgt.why }));
@@ -4156,14 +4197,42 @@ async function fleeTurn({ scene, combat, cbt, token, grid, speedFt, blockers, wa
   }
   const best = pickFleeCell(opts, cur);
   if (!best) { await addEvent({ type: "ai-flee-blocked", npc: token.name, why, note: "no hay sitio mejor: sigue luchando" }); return null; }
+  const hpBeforeMove = Number(hpOf(token).value) || 0;
+  oaHitsOn.delete(token.id);
   const moved = await moveWithOa(scene, token, best.path.cells, grid, { combat, occ: blockers, noOa: !!aiActions?.hasBonusDisengage(token.actor) }); // Huida ágil y similares: se retira sin provocar
-  // v1.1.1 (punto 10): seenByPcWalls = solo muros hasta la casilla elegida; seenNow = visión real (luz y sentidos), que es
-  // la que decide si sale del combate.
-  const seenNow = standing.some((p) => canSee(scene, p, game.scenes.get(scene.id)?.tokens.get(token.id) ?? token).seen);
+  // v1.1.8 (backlog 1.1.8 #11, decisión del usuario 09/12 20:27): la huida se decide al terminar el turno, con los ataques
+  // de oportunidad ya resueltos con su daño (08/12 08:53:37: el combate se cerraba como huida antes de tirar el daño de un
+  // ataque de oportunidad que acertó). Solo sale del combate si ningún PJ la ve; si alguien la ve, sigue en combate.
+  if (oaHitsOn.get(token.id)) await waitHpChange(token, hpBeforeMove, 15000);
+  oaHitsOn.delete(token.id);
+  const live = game.scenes.get(scene.id)?.tokens.get(token.id) ?? token;
+  const stillStanding = standing.filter((p) => isAlive(p));
+  const seenBy = stillStanding.filter((p) => canSee(scene, p, live).seen).map((p) => p.name);
+  const seenNow = seenBy.length > 0;
   await addEvent({ type: "ai-flee", npc: token.name, why, from: cellXY(start), to: cellXY(best), ft: best.costFt, minPcFt: best.minPcFt, seenByPcWalls: best.seenByPc, seenNow, ok: moved.ok });
-  await tell(`<p><i>${esc(token.name)} huye.</i></p>`);
-  if (!seenNow) await fledOut(combat, cbt, token, why);
+  const dec = V118.fleeEndOfTurn({ seenBy, alive: isAlive(live) });
+  if (dec.action === "dead") return "derribado";
+  await tell(`<p><i>${esc(token.name)} huye${seenNow ? ", pero aún se le ve" : ""}.</i></p>`);
+  if (dec.action === "out") { await live.unsetFlag(MOD, "fleeing").catch(() => {}); await fledOut(combat, cbt, live, why); }
+  else {
+    await live.setFlag(MOD, "fleeing", { since: Date.now(), round: combat.round ?? null }).catch(() => {});
+    await addEvent({ type: "ai-flee-seen", npc: token.name, seenBy, why: dec.why, note: "sigue en combate: se le puede atacar y matar" });
+  }
   return "huye";
+}
+
+// v1.1.8 (#11): impactos de ataques de oportunidad contra una criatura que huye (tokenId → n), para esperar su daño.
+const oaHitsOn = new Map();
+/** Espera a que cambien los PG de un token (el daño de un ataque de oportunidad lo tira el jugador) o al plazo. */
+async function waitHpChange(token, before, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const now = Number(hpOf(game.scenes.get(token.parent?.id)?.tokens.get(token.id) ?? token).value) || 0;
+    if (now !== before) return true;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  await addEvent({ type: "ai-flee-wait", npc: token.name, note: "ataque de oportunidad acertado sin daño en el plazo" });
+  return false;
 }
 
 /**
@@ -4531,6 +4600,34 @@ function bodyCells(t, g) {
   return out;
 }
 
+/**
+ * v1.1.8 (backlog 1.1.8 #6): casillas de zonas dañinas para un hostil: regiones con daño al moverse (Spike Growth, zonas de
+ * la 1.1.4) y emanaciones de Espíritus guardianes (1.1.7 #22). → Set de claves de casilla o null.
+ */
+function dangerCells(scene, g, token) {
+  const out = new Set();
+  if (!token || isPC(token)) return null;
+  for (const z of v114?.zones?.values?.() ?? []) {
+    if (z.sceneId !== scene.id || !z.rule?.damagePer5ft) continue;
+    const region = scene.regions?.get(z.regionId);
+    if (!region) continue;
+    for (let c = g.minC; c <= g.maxC; c++) for (let r = g.minR; r <= g.maxR; r++) {
+      if (pointInRegion(region, { x: c * g.size + g.size / 2, y: r * g.size + g.size / 2 })) out.add(ckey(c, r));
+    }
+  }
+  for (const a of v117?.auras?.values?.() ?? []) {
+    if (a.sceneId !== scene.id) continue;
+    const src = scene.tokens.get(a.tokenId);
+    if (!src) continue;
+    const sc = cellOf(src, g);
+    const span = Math.ceil((Number(a.radiusFt) || 15) / g.distance) + Math.max(1, Math.round(src.width ?? 1));
+    for (let c = sc.c - span; c <= sc.c + span; c++) for (let r = sc.r - span; r <= sc.r + span; r++) {
+      if (cellDistFt({ c, r }, sc, g) <= (Number(a.radiusFt) || 15) + 1e-6) out.add(ckey(c, r));
+    }
+  }
+  return out.size ? out : null;
+}
+
 function findPath(scene, g, start, goals, occ, walls, maxNodes = 40000) {
   if (occ.body) return findPathBody(scene, g, start, goals, occ, maxNodes);
   if (!goals.size) return null;
@@ -4543,7 +4640,11 @@ function findPath(scene, g, start, goals, occ, walls, maxNodes = 40000) {
   const skey = (c, r, p) => `${c},${r},${p}`;
   const s0 = skey(start.c, start.r, 0);
   best.set(s0, 0);
-  open.push({ c: start.c, r: start.r, p: 0, g: 0, f: h(start.c, start.r) });
+  // v1.1.8 (#6): `g` = coste de búsqueda (con la penalización de las zonas dañinas); `rg` = coste real en casillas, que es
+  // el que cuenta para la velocidad y el registro.
+  const real = new Map([[s0, 0]]);
+  const zonePen = V118.zoneStepCost({ inDamagingZone: true, baseFt: 0 }) / g.distance;
+  open.push({ c: start.c, r: start.r, p: 0, g: 0, rg: 0, f: h(start.c, start.r) });
   let expanded = 0;
   const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]];
   while (open.size) {
@@ -4553,10 +4654,11 @@ function findPath(scene, g, start, goals, occ, walls, maxNodes = 40000) {
     if (goals.has(ckey(cur.c, cur.r))) {
       const cells = [];
       let k = ck;
-      while (k) { const [c, r] = k.split(",").map(Number); cells.unshift({ c, r, gFt: +((best.get(k) ?? 0) * g.distance).toFixed(2) }); k = from.get(k); }
+      while (k) { const [c, r] = k.split(",").map(Number); cells.unshift({ c, r, gFt: +((real.get(k) ?? 0) * g.distance).toFixed(2) }); k = from.get(k); }
       // v1.1.2 (punto 22): con movimiento incorpóreo, el coste acumulado (terreno difícil) y los pasos que cruzan muros.
       const phaseCells = occ.incorporeal ? cells.filter((x, i) => i > 0 && occ.phaseSteps?.has(`${cells[i - 1].c},${cells[i - 1].r}>${x.c},${x.r}`)) : [];
-      return { cells, costFt: +(cur.g * g.distance).toFixed(2), expanded, ...(occ.incorporeal ? { incorporeal: true, phaseCells } : {}) };
+      const dangerCrossed = occ.danger ? cells.filter((x, i) => i > 0 && occ.danger.has(ckey(x.c, x.r))).length : 0;
+      return { cells, costFt: +((cur.rg ?? cur.g) * g.distance).toFixed(2), expanded, ...(dangerCrossed ? { dangerCells: dangerCrossed } : {}), ...(occ.incorporeal ? { incorporeal: true, phaseCells } : {}) };
     }
     if (++expanded > maxNodes) return null;
     const a = cellCenter(cur, g);
@@ -4574,12 +4676,14 @@ function findPath(scene, g, start, goals, occ, walls, maxNodes = 40000) {
       if (wallsBlock(scene, "move", a, cellCenter({ c: nc, r: nr }, g), null, walls).blocked) { if (!occ.incorporeal) continue; rough = true; phase = true; }
       if (rough) cost *= 2;
       if (phase) (occ.phaseSteps ??= new Set()).add(`${cur.c},${cur.r}>${nc},${nr}`);
-      const ng = cur.g + cost;
+      const pen = occ.danger?.has(ckey(nc, nr)) ? zonePen : 0;
+      const ng = cur.g + cost + pen;
       const nk = skey(nc, nr, np);
       if (ng >= (best.get(nk) ?? Infinity) - 1e-9) continue;
       best.set(nk, ng);
+      real.set(nk, (cur.rg ?? 0) + cost);
       from.set(nk, ck);
-      open.push({ c: nc, r: nr, p: np, g: ng, f: ng + h(nc, nr) });
+      open.push({ c: nc, r: nr, p: np, g: ng, rg: (cur.rg ?? 0) + cost, f: ng + h(nc, nr) });
     }
   }
   return null;
@@ -4851,7 +4955,43 @@ const scrub = (txt, b) => String(txt ?? "").split(b?.apiKey || "\u0000").join("*
  * v1.0.1: en openai_compat se pide sin razonamiento (`reasoning_effort: "none"`, opción del backend activada por
  * defecto); si el proveedor rechaza el parámetro (HTTP 400), se repite una vez sin él y se recuerda para ese backend.
  */
+/**
+ * v1.1.8 (backlog 1.1.8 #3): cola por backend. Como mucho `maxConcurrent` peticiones a la vez (1 por defecto: 04/12, el
+ * 3080 agotaba el plazo con tres a la vez). El plazo de cada petición empieza al salir de la cola; si espera más que su
+ * plazo, se abandona (`llm-queue-timeout`) y la IA usa la táctica sin LLM.
+ */
+const llmQueues = new Map(); // backend → { inFlight, waiters: [] }
+async function llmAcquire(b, waitMs) {
+  const q = llmQueues.get(b.name) ?? { inFlight: 0, waiters: [] };
+  llmQueues.set(b.name, q);
+  const max = Math.max(1, Number(b.maxConcurrent) || 1);
+  if (V118.llmSlot({ inFlight: q.inFlight, max }).send) { q.inFlight++; return () => llmRelease(b); }
+  const t0 = Date.now();
+  const ok = await new Promise((resolve) => {
+    const w = { resolve };
+    q.waiters.push(w);
+    setTimeout(() => { const i = q.waiters.indexOf(w); if (i >= 0) { q.waiters.splice(i, 1); resolve(false); } }, waitMs);
+  });
+  if (!ok) {
+    await addEvent({ type: "llm-queue-timeout", backend: b.name, waitedMs: Date.now() - t0, inFlight: q.inFlight });
+    throw new Error(`cola del backend ${b.name}: más de ${Math.round(waitMs / 1000)} s esperando`);
+  }
+  return () => llmRelease(b); // el hueco lo pasa llmRelease (inFlight no cambia)
+}
+function llmRelease(b) {
+  const q = llmQueues.get(b.name);
+  if (!q) return;
+  const next = q.waiters.shift();
+  if (next) next.resolve(true); // pasa el hueco al siguiente de la cola
+  else q.inFlight = Math.max(0, q.inFlight - 1);
+}
+
 async function llmChat(b, system, user, timeoutMs, info = {}) {
+  const release = await llmAcquire(b, timeoutMs);
+  try { return await llmChatInner(b, system, user, timeoutMs, info); } finally { release(); }
+}
+
+async function llmChatInner(b, system, user, timeoutMs, info = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const t0 = Date.now();
@@ -4929,11 +5069,19 @@ function llmMarkDown(b, ok) {
 /** v1.0.1: petición mínima a cada backend local para que cargue el modelo antes del primer plan (no bloquea). */
 function llmWarmup(why = "arranque") {
   if (!state.executor || game.settings.get(MOD, "aiMode") !== "llm") return;
-  for (const b of llmBackends().filter(llmUsable).filter((x) => x.type === "openai_compat" && !llmPaused(x))) {
+  // v1.1.8 (#3): "reintento" (cada 10 min) solo prueba los caídos; el resto, los disponibles.
+  for (const b of llmBackends().filter(llmUsable).filter((x) => x.type === "openai_compat" && (why === "reintento" ? llmPaused(x) : !llmPaused(x)))) {
     const info = {};
+    // v1.1.8 (#3): dos calentamientos seguidos fallidos → caído durante la sesión hasta que responda otro (cada 10 min).
+    state.llmWarmFails ??= new Map();
     llmChat(b, "Responde solo: OK", "OK", llmTimeoutMs(b, 60), info)
-      .then(() => addEvent({ type: "llm-warmup", why, backend: b.name, ok: true, ms: info.ms, tokens: info.usage?.completion_tokens ?? null }))
-      .catch((err) => addEvent({ type: "llm-warmup", why, backend: b.name, ok: false, error: err.message }));
+      .then(() => { state.llmWarmFails.set(b.name, 0); llmMarkDown(b, true); return addEvent({ type: "llm-warmup", why, backend: b.name, ok: true, ms: info.ms, tokens: info.usage?.completion_tokens ?? null }); })
+      .catch(async (err) => {
+        const n = (state.llmWarmFails.get(b.name) ?? 0) + 1;
+        state.llmWarmFails.set(b.name, n);
+        await addEvent({ type: "llm-warmup", why, backend: b.name, ok: false, error: err.message, fails: n });
+        if (V118.llmSlot({ warmupFails: n }).down) { llmMarkDown(b, false); await addEvent({ type: "llm-backend-down", backend: b.name, fails: n, note: "no recibe peticiones hasta que responda un calentamiento (cada 10 min)" }); }
+      });
   }
 }
 
@@ -5036,7 +5184,9 @@ async function planRegion(scene, regionName, tokens) {
   };
   const user = JSON.stringify(payload);
   // v1.0.1: los backends en pausa (fallaron hace poco) van al final; si no hay otro, se prueban igualmente.
-  const ordered = [...backends.filter((b) => !llmPaused(b)), ...backends.filter(llmPaused)];
+  // v1.1.8 (#3): los caídos solo se prueban si no hay ninguno disponible (antes se esperaba su plazo de 45 s igualmente).
+  const up = backends.filter((b) => !llmPaused(b));
+  const ordered = up.length ? up : backends;
   // v1.1.2 (punto 23): intercambio completo con el LLM en el log (sin credenciales; 32 KB por entrada; ajuste llmLog).
   const logLlm = (() => { try { return game.settings.get(MOD, "llmLog") !== false; } catch (err) { return true; } })();
   for (const b of ordered) {
@@ -5669,6 +5819,7 @@ async function moveWithOa(scene, token, cells, g, ctx = {}) {
       }
       await addEvent({ type: "pc-oa-ask", pc: pc.name, npc: token.name, user: user?.name ?? null, answered: !!ans.answered, button: ans.button ?? null, ms: ans.ms ?? 0, offered: buttons.map((b) => b.id),
         waitMs: attack ? Date.now() - t0 : 0, result: res ? { hit: res.hit ?? null, total: res.total ?? null, error: res.error ?? null, timeout: !!res.timeout } : null, group: grp.pcIds.length });
+      if (attack && res && !res.timeout && res.hit) oaHitsOn.set(token.id, (oaHitsOn.get(token.id) ?? 0) + 1); // v1.1.8 (#11)
       if (attack && res && !res.timeout) await addEvent({ type: "pc-oa-attack", pc: pc.name, npc: token.name, item: res.item ?? null, total: res.total ?? null, hit: res.hit ?? null, error: res.error ?? null, ms: Date.now() - t0, ...(viaSpell ? { via: "war-caster" } : {}) });
       return attack;
     }));
@@ -6636,6 +6787,7 @@ let v113 = null; // v1.1.3
 let v114 = null; // v1.1.4
 let v115 = null; // v1.1.5
 let v117 = null; // v1.1.7 (#22)
+let v118 = null; // v1.1.8 (#7, #13, #14)
 
 /** v0.7.0: empuja un token N casillas alejándolo del atacante (maestría Empujar), sin cruzar muros ni criaturas. */
 async function pushToken(scene, fromTok, tok, cells = 2) {
@@ -6687,7 +6839,32 @@ function mapWarnings(scene) {
   for (const b of bosses) if (!b.style && !(b.region.getFlag?.(MOD, "boss") ?? b.region.flags?.[MOD]?.boss)?.actorUuid) out.push(`${b.region.name}: sin tipo de mapa (Jefe-<ID>-<tipo 1–5>) ni jefe fijo: no se puebla`);
   const gt = scene.grid?.type ?? globalThis.CONST?.GRID_TYPES?.SQUARE ?? 1;
   if (gt !== (globalThis.CONST?.GRID_TYPES?.SQUARE ?? 1)) out.push("cuadrícula no cuadrada (sin cuadrícula o hexagonal): la IA usa una cuadrícula cuadrada virtual; se recomienda cuadrícula cuadrada");
+  // v1.1.8 (#2): INICIO a la vista de una región de encuentro (sin muros entre medias): el combate empieza al llegar
+  // (04/12 Peñaverde nivel 3; 05/12 Mina de Hein nivel 2). Aviso: la luz y los sentidos dependen de la partida.
+  try { out.push(...startInSightWarnings(scene)); } catch (err) { out.push(`no se pudo revisar INICIO: ${err.message}`); }
   return out;
+}
+
+/** v1.1.8 (#2): rayos de visión (solo muros) desde las casillas de INICIO al centro y las casillas de cada región de encuentro. */
+function startInSightWarnings(scene) {
+  const start = [...(scene.regions ?? [])].find((r) => String(r.name ?? "").trim().toUpperCase() === "INICIO");
+  if (!start) return [];
+  const g = gridInfo(scene);
+  const cellsOf = (region, max) => {
+    const out = [];
+    for (let c = g.minC; c <= g.maxC && out.length < max; c++) for (let r = g.minR; r <= g.maxR && out.length < max; r++) {
+      const p = { x: c * g.size + g.size / 2, y: r * g.size + g.size / 2 };
+      if (pointInRegion(region, p)) out.push(p);
+    }
+    return out;
+  };
+  const from = cellsOf(start, 12);
+  const rays = [];
+  for (const er of encounterRegions(scene)) {
+    const to = cellsOf(er.region, 40);
+    for (const a of from) for (const b of to) rays.push({ region: er.region.name, blocked: wallsBlock(scene, "sight", a, b, null).blocked });
+  }
+  return V118.startInSightWarnings(rays, { globalLight: globalLightActive(scene) });
 }
 
 // v0.7.0: contexto para scripts/combat/ (funciones internas de este archivo).
@@ -6835,7 +7012,8 @@ if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, a
   isLit, approachPath, doorsOnPath, closedDoors, moveWallsNoDoors, mapWarnings, doAttack, onPcRollMessage, onPcSaveUsage, applyAllyHealing, driveTurn, extendAiDeadline, checkStart, pcHpChanged, moduleVersions, report, getCombatApi: () => combatApi,
   checkCombatEnd, checkPcTurns, armPcTurn, npcHpLoss, runRiders, attackOptions, resolvePlan, getAiActions: () => aiActions, repairJson, arrivalWarning, npcSave, legendaryAfterTurn, oaAgainstPc, moveWithOa, parseEncounterRegion, mapWarnings2: mapWarnings, // v1.1.0
   onStealthRoll, conditionMods, getV113: () => v113, getV111: () => v111, // v1.1.3
-  checkStealth, npcSearch, getV115: () => v115 }; // v1.1.5
+  checkStealth, npcSearch, getV115: () => v115, // v1.1.5
+  getV118: () => v118, getV114: () => v114, getV117: () => v117, findPath, dangerCells, startInSightWarnings, llmChat, fleeTurn }; // v1.1.8
 
 /* ======================= Init ======================= */
 
@@ -6940,7 +7118,8 @@ Hooks.once("init", () => {
   reg("deflectAttacks", { name: "Desviar ataques del monje (ventana del módulo)", hint: "v1.1.2: al impactar con daño contundente, perforante o cortante, antes de tirar el daño. Con Midi y en el plan B. Midi deja de ofrecer la actividad por su cuenta.", config: true, type: Boolean, default: true });
   reg("deflectRedirectFt", { name: "Desviar ataques: distancia para redirigir (ft)", hint: "Regla de casa (02/12): 5 ft también contra ataques a distancia (la regla 2024 permite 60 ft).", config: true, type: Number, default: 5, range: { min: 5, max: 60, step: 5 } });
   reg("escapePrompt", { name: "Ventana para librarse de Agarrado o Apresado", hint: "v1.1.2: al empezar el turno del PJ (gasta su acción) y repetir salvaciones al terminarlo.", config: true, type: Boolean, default: true });
-  reg("endMovableMarks", { name: "Hex y Marca del cazador terminan con el combate", hint: "v1.1.2 (regla de casa): al terminar el combate se termina su concentración; en el siguiente hay que lanzarlo otra vez. Los demás conjuros de concentración siguen.", config: true, type: Boolean, default: true });
+  // v1.1.8 (#13): retirada (reglas 2024). Se registra sin mostrar para no romper mundos que la tengan guardada.
+  reg("endMovableMarks", { name: "Hex y Marca del cazador terminan con el combate (retirada en la 1.1.8)", config: false, type: Boolean, default: false });
   reg("llmLog", { name: "Registrar el intercambio con el LLM", hint: "v1.1.2: guarda en el log de GM-Auto el prompt enviado y la respuesta del LLM (sin claves ni cabeceras; 32 KB por entrada).", config: true, type: Boolean, default: true });
   reg("llmRotationTurns", { name: "Turnos de rotación que pide el LLM", hint: "Después se repiten en ciclo.", config: true, type: Number, default: 3, range: { min: 1, max: 10, step: 1 } });
   game.settings.register(MOD, "llmBackends", { scope: "client", config: false, type: Array, default: [] });
@@ -6995,6 +7174,10 @@ Hooks.once("init", () => {
     isExecutor: () => state.executor, pointInRegion: (r, p) => pointInRegion(r, p), v114: () => v114,
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   v117.executorHooks();
+  // v1.1.8 (#7, #13, #14): reloj de la instancia (caducidad de efectos y marcas según el espacio) y Capa de desplazamiento.
+  v118 = initV118({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t),
+    tokensOfActor: (a) => tokensOfActor(a), isExecutor: () => state.executor, castLevelOf: (id) => v117?.castLevelOf?.(id) ?? null });
+  v118.executorHooks();
   game.settings.registerMenu(MOD, "llmMenu", {
     name: "Backends LLM", label: "Configurar", icon: "fas fa-robot", restricted: true, type: LlmConfigApp,
     hint: "Nombre, tipo (openai_compat / gemini), URL, modelo y API key. Se guardan solo en este navegador: configúralos en el de GM-Servidor."
@@ -7147,6 +7330,7 @@ Hooks.once("ready", () => {
   setTimeout(() => llmWarmup("arranque"), 5000);
   // v1.1.7 (#33): salud del navegador ejecutor cada 15 min (memoria, tamaños, tiempos), para detectar degradación tras horas.
   if (!globalThis.__MAZMORRA_TEST__) setInterval(() => { if (isExecutor()) addEvent({ type: "diag-health", ...healthSnapshot() }); }, 15 * 60 * 1000);
+  if (!globalThis.__MAZMORRA_TEST__) setInterval(() => { if (isExecutor()) llmWarmup("reintento"); }, 10 * 60 * 1000); // v1.1.8 (#3)
   // v1.0.0: migración desde el módulo de pruebas (una vez) y aviso si sigue activo.
   legacyActiveWarning(MOD);
   const clientCopied = migrateClientSettings(MOD);

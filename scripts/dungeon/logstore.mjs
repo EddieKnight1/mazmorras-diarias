@@ -5,8 +5,9 @@
 // más antiguos se perdían sin aviso (log del 08/12: empezaba a mitad de una partida).
 //
 // Ahora:
-//  - el ejecutor escribe lotes en archivos JSON Lines en la carpeta de datos del mundo
-//    (`worlds/<mundo>/mazmorras-diarias-logs/<AAAA-MM-DD>/<HHMMSS>-<n>.jsonl`). Ningún otro navegador los recibe;
+//  - el ejecutor escribe lotes en archivos JSON en la carpeta de datos del mundo
+//    (`worlds/<mundo>/mazmorras-diarias-logs/<AAAA-MM-DD>/<HHMMSS>-<n>.json`, un array con un evento por línea). Ningún
+//    otro navegador los recibe. v1.1.8 (#10): la 1.1.7 usaba `.jsonl`, que Foundry 14 no deja subir;
 //  - el ajuste del mundo `events` solo guarda un resumen pequeño (avisos y errores, los últimos 300);
 //  - si los archivos no se pueden escribir (permisos, sin FilePicker), se vuelve al ajuste (modo antiguo, con aviso);
 //  - qué se guarda lo decide la configuración (nivel y categorías, rules/v117.mjs `shouldLog`).
@@ -27,6 +28,8 @@ const RECENT_CAP = 5000;
  * @property {(key: string, v: any) => Promise<any>} set   escribe un ajuste del módulo
  * @property {() => string|null} worldId
  * @property {() => any} filePicker   clase FilePicker de Foundry (o null en Node)
+ * @property {() => (Record<string,string>|string[]|null)} [allowedExtensions]   `CONST.UPLOADABLE_FILE_EXTENSIONS`
+ * @property {(text: string) => void} [notifyGM]   aviso al GM (una vez por sesión)
  */
 
 export class LogStore {
@@ -39,6 +42,8 @@ export class LogStore {
     this.dirs = new Set();
     this.queue = Promise.resolve();
     this.mode = null; // "files" | "setting" (se decide al primer volcado)
+    this.fallbackWhy = null; // v1.1.8 (#10): motivo del modo antiguo (se avisa una vez por sesión)
+    this.fallbackNotified = false;
     this.stats = { written: 0, filtered: 0, chunks: 0, failures: 0, lastFlushMs: null, flushMs: [] };
   }
 
@@ -69,7 +74,28 @@ export class LogStore {
     if (this.mode) return this.mode;
     const want = this.config().storage;
     this.mode = want === "files" && this.d.filePicker() ? "files" : "setting";
+    // v1.1.8 (#10): si Foundry no admite la extensión, al modo antiguo sin intentar la subida (sin el error rojo).
+    if (this.mode === "files") {
+      const name = V117.logChunkPath({ base: this.base(), at: Date.now(), seq: 0 }).name;
+      if (!V117.uploadExtensionAllowed(name, this.d.allowedExtensions?.() ?? null)) this.toFallback(`Foundry no admite la extensión de ${name}`);
+    }
     return this.mode;
+  }
+
+  /** v1.1.8 (#10): pasa al modo antiguo y lo anota (y avisa al GM) una sola vez por sesión. */
+  toFallback(why) {
+    this.mode = "setting";
+    const first = !this.fallbackWhy;
+    this.fallbackWhy = why;
+    if (first) {
+      const note = { t: Date.now(), iso: new Date().toISOString(), type: "log-fallback", why: String(why).slice(0, 200), note: "no se pudieron escribir los archivos del registro: se guarda en el ajuste del mundo (modo antiguo)" };
+      this.recent.push(note);
+      this.pending.push(note);
+    }
+    if (!this.fallbackNotified) {
+      this.fallbackNotified = true;
+      try { this.d.notifyGM?.(`Registro: no se pueden escribir archivos (${why}). Se guarda en el ajuste del mundo (máx. ${SETTING_CAP} eventos).`); } catch (err) { /* nada */ }
+    }
   }
 
   async ensureDir(path) {
@@ -86,7 +112,7 @@ export class LogStore {
     await this.ensureDir(p.dir.split("/").slice(0, -1).join("/"));
     await this.ensureDir(p.dir);
     await this.ensureDir(p.dayDir);
-    const file = new File([V117.toJsonl(batch)], p.name, { type: "application/x-ndjson" });
+    const file = new File([V117.toJsonArray(batch)], p.name, { type: "application/json" });
     const res = await FP.upload("data", p.dayDir, file, {}, { notify: false });
     if (res === false || res?.status === "error") throw new Error(res?.message ?? "subida rechazada");
     this.stats.chunks++;
@@ -114,10 +140,8 @@ export class LogStore {
             if (important.length) await this.appendSetting(important, SUMMARY_CAP);
           } catch (err) {
             this.stats.failures++;
-            this.mode = "setting";
-            const note = { t: Date.now(), iso: new Date().toISOString(), type: "log-fallback", why: String(err?.message ?? err).slice(0, 200), note: "no se pudieron escribir los archivos del registro: se guarda en el ajuste del mundo (modo antiguo)" };
-            this.recent.push(note);
-            await this.appendSetting([...batch, note], SETTING_CAP);
+            this.toFallback(String(err?.message ?? err));
+            await this.appendSetting([...batch, ...this.pending.splice(0)], SETTING_CAP);
           }
         } else {
           const before = (this.d.get("events") ?? []).length;
@@ -155,8 +179,8 @@ export class LogStore {
       let files = [];
       try { files = (await FP.browse("data", dayDir))?.files ?? []; } catch (err) { continue; }
       for (const f of [...files].sort()) {
-        if (!/\.jsonl$/.test(f)) continue;
-        try { const txt = await (await fetch(f, { cache: "no-store" })).text(); out.push(...V117.fromJsonl(txt)); } catch (err) { /* archivo ilegible */ }
+        if (!/\.jsonl?$/.test(f)) continue; // v1.1.8: `.json` (y `.jsonl` por compatibilidad)
+        try { const txt = await (await fetch(f, { cache: "no-store" })).text(); out.push(...V117.fromJsonArray(txt)); } catch (err) { /* archivo ilegible */ }
       }
     }
     out.sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
@@ -165,7 +189,7 @@ export class LogStore {
 
   status() {
     const avg = this.stats.flushMs.length ? Math.round(this.stats.flushMs.reduce((s, x) => s + x, 0) / this.stats.flushMs.length) : null;
-    return { mode: this.mode ?? this.config().storage, folder: this.base(), level: this.config().level, ...this.stats, flushMs: undefined, avgFlushMs: avg, recent: this.recent.length, pending: this.pending.length };
+    return { mode: this.mode ?? this.config().storage, fallbackWhy: this.fallbackWhy, folder: this.base(), level: this.config().level, ...this.stats, flushMs: undefined, avgFlushMs: avg, recent: this.recent.length, pending: this.pending.length };
   }
 
   async clear() {
