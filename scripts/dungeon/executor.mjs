@@ -14,6 +14,7 @@
 // v0.7.0: peticiones de combate (dg.combat) → core.ext.combatRequest (scripts/combat/).
 
 import { versionCheck } from "../rules/v116.mjs"; // v1.1.6 (#14)
+import { resourceSnapshot } from "../rules/v119.mjs"; // v1.1.9 (#3)
 import { PHASE, MEMBER, RUNNING_PHASES, todayUtc, membershipOf, playedToday, runningCount, purgeDaily, partyLevel, dailyKey, spendDaily, refundDaily, pcIsOut,
   autoDifficulty, nextOrder, renumber } from "./state.mjs";
 import { DgError, CODES } from "./net.mjs";
@@ -341,6 +342,8 @@ export class Executor {
       case "dg.kick": return this.reqKick(userId, data);
       case "dg.mailbox": return this.reqMailbox(userId);
       case "dg.loot": return this.reqLootVote(userId, data); // v1.1.0
+      case "dg.spectate": return this.reqSpectate(userId, data); // v1.1.9 (#17)
+      case "dg.unspectate": return this.reqUnspectate(userId); // v1.1.9 (#17)
       // v0.7.0: combate (daño directo, maestrías, economía de acciones): lo atiende scripts/combat/.
       case "dg.combat": {
         const fn = this.core.ext?.combatRequest;
@@ -349,6 +352,41 @@ export class Executor {
       }
       default: throw new DgError("bad-request");
     }
+  }
+
+  /**
+   * v1.1.9 (#17, decisión del usuario 11/12 10:44): cualquier usuario que no esté en una sala o mazmorra puede mirar una
+   * mazmorra en juego, sin permiso del creador. No cuenta para nada (grupo, dificultad, XP, botín, partida del día). El
+   * cliente del espectador va a la escena y ve con la visión de los PJ de esa partida (combat/v119.mjs).
+   * Estado: run.spectators = [userId]. Un usuario solo mira una partida a la vez.
+   */
+  async reqSpectate(userId, { runId } = {}) {
+    let run0 = null;
+    await this.store.mutate((s) => {
+      if (membershipOf(s, userId)) throw new DgError("spectate-member");
+      const run = s.runs[runId];
+      if (!run || !run.sceneId || !(run.phase === PHASE.STARTING || run.phase === PHASE.RUNNING)) throw new DgError("not-running");
+      for (const r of Object.values(s.runs)) if (Array.isArray(r.spectators)) r.spectators = r.spectators.filter((id) => id !== userId);
+      run.spectators = [...new Set([...(run.spectators ?? []), userId])];
+      run0 = run;
+    });
+    this.event({ type: "spectate", run: runId, user: this.userName(userId), spectators: (run0.spectators ?? []).map((id) => this.userName(id)) });
+    this.notice(run0.members.map((m) => m.userId), `${this.userName(userId)} está mirando la partida (espectador).`, "info");
+    this.net.push("dg.view", { userIds: [userId], sceneId: run0.sceneId });
+    return { runId, sceneId: run0.sceneId };
+  }
+
+  async reqUnspectate(userId) {
+    let was = null;
+    await this.store.mutate((s) => {
+      for (const r of Object.values(s.runs)) {
+        if (!Array.isArray(r.spectators) || !r.spectators.includes(userId)) continue;
+        r.spectators = r.spectators.filter((id) => id !== userId);
+        was = r;
+      }
+    });
+    if (was) this.event({ type: "spectate-end", run: was.id, user: this.userName(userId), why: "deja de mirar" });
+    return { runId: was?.id ?? null };
   }
 
   async reqCheck(userId) {
@@ -468,8 +506,12 @@ export class Executor {
       const why = timedOut.has(run.creatorId) ? "sin respuesta" : "el creador no entra";
       this.notice([run.creatorId], altModeCancelText(why === "sin respuesta" ? "plazo" : "no"), "warn");
       const others = run.members.map((m) => m.userId).filter((id) => id !== run.creatorId);
-      if (others.length) this.notice(others, `${this.userName(run.creatorId)} no entra en modo alternativo${why === "sin respuesta" ? " (no respondió a tiempo)" : ""}: la sala no empieza. Nadie ha gastado la partida.`, "warn");
-      this.event({ type: "alt-mode-cancel", run: runId, why, message: why === "sin respuesta" ? altModeCancelText("plazo") : altModeCancelText("no") });
+      if (others.length) this.notice(others, `${this.userName(run.creatorId)} no entra en modo alternativo${why === "sin respuesta" ? " (no respondió a tiempo)" : ""}: la sala se ha cancelado. Nadie ha gastado la partida.`, "warn");
+      // v1.1.9 (#9, decisión del usuario 10/12 14:48): la sala se cancela de verdad (antes seguía en espera con el mismo id).
+      let cancelled = false;
+      await this.store.mutate((s) => { const r = s.runs[runId]; if (r && r.phase === PHASE.LOBBY) { delete s.runs[runId]; cancelled = true; } });
+      this.event({ type: "alt-mode-cancel", run: runId, why, cancelled, message: why === "sin respuesta" ? altModeCancelText("plazo") : altModeCancelText("no") });
+      if (cancelled) this.event({ type: "room-cancelled", run: runId, user: this.userName(run.creatorId), why: "modo alternativo rechazado" });
       return;
     }
     if (out.length) {
@@ -746,6 +788,13 @@ export class Executor {
         this.event({ type: "error", where: "ensureFleeItem", actor: actor.name, msg: err.message });
       }
       const snapshot = snapshotActor(actor);
+      // v1.1.9 (#3): recursos al entrar (usos, espacios, dados de golpe, PG temporales) para poder comprobar un descanso.
+      try {
+        this.event({ type: "snapshot", run: run.id, actor: actor.name, ...resourceSnapshot({
+          items: [...(actor.items ?? [])].map((i) => ({ name: i.name, type: i.type, uses: i.system?.uses })),
+          spells: actor.system?.spells ?? {}, hdSpent: [...(actor.items ?? [])].filter((i) => i.type === "class").reduce((a, i) => a + (Number(i.system?.hd?.spent) || 0), 0),
+          hpTemp: actor.system?.attributes?.hp?.temp ?? 0 }) });
+      } catch (err) { /* solo registro */ }
       const tok = await placePcToken(this.core, scene, actor, cell, { runId: run.id, userId: m.userId });
       await this.mutateMember(run.id, m.userId, (x) => { x.status = MEMBER.ENTERING; x.tokenId = tok.id; x.snapshot = snapshot; });
       placed.push(m.userId);
@@ -1230,6 +1279,8 @@ export class Executor {
     if (!m.exit.restored) {
       const actor = this.g.actors.get(m.actorId);
       let report = null;
+      // v1.1.9 (#4): las armas lanzadas que siguen en el suelo vuelven antes de restaurar.
+      if (actor) { try { await this.core.beforeRestore?.(actor); } catch (err) { this.event({ type: "error", where: "beforeRestore", msg: err.message }); } }
       if (actor && m.snapshot) report = await applyRestore(actor, planRestore(actor, m.snapshot, RESTORE_RULES, { mod: this.core.MOD }), { mod: this.core.MOD });
       await this.mutateMember(runId, userId, (x) => { x.exit.restored = true; });
       this.event({ type: "restored", run: runId, user: this.userName(userId), actor: actor?.name ?? m.actorId, report: report ?? "sin snapshot" });

@@ -12,6 +12,7 @@
 // Sin Midi-QOL (o con "midiMode" = off): todo como en la 0.6.2 (plan B).
 
 import * as V113 from "../rules/v113.mjs"; // v1.1.3
+import * as V119 from "../rules/v119.mjs"; // v1.1.9 (#16)
 
 export const MIDI_ID = "midi-qol";
 
@@ -146,6 +147,36 @@ export function registerAiRollGuard(MOD) {
  * { hit, crit, fumble, total, raw, applied, appliedBy, before, after, saves, workflowId, timeout }.
  * ctx: { MOD, addEvent, extendAiDeadline(ms), hpOf, applyFallback(damages) }
  */
+const movedAt = new Map();
+let movedHook = false;
+/** v1.1.9 (#16): hora del último movimiento de cada token en este navegador. */
+export function trackTokenMoves() {
+  if (movedHook) return;
+  movedHook = true;
+  Hooks.on("updateToken", (doc, ch) => { if (ch && ("x" in ch || "y" in ch)) movedAt.set(doc.id, Date.now()); });
+}
+
+/** v1.1.9 (#16): espera (hasta 3 s) a que el token termine de animar su movimiento en este navegador. */
+async function waitTokenSettled(tokenDoc, maxMs = 3000) {
+  const t0 = Date.now();
+  const obj = tokenDoc?.object ?? null;
+  try {
+    const p = obj?.movementAnimationPromise ?? null;
+    if (p && typeof p.then === "function") {
+      await Promise.race([p.catch(() => {}), new Promise((r) => setTimeout(r, maxMs))]);
+      return { waitedMs: Date.now() - t0, how: "animación" };
+    }
+    if (obj) {
+      const animating = () => !!(obj.animationContexts?.size || obj._animation || obj.movementAnimationName && CanvasAnimation?.getAnimation?.(obj.movementAnimationName));
+      while (animating() && Date.now() - t0 < maxMs) await new Promise((r) => setTimeout(r, 100));
+    }
+    const at = movedAt.get(tokenDoc?.id);
+    const extra = V119.attackSettleMs({ sinceMoveMs: at ? Date.now() - at : null });
+    if (extra > 0) await new Promise((r) => setTimeout(r, extra));
+  } catch (err) { /* sin canvas */ }
+  return { waitedMs: Date.now() - t0, how: obj ? "sondeo" : "sin canvas" };
+}
+
 export async function npcAttackMidi(ctx, { token, targetToken, activity, advantage, disadvantage, attackMode = null }) {
   const MidiQOL = globalThis.MidiQOL;
   if (!MidiQOL?.completeActivityUse) return null;
@@ -160,6 +191,10 @@ export async function npcAttackMidi(ctx, { token, targetToken, activity, advanta
     const a = data?.activity ?? data?.workflow?.activity;
     if (a?.uuid === activity.uuid || a?.id === activity.id) started = true;
   };
+  // v1.1.9 (#16): los ataques lanzados < ~600 ms después de mover el token fallaban sin tirada (Guight, log del 11/12) cuando
+  // la pestaña del ejecutor mostraba esa escena: se espera a que termine la animación del movimiento.
+  const settle = await waitTokenSettled(token);
+  if (settle.waitedMs > 0) await ctx.addEvent({ type: "midi-attack-settle", npc: token.name, waitedMs: settle.waitedMs, how: settle.how });
   const h1 = Hooks.on("midi-qol.preItemRoll", onStart);
   const h2 = Hooks.on("midi-qol.preTargeting", onStart);
   const t0 = Date.now();
@@ -175,12 +210,22 @@ export async function npcAttackMidi(ctx, { token, targetToken, activity, advanta
       ...(attackMode ? { attackMode } : {})
     };
     beginAiRoll(activity, { npc: token.name, target: targetToken.name, mode: attackMode, adv: advantage ? "ventaja" : disadvantage ? "desventaja" : "normal", addEvent: ctx.addEvent });
-    let timer;
-    wf = await Promise.race([
-      MidiQOL.completeActivityUse(activity, usage, { configure: false }, { create: true }),
-      new Promise((res) => { timer = setTimeout(() => { timeout = true; res(undefined); }, maxMs); })
-    ]);
-    clearTimeout(timer);
+    const once = async () => {
+      let timer;
+      const r = await Promise.race([
+        MidiQOL.completeActivityUse(activity, usage, { configure: false }, { create: true }),
+        new Promise((res) => { timer = setTimeout(() => { timeout = true; res(undefined); }, maxMs); })
+      ]);
+      clearTimeout(timer);
+      return r;
+    };
+    wf = await once();
+    // v1.1.9 (#16): uso terminado en seguida, sin workflow ni error (no llegó a tirar): un reintento tras 700 ms.
+    if (!wf && !timeout && started && Date.now() - t0 < 4000 + settle.waitedMs) {
+      await ctx.addEvent({ type: "midi-attack-retry", npc: token.name, target: targetToken.name, activity: activity.name, ms: Date.now() - t0 });
+      await new Promise((r) => setTimeout(r, 700));
+      wf = await once();
+    }
   } catch (err) {
     error = err.message;
   } finally {

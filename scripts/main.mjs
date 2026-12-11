@@ -92,7 +92,7 @@ import { pcIsOut } from "./dungeon/state.mjs";
 import { initCombat } from "./combat/index.mjs";
 import { initV111 } from "./combat/v111.mjs"; // v1.1.1
 import { initV112 } from "./combat/v112.mjs"; // v1.1.2
-import { midiStatus } from "./combat/midi.mjs"; // v1.1.2 (punto 20)
+import { midiStatus, trackTokenMoves } from "./combat/midi.mjs"; // v1.1.2 (punto 20), v1.1.9 (#16)
 import * as V111 from "./rules/v111.mjs"; // v1.1.1
 import * as V112 from "./rules/v112.mjs"; // v1.1.2
 import * as V113 from "./rules/v113.mjs"; // v1.1.3
@@ -106,6 +106,9 @@ import { initV115 } from "./combat/v115.mjs"; // v1.1.5
 import { initV117 } from "./combat/v117.mjs"; // v1.1.7 (#22)
 import { initV118 } from "./combat/v118.mjs"; // v1.1.8 (#7, #13, #14)
 import * as V118 from "./rules/v118.mjs"; // v1.1.8
+import * as V119 from "./rules/v119.mjs"; // v1.1.9
+import { installGmAuthority } from "./dungeon/gm-authority.mjs"; // v1.1.9 (#11)
+import { initV119 } from "./combat/v119.mjs"; // v1.1.9 (#4, #8, #13, #17)
 import { LogStore } from "./dungeon/logstore.mjs"; // v1.1.7 (#30, #33, #34)
 import { makeLogConfigApp } from "./dungeon/ui/log-config.mjs"; // v1.1.7 (#34)
 import { registerMigrationSetting, migrateClientSettings, migrateWorld, legacyActiveWarning, OLD_ID } from "./migrate.mjs";
@@ -113,7 +116,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.8";
+const VERSION = "1.1.9";
 
 const state = {
   startedAt: Date.now(),
@@ -176,6 +179,52 @@ function configuredExecutorName() {
 
 function isExecutor() {
   return !!game.user?.isGM && designatedExecutor()?.id === game.user.id;
+}
+
+/* v1.1.9 (#11): quién hace el trabajo de GM de los demás módulos. */
+
+/** Estado del GM activo (regla de rules/v119.mjs) y del «Preferred GM» de Midi-QOL, para el registro y la consola. */
+function gmAuthorityStatus() {
+  const base = state.gmAuthority?.explain?.() ?? { mode: "no instalado" };
+  const entries = [];
+  try {
+    for (const [k, def] of game.settings.settings ?? []) {
+      if (def?.namespace !== "midi-qol" && !String(k).startsWith("midi-qol.")) continue;
+      const key = def?.key ?? String(k).slice("midi-qol.".length);
+      try { entries.push([key, game.settings.get("midi-qol", key)]); } catch (err) { /* ajuste sin valor */ }
+    }
+  } catch (err) { /* sin ajustes */ }
+  const pref = V119.findMidiPreferredGM(entries);
+  const prefUser = pref ? game.users.get(pref.value) ?? game.users.getName?.(pref.value) ?? null : null;
+  const executor = designatedExecutor();
+  return {
+    ...base, executor: executor?.name ?? null,
+    otherGMs: game.users.filter((u) => u.isGM && u.active && u.id !== executor?.id).map((u) => u.name),
+    midiPreferredGM: pref ? { key: pref.key, user: prefUser?.name ?? pref.value } : null,
+    midiPreferredConflict: !!(pref && executor && prefUser?.id !== executor.id)
+  };
+}
+
+/** En el ejecutor: registra el estado al arrancar o cuando se conecta o desconecta otro GM, y avisa de un conflicto. */
+function noteGmAuthority(why, user = null, connected = null) {
+  if (!isExecutor()) return;
+  const st = gmAuthorityStatus();
+  addEvent({ type: why === "arranque" ? "gm-authority" : "gm-other-active", why, user: user?.name ?? null, connected, ...st });
+  if (st.midiPreferredConflict) ui.notifications?.warn?.(`${MOD}: Midi-QOL tiene «Preferred GM» = ${st.midiPreferredGM.user}. Ponlo en «none» o en la cuenta ejecutora (${st.executor}) para que las tiradas y reacciones vayan al mismo GM.`);
+}
+
+/** En el ejecutor: un GM que no es el ejecutor cambia un actor o un efecto de una mazmorra (uno por GM cada 30 s). */
+const gmDelegateLast = new Map();
+function noteGmDelegate(kind, actor, doc, userId) {
+  if (!state.executor || !userId) return;
+  const author = game.users.get(userId);
+  if (!author?.isGM || userId === game.user.id) return; // lo normal: cambios de jugadores o del propio ejecutor
+  const scene = actor ? dungeonSceneOfActor(actor, game.scenes) : null;
+  const now = Date.now();
+  if (!V119.shouldLogGmDelegate({ authorId: userId, authorIsGM: !!author?.isGM, executorId: game.user.id, inDungeon: !!scene, lastAt: gmDelegateLast.get(userId) ?? null, now })) return;
+  gmDelegateLast.set(userId, now);
+  addEvent({ type: "gm-delegate", user: author?.name ?? userId, kind, actor: actor?.name ?? null, doc: doc ?? null, scene: scene?.name ?? null, activeGM: game.users.activeGM?.name ?? null,
+    note: "otro GM ha hecho un cambio en una mazmorra (Midi, DAE o dnd5e lo mandan al GM activo); con «Tareas de GM… en la cuenta ejecutora» activado no debería pasar" });
 }
 
 function refreshExecutor(initial = false) {
@@ -285,8 +334,29 @@ function healthSnapshot() {
   return {
     heapMB: mem ? Math.round(mem.usedJSHeapSize / 1048576) : null, heapLimitMB: mem ? Math.round(mem.jsHeapSizeLimit / 1048576) : null,
     uptimeMin: Math.round((globalThis.performance?.now?.() ?? 0) / 60000), sizes, log: logStore.status(),
-    scenes: game.scenes?.size ?? null, messages: game.messages?.size ?? null, combats: game.combats?.size ?? null
+    scenes: game.scenes?.size ?? null, messages: game.messages?.size ?? null, combats: game.combats?.size ?? null,
+    // v1.1.9 (#14): el mayor retraso del bucle de eventos desde el último informe (pestaña bloqueada).
+    maxLoopLagMs: takeMaxLag(), hidden: globalThis.document?.visibilityState === "hidden"
   };
+}
+
+/* v1.1.9 (#14): vigilante del bucle de eventos del ejecutor. Un reloj de 1 s; si llega ≥ 5 s tarde, la pestaña estuvo
+   bloqueada (log del 11/12: 38 s y 78 s sin hacer nada): se anota `executor-stall` con lo que había en marcha. */
+let lagMax = 0;
+function takeMaxLag() { const v = Math.round(lagMax); lagMax = 0; return v; }
+function startLagWatch() {
+  let last = Date.now();
+  setInterval(() => {
+    const now = Date.now();
+    const late = now - last - 1000;
+    last = now;
+    if (late > lagMax) lagMax = late;
+    if (isExecutor() && V119.isStall({ lateMs: late })) {
+      addEvent({ type: "executor-stall", lateMs: Math.round(late), hidden: globalThis.document?.visibilityState === "hidden",
+        combats: game.combats?.filter?.((c) => c.started && c.getFlag(MOD, "encounter")).map((c) => `${c.scene?.name ?? "?"} r${c.round}`) ?? [],
+        heapMB: globalThis.performance?.memory ? Math.round(globalThis.performance.memory.usedJSHeapSize / 1048576) : null });
+    }
+  }, 1000);
 }
 
 /** Registro de esta sesión (memoria) más lo guardado en el ajuste: para el informe. La exportación lee los archivos. */
@@ -2512,6 +2582,7 @@ async function driveTurn(combat, via) {
     if (combatApi && state.pcTurnStarted !== k) {
       state.pcTurnStarted = k;
       await combatApi.turnStart(combat, cbt).catch((err) => addEvent({ type: "error", where: "turnStart", msg: err.message }));
+      v119?.pcTurnStart(combat, cbt).catch((err) => addEvent({ type: "error", where: "v119-turnStart", msg: err.message })); // v1.1.9 (#4): sin esperar
     }
     await pcDownedTurn(combat, cbt).catch((err) => addEvent({ type: "error", where: "pcDownedTurn", msg: err.message }));
     armPcTurn(combat, cbt);
@@ -3580,6 +3651,7 @@ function parseMultiattack(actor) {
     let t = raw.replace(/\[\[\/item\s+([^\]]+)\]\](?:\{[^}]*\})?/gi, (_, ref) => { const it = resolveRef(ref); return it ? ` «${it.id}» ` : ` «?${ref}» `; });
     t = t.replace(/\[\[[^\]]*\]\](?:\{([^}]*)\})?/g, "$1").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ");
     const main = t.split(/\.\s|It can replace|can replace|puede (?:sustituir|reemplazar|cambiar)/i)[0];
+    const replace = V119.multiattackReplacements(t).filter((id) => actor.items.get(id)); // v1.1.9 (#16): «puede sustituir un ataque por X»
     const groups = [];
     const push = (id, n) => { if (id && !id.startsWith("?") && n > 0) groups.push({ itemIds: new Set([id]), count: n }); };
     let m;
@@ -3601,11 +3673,11 @@ function parseMultiattack(actor) {
     }
     // v1.1.1 (punto 27, log F): "… y usa «X»" (Antenas del Monstruo oxidante) es un paso más del multiataque.
     const uses = V111.multiattackUses(main).filter((id) => actor.items.get(id));
-    return { groups, uses, text: main.trim().slice(0, 200) };
+    return { groups, uses, replace, text: main.trim().slice(0, 200) };
   };
   for (const src of multiattackSources(actor, feat)) {
     const r = parse(src.html);
-    if (r.groups.length) return { featId: feat.id, groups: r.groups, uses: r.uses ?? [], text: r.text, lang: src.lang };
+    if (r.groups.length) return { featId: feat.id, groups: r.groups, uses: r.uses ?? [], replace: r.replace ?? [], text: r.text, lang: src.lang };
   }
   return null;
 }
@@ -3661,6 +3733,13 @@ function resolvePlan(actor, attacks, step) {
   if (direct.length && multi && V114.multiattackCovers(multi.groups, wanted)) {
     const p = multiPlan(direct[0].mode);
     if (p && p.length > 1) return withAlt({ plan: p, source: "llm:ataque→multiataque", wanted: direct[0].label, substituted: "multiataque disponible" });
+  }
+  // v1.1.9 (#16): rasgo que el multiataque deja usar EN LUGAR de un ataque (Guight: Drenaje de vida + un ataque). Antes
+  // la IA usaba solo el rasgo y perdía el otro ataque (log del 11/12 09:04–09:05).
+  if (multi?.replace?.includes(wanted)) {
+    const sub = attacks.find((a) => a.itemId === wanted) ?? aiActions?.castOptions(actor).find((o) => o.itemId === wanted && !o.unavailable && !o.area) ?? null;
+    const p = sub ? multiPlan() : null;
+    if (sub && p && p.length > 1) return withAlt({ plan: [sub, ...p.slice(1)], source: "llm:multiataque (sustituye un ataque)", wanted: sub.label ?? sub.name, substituted: "multiataque: un ataque cambiado por el rasgo" });
   }
   if (direct.length) return withAlt({ plan: [single(direct[0])], source: "llm:ataque" });
   const item = actor.items.get(wanted);
@@ -6438,7 +6517,18 @@ function registerHooks() {
     addEvent({ type: "attack-reveal", scene: scene.name, token: t.name, why, by: msg.author?.name ?? null });
     endInvisibility(t, why);
   });
-  Hooks.on("userConnected", () => refreshExecutor());
+  Hooks.on("userConnected", (user, connected) => {
+    refreshExecutor();
+    if (user?.isGM && user.id !== game.user.id) noteGmAuthority("otro GM", user, connected); // v1.1.9 (#11)
+  });
+  // v1.1.9 (#11): cambios en una mazmorra hechos por otro GM.
+  Hooks.on("updateActor", (actor, changes, options, userId) => noteGmDelegate("updateActor", actor, null, userId));
+  for (const ev of ["createActiveEffect", "deleteActiveEffect"]) {
+    Hooks.on(ev, (effect, options, userId) => {
+      const actor = effect?.parent instanceof Actor ? effect.parent : effect?.parent?.actor;
+      noteGmDelegate(ev, actor, effect?.name ?? null, userId);
+    });
+  }
   // v1.0.1: al terminar un combate del módulo, otro módulo o el sistema puede abrir una ventana para repartir XP (los
   // jugadores la vieron quedarse en pantalla). La XP la entrega el módulo al completar la mazmorra: aceptarla la daría
   // dos veces. Durante unos segundos tras borrar uno de nuestros combates, esas ventanas se cierran solas (ajuste).
@@ -6788,6 +6878,7 @@ let v114 = null; // v1.1.4
 let v115 = null; // v1.1.5
 let v117 = null; // v1.1.7 (#22)
 let v118 = null; // v1.1.8 (#7, #13, #14)
+let v119 = null; // v1.1.9 (#4, #8, #13, #17)
 
 /** v0.7.0: empuja un token N casillas alejándolo del atacante (maestría Empujar), sin cruzar muros ni criaturas. */
 async function pushToken(scene, fromTok, tok, cells = 2) {
@@ -6880,7 +6971,8 @@ const combatCtx = {
   v111: () => v111, tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), coverOf: (sc, a, t) => coverOf(sc, a, t), tokensOfActor: (a) => tokensOfActor(a), // v1.1.1
   v115: () => v115, // v1.1.5 (#2): la economía avisa de cada uso de ataque para devolver la acción si no hay tirada
   v114: () => v114, // v1.1.7 (#23): War Caster con trucos de hoja (ataque de oportunidad)
-  v117: () => v117 // v1.1.7 (#22): nivel real de los lanzamientos para Espíritus guardianes
+  v117: () => v117, // v1.1.7 (#22): nivel real de los lanzamientos para Espíritus guardianes
+  v119: () => v119 // v1.1.9 (#4): armas arrojadizas
 };
 
 /** Encuentros de una instancia: repuebla si procede (como al activar una escena) y sortea con nivel, tamaño y dificultad forzados. */
@@ -6935,6 +7027,7 @@ const core = {
     return out;
   },
   altModeLimits: () => V112.ALT_MODE_LIMITS,
+  beforeRestore: (actor) => v119?.returnThrown(actor, { why: "salida de la mazmorra" }), // v1.1.9 (#4)
   executorHiddenMs: () => (state.executor && state.hiddenSince ? Date.now() - state.hiddenSince : 0), // v1.1.4 (#20)
   askUser: (args) => combatApi?.prompts?.ask(args) ?? Promise.resolve({ answered: false, why: "sin ventanas" }),
   addEvent, say, isPC, hpOf, isAlive, isExecutor, designatedExecutor, configuredExecutorName,
@@ -7031,6 +7124,21 @@ Hooks.once("init", () => {
   reg("fallbackToActiveGM", {
     name: "Relevo si la cuenta ejecutora no está conectada", hint: "Desactivado: sin la cuenta ejecutora nadie ejecuta (mazmorra en pausa).",
     config: true, type: Boolean, default: false, onChange: () => refreshExecutor()
+  });
+  // v1.1.9 (#11): socketlib (Midi-QOL, DAE…) y dnd5e mandan su trabajo de GM a game.users.activeGM, que Foundry elige
+  // entre los GM conectados. Con esto, el GM activo es la cuenta ejecutora (si está conectada) en todos los navegadores.
+  reg("gmAuthority", {
+    name: "Tareas de GM de Midi-QOL, DAE y dnd5e en la cuenta ejecutora",
+    hint: "Activado: con varios GM conectados, lo que esos módulos mandan «al GM» lo hace la cuenta ejecutora (si está conectada). Con «Automático» o sin la cuenta conectada, elige Foundry.",
+    config: true, type: Boolean, default: true
+  });
+  state.gmAuthority = installGmAuthority({
+    mod: MOD,
+    Users: foundry.documents?.collections?.Users ?? globalThis.Users ?? null,
+    User: foundry.documents?.User ?? globalThis.User ?? null,
+    libWrapper: game.modules.get("lib-wrapper")?.active ? globalThis.libWrapper ?? null : null,
+    getConfig: () => ({ enabled: game.settings.get(MOD, "gmAuthority"), configuredId: game.settings.get(MOD, "executorUser") }),
+    getUsers: () => game.users ?? []
   });
   reg("combatScope", {
     name: "Quién entra en el combate", config: true, type: String, default: "party",
@@ -7178,6 +7286,16 @@ Hooks.once("init", () => {
   v118 = initV118({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t),
     tokensOfActor: (a) => tokensOfActor(a), isExecutor: () => state.executor, castLevelOf: (id) => v117?.castLevelOf?.(id) ?? null });
   v118.executorHooks();
+  // v1.1.9 (#4, #8, #13, #17): armas arrojadizas, combates ajenos, público de las tiradas y visión del espectador.
+  v119 = initV119({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), turnKey: (c) => turnKey(c),
+    combatApi: () => combatApi, net: () => ext.net, executorId: () => designatedExecutor()?.id ?? null, isExecutor: () => state.executor,
+    notice: (userId, text) => { try { ext.net?.push?.("dg.notice", { userIds: [userId], level: "warn", text }); } catch (err) { /* sin red */ } } });
+  v119.executorHooks();
+  reg("dgRollAudience", {
+    name: "Tiradas y mensajes de una mazmorra solo para su partida",
+    hint: "Activado: las tiradas, tarjetas y avisos de una mazmorra diaria los ven solo sus jugadores, sus espectadores y los GM (también los dados 3D). Lo que el jugador ya hace privado no se toca. Desactívalo si Midi-QOL deja de aplicar algo.",
+    config: true, type: Boolean, default: true
+  });
   game.settings.registerMenu(MOD, "llmMenu", {
     name: "Backends LLM", label: "Configurar", icon: "fas fa-robot", restricted: true, type: LlmConfigApp,
     hint: "Nombre, tipo (openai_compat / gemini), URL, modelo y API key. Se guardan solo en este navegador: configúralos en el de GM-Servidor."
@@ -7305,7 +7423,8 @@ Hooks.once("ready", () => {
     migrate: (force = false) => migrateWorld(MOD, { force }),
     // v1.1.4: macros de los jugadores (recargar un arma con cargador, reportar un fallo del módulo, descanso corto).
     reload: (itemName = null) => v114?.reload(itemName), reportIssue: (text = "") => v114?.report(text), shortRest: () => v114?.shortRest(),
-    standUp: () => v115?.standUp() // v1.1.5 (#5): macro «Mazmorra: levantarse»
+    standUp: () => v115?.standUp(), // v1.1.5 (#5): macro «Mazmorra: levantarse»
+    gmAuthority: () => gmAuthorityStatus() // v1.1.9 (#11): quién es el GM activo y por qué
   };
   // v0.7.0: hooks del cliente del combate (economía de acciones, crítico del daño extra, maestrías con Midi).
   combatApi?.clientInit(ext.net);
@@ -7314,9 +7433,12 @@ Hooks.once("ready", () => {
   v113?.clientInit(ext.net); // v1.1.3
   v114?.clientInit(ext.net); // v1.1.4
   v115?.clientInit(ext.net); // v1.1.5
+  v119?.clientInit(); // v1.1.9 (#4, #8, #13, #17)
+  trackTokenMoves(); // v1.1.9 (#16)
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
   if (game.user.isGM) Object.assign(globalThis, { poc: game.modules.get(MOD).api, npc, enc, llm });
   refreshExecutor(true);
+  noteGmAuthority("arranque"); // v1.1.9 (#11)
   // v1.0.1: el registro se guarda por lotes: al cerrar la pestaña se guarda lo pendiente. Se anota cuándo la pestaña del
   // ejecutor pasa a segundo plano (los ataques de Midi no terminan con la pestaña oculta) y se calientan los LLM locales.
   globalThis.addEventListener?.("pagehide", () => flushEvents());
@@ -7330,6 +7452,7 @@ Hooks.once("ready", () => {
   setTimeout(() => llmWarmup("arranque"), 5000);
   // v1.1.7 (#33): salud del navegador ejecutor cada 15 min (memoria, tamaños, tiempos), para detectar degradación tras horas.
   if (!globalThis.__MAZMORRA_TEST__) setInterval(() => { if (isExecutor()) addEvent({ type: "diag-health", ...healthSnapshot() }); }, 15 * 60 * 1000);
+  if (!globalThis.__MAZMORRA_TEST__) startLagWatch(); // v1.1.9 (#14)
   if (!globalThis.__MAZMORRA_TEST__) setInterval(() => { if (isExecutor()) llmWarmup("reintento"); }, 10 * 60 * 1000); // v1.1.8 (#3)
   // v1.0.0: migración desde el módulo de pruebas (una vez) y aviso si sigue activo.
   legacyActiveWarning(MOD);

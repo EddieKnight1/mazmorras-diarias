@@ -30,6 +30,8 @@ import * as V115 from "../rules/v115.mjs"; // v1.1.5 (#4): requisitos del Ataque
 import * as V116 from "../rules/v116.mjs"; // v1.1.6 (#17, #20)
 import * as V117 from "../rules/v117.mjs"; // v1.1.7
 import * as V118 from "../rules/v118.mjs"; // v1.1.8 (#12, #13, #16)
+import * as V119 from "../rules/v119.mjs"; // v1.1.9
+import * as Refunds from "./refunds.mjs"; // v1.1.9 (#1)
 import { isSpiritGuardians } from "./v117.mjs"; // v1.1.7 (#22)
 import { ownerUserOf } from "./prompt.mjs";
 
@@ -609,7 +611,19 @@ export function initV114(ctx) {
         // v1.1.6 (#17): dnd5e devuelve solo los usos «por turno» (log del 04/12 18:44:47, Ataque furtivo 1→0).
         const periods = list(item.system?.uses?.recovery).map((r) => String(r?.period ?? ""));
         const turnRecovery = paths.length === 1 && "system.uses.spent" in flat && Number(flat["system.uses.spent"]) < spentNow && periods.some((x) => /^turn/i.test(x));
-        integritySend(actor, hdPaths ? { doc: "actor", op: "update", paths: ["system.attributes.hd.spent"] } : { doc: "item", op: "update", paths, usesUp, quantityDown, nameHint: item.name, turnRecovery, itemId: item.id, periods },
+        // v1.1.9 (#1): gasto y devolución de usos por la propia actividad (Midi aborta el lanzamiento y devuelve el uso).
+        let refund = false;
+        if ("system.uses.spent" in flat) {
+          const next = Number(flat["system.uses.spent"]);
+          if (next > spentNow && viaActivity(actor)) Refunds.noteSpend(item.id);
+          const last = Refunds.lastSpendAt(item.id);
+          refund = V119.isActivityRefund({ before: spentNow, after: next, viaActivity: viaActivity(actor), sinceSpendMs: last == null ? null : Date.now() - last });
+          if (refund) {
+            Refunds.noteRefund(item.id);
+            Hooks.callAll(`${MOD}.useRefund`, item);
+          }
+        }
+        integritySend(actor, hdPaths ? { doc: "actor", op: "update", paths: ["system.attributes.hd.spent"] } : { doc: "item", op: "update", paths, usesUp, quantityDown, nameHint: item.name, turnRecovery, itemId: item.id, periods, refund },
           { item: item.name, before: Object.fromEntries(paths.slice(0, 6).map((p) => [p, foundry.utils.getProperty(item, p)])), after: Object.fromEntries(paths.slice(0, 6).map((p) => [p, flat[p]])) });
       } catch (err) { /* nada */ }
     });
@@ -1387,6 +1401,12 @@ export function initV114(ctx) {
     // v1.1.6 (#17): cambios automáticos (dnd5e, Midi, el propio módulo) no se atribuyen al jugador.
     const auto = V116.integrityAutoOrigin({ doc: ch.doc, op: ch.op, statuses: ch.statuses ?? [], paths: ch.paths ?? [], moduleOption: !!ch.moduleOption, recentCastMs: ch.recentCastMs ?? null, ownOrigin: !!ch.ownOrigin, viaActivity: ch.doc === "effect" && ch.op === "create" && !!ch.viaActivity, turnRecovery: !!ch.turnRecovery });
     if (auto) { await ctx.addEvent({ type: "integrity-auto", pc: actor.name, doc: ch.doc, op: ch.op, why: auto }); return { ok: true }; }
+    // v1.1.9 (#1): el sistema devuelve el uso de un lanzamiento que no se aplicó (log del 10/12 09:45:17: Shield of Faith sin
+    // objetivo). No es una recuperación a mano: no se revierte.
+    if (ch.refund && ch.viaActivity && ch.doc === "item") {
+      await ctx.addEvent({ type: "integrity-auto", pc: actor.name, doc: ch.doc, op: ch.op, item: ch.nameHint ?? null, why: "uso devuelto por un lanzamiento que no se aplicó" });
+      return { ok: true };
+    }
     // v1.1.7 (#14, decisión del 08/12 18:57): usos o espacios recuperados a mano se revierten, se avisa y se registran.
     if (await revertRecovery(actor, user, ch, data.detail ?? {})) return { ok: true };
     const c = V114.integrityClassify(ch);

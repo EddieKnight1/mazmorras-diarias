@@ -52,7 +52,9 @@ export function planRestore(actor, snapshot, rules, { mod = "mazmorras-diarias" 
         break;
       case "hp": {
         const hp = get(actor, "system.attributes.hp") ?? {};
-        if (rule.value === "max") plan.actorUpdate["system.attributes.hp.value"] = num(hp.max);
+        // v1.1.9 (#16): el máximo vuelve sin los drenajes de vida (sus efectos se borran con la regla de efectos).
+        const drained = list(actor.effects).filter((e) => plan.deleteEffects.includes(e.id)).reduce((a, e) => a + num(e.flags?.[mod]?.lifeDrain), 0);
+        if (rule.value === "max") plan.actorUpdate["system.attributes.hp.value"] = num(hp.max) + drained;
         if (rule.temp !== undefined) plan.actorUpdate["system.attributes.hp.temp"] = rule.temp;
         break;
       }

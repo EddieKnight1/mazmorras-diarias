@@ -13,6 +13,7 @@ import { isDeathTrait, effectSleeps, immunityBlocks, conditionImmunities } from 
 import { classifyTrait, traitCanUse } from "../rules/v112.mjs"; // v1.1.2 (punto 21)
 import * as V114 from "../rules/v114.mjs"; // v1.1.4
 import * as V117 from "../rules/v117.mjs"; // v1.1.7
+import * as V119 from "../rules/v119.mjs"; // v1.1.9 (#16)
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -289,6 +290,19 @@ export function initAiActions(ctx) {
    * Lanza un conjuro o rasgo de salvación, daño automático o curación sobre uno o varios objetivos (tokens).
    * Devuelve el resultado para el turno ("lanza", "cura", …).
    */
+  /**
+   * v1.1.9 (#16): reduce el máximo de PG de un PJ (Drenaje de vida). Un efecto por drenaje, con `system.attributes.hp.tempmax`
+   * ADD −N; la restauración al salir borra los efectos creados dentro y devuelve los PG (restore.mjs, regla hp).
+   */
+  async function reduceMaxHp(actor, amount, why) {
+    const n = Math.max(0, Math.round(Number(amount) || 0));
+    if (!n || !actor) return;
+    const ADD = CONST.ACTIVE_EFFECT_MODES?.ADD ?? 2;
+    await actor.createEmbeddedDocuments("ActiveEffect", [{ name: `Drenaje de vida (−${n} PG máximos)`, img: "icons/skills/wounds/injury-pain-body-orange.webp",
+      changes: [{ key: "system.attributes.hp.tempmax", mode: ADD, value: `-${n}` }], flags: { [ctx.MOD]: { lifeDrain: n } } }]);
+    await ctx.addEvent({ type: "pc-max-hp-reduced", pc: actor.name, amount: n, why, note: "hasta salir de la mazmorra" });
+  }
+
   async function cast(scene, token, targetsIn, pick, { reason = null, areaInfo = null, guardOk = () => true } = {}) {
     let targets = [...targetsIn];
     const actor = token.actor;
@@ -323,6 +337,12 @@ export function initAiActions(ctx) {
       total = (rolls ?? []).reduce((s, r) => s + (Number(r.total) || 0), 0);
       types = (rolls ?? []).map((r) => r.options?.type).filter(Boolean);
     }
+    // v1.1.9 (#16): Drenaje de vida (Guight) trae el daño sin tipo y reduce el máximo de PG. Tipo por defecto y reducción.
+    const drain = V119.drainRule({ identifier: pick.item?.system?.identifier ?? "", text: `${pick.item?.flags?.babele?.originalPayload?.description ?? ""} ${pick.item?.system?.description?.value ?? ""}` });
+    if (drain?.defaultType && rolls?.length && !types.length) {
+      for (const r of rolls) { r.options ??= {}; if (!r.options.type) r.options.type = drain.defaultType; }
+      types = rolls.map((r) => r.options?.type).filter(Boolean);
+    }
     if (pick.kind === "heal") {
       for (const t of targets) {
         if (!guardOk()) break;
@@ -356,6 +376,8 @@ export function initAiActions(ctx) {
           const parts = (rolls ?? []).map((r) => ({ value: Number(r.total) || 0, type: r.options?.type, properties: new Set(r.options?.properties ?? []) }));
           await t.actor.applyDamage(parts, { multiplier: total ? dmg / total : 1 });
           const after = ctx.hpOf(t).value;
+          // v1.1.9 (#16): el máximo de PG baja lo mismo que el daño recibido (efecto en el PJ; se borra al salir de la mazmorra).
+          if (drain?.reducesMax && ctx.isPC(t) && before - after > 0) await reduceMaxHp(t.actor, before - after, `${token.name}: ${pick.name}`).catch(() => {});
           if (ctx.isPC(t)) await ctx.onPcDamaged(t.actor, before, after, dmg, false).catch(() => {});
           else if (!ctx.isAlive(t)) await ctx.markDefeated(t).catch(() => {});
         }

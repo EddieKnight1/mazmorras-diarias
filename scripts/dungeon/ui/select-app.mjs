@@ -37,6 +37,8 @@ export class DungeonSelectApp extends ApplicationV2 {
       start: DungeonSelectApp.#onStart,
       flee: DungeonSelectApp.#onFlee,
       kick: DungeonSelectApp.#onKick,
+      spectate: DungeonSelectApp.#onSpectate, // v1.1.9 (#17)
+      unspectate: DungeonSelectApp.#onUnspectate, // v1.1.9 (#17)
       refresh: DungeonSelectApp.#onRefresh
     }
   };
@@ -120,6 +122,8 @@ export class DungeonSelectApp extends ApplicationV2 {
   // v0.6.2: huir (confirmación y petición en fleeFlow) y expulsar de la sala (creador, solo en LOBBY).
   static async #onFlee() { await DungeonSelectApp.flee?.(); this.render(); }
   static #onKick(event, target) { return this.#send("dg.kick", { runId: target.dataset.run, userId: target.dataset.user }, "Jugador fuera de la sala."); }
+  static #onSpectate(event, target) { return this.#send("dg.spectate", { runId: target.dataset.run }, "Entrando como espectador…"); }
+  static #onUnspectate() { return this.#send("dg.unspectate", {}, "Has dejado de mirar la partida."); }
   static #onRefresh() { this.message = null; this.check(); this.render(); }
 
   async _renderHTML() {
@@ -158,6 +162,8 @@ export class DungeonSelectApp extends ApplicationV2 {
         parts.push(this.#joinHtml(s));
         parts.push(this.#createHtml(s));
       }
+      // v1.1.9 (#17): mirar una partida en juego (siempre permitido; no gasta nada ni influye).
+      parts.push(this.#spectateHtml(s));
     }
     parts.push(`<footer class="dg-footer"><button type="button" data-action="refresh"><i class="fa-solid fa-rotate"></i> Actualizar</button></footer>`);
     return `<div class="dg-body${this.pending ? " dg-pending" : ""}">${parts.join("")}</div>`;
@@ -221,6 +227,24 @@ export class DungeonSelectApp extends ApplicationV2 {
         <td><button type="button" data-action="join" data-run="${esc(r.id)}"${full || this.pending ? " disabled" : ""}>${full ? "Llena" : "Unirse"}</button></td></tr>`;
     }).join("") : `<tr><td colspan="5" class="dg-empty">No hay salas abiertas.</td></tr>`;
     return `<section><h3>A. Unirse</h3><table class="dg-table"><thead><tr><th>Creador</th><th>Dificultad</th><th>Mapa</th><th>Plazas</th><th></th></tr></thead><tbody>${body}</tbody></table></section>`;
+  }
+
+  /** v1.1.9 (#17): partidas en juego que se pueden mirar, o la que ya se está mirando. */
+  #spectateHtml(s) {
+    const g = this.ctx.core.game();
+    const runs = Object.values(s.runs).filter((r) => r.sceneId && (r.phase === PHASE.STARTING || r.phase === PHASE.RUNNING))
+      .sort((a, b) => (a.at?.started ?? 0) - (b.at?.started ?? 0));
+    const watching = runs.find((r) => (r.spectators ?? []).includes(g.user.id)) ?? null;
+    const who = (r) => r.members.filter((m) => m.status !== MEMBER.EXITED).map((m) => `${g.users.get(m.userId)?.name ?? "?"} (${g.actors.get(m.actorId)?.name ?? "?"})`).join(", ");
+    if (watching) {
+      return `<section><h3>C. Mirando una partida</h3><p>Estás mirando la partida de <b>${esc(who(watching))}</b> en <b>${esc(this.#templateName(s, watching))}</b>.</p>
+        <div class="dg-buttons"><button type="button" data-action="unspectate"${this.pending ? " disabled" : ""}><i class="fa-solid fa-eye-slash"></i> Dejar de mirar</button></div></section>`;
+    }
+    const body = runs.length ? runs.map((r) => `<tr><td>${esc(who(r))}</td><td>${esc(this.#templateName(s, r))}</td><td>${esc(this.#diffName(r))}</td><td>${(r.spectators ?? []).length}</td>
+        <td><button type="button" data-action="spectate" data-run="${esc(r.id)}"${this.pending ? " disabled" : ""}><i class="fa-solid fa-eye"></i> Mirar</button></td></tr>`).join("")
+      : `<tr><td colspan="5" class="dg-empty">No hay mazmorras en juego.</td></tr>`;
+    return `<section><h3>C. Mirar una partida en juego</h3><p class="dg-hint">Como espectador ves lo que ve el grupo y sus tiradas; no puedes mover ni tirar, y no cuenta para nada.</p>
+      <table class="dg-table"><thead><tr><th>Jugadores</th><th>Mapa</th><th>Dificultad</th><th>Mirando</th><th></th></tr></thead><tbody>${body}</tbody></table></section>`;
   }
 
   #createHtml(s) {

@@ -2,6 +2,56 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.9] - 2026-12-11
+
+Backlog 1.1.9: cuatro logs del 10 y 11/12 (Darian, Yago, Xandor, Laker, dos mazmorras a la vez), peticiones y decisiones
+del usuario (10/12 11:01, 10/12 14:48, 11/12 10:44) y la ficha del *Guight*. La 1.1.9-beta.1 no llegó a publicarse: va
+incluida. Reglas puras en `rules/v119.mjs` (`tests/v119.test.mjs`, 18 pruebas); cliente y ejecutor en `combat/v119.mjs`.
+
+### Fixed
+- **Combate ajeno en la barra de los jugadores (13, GRAVE):** un combate sin escena abierto fuera de las mazmorras se
+  mostraba dentro; 30 de 33 turnos de PJ acababan por el plazo de 180 s. Ahora el módulo y los jugadores no pueden meter a
+  un PJ que está en una mazmorra en un combate que no es el de su instancia (`foreign-combatant-blocked`); un **GM humano
+  sí** puede añadir PJ a sus propios encuentros (solo se le avisa). Al empezar su turno, el jugador ve el combate de su
+  mazmorra (`combat-viewed`). El ejecutor avisa a los GM de un combate sin escena o con PJ de una mazmorra
+  (`foreign-combat`).
+- **GM de los otros módulos (11):** con varios GM conectados, Midi-QOL, DAE (socketlib) y dnd5e mandaban su trabajo de
+  GM al GM activo que elige Foundry, no a GM-Auto. Ahora `game.users.activeGM` y `User#isActiveGM` devuelven la cuenta
+  ejecutora cuando está conectada, en todos los navegadores (libWrapper si está activo). Ajuste *Tareas de GM de
+  Midi-QOL, DAE y dnd5e en la cuenta ejecutora* (activado). Registro: `gm-authority`, `gm-other-active`, `gm-delegate`;
+  aviso si Midi-QOL tiene otro *Preferred GM*. Consola: `poc.gmAuthority()`.
+- **Lanzamiento que no se aplica (1, GRAVE):** un conjuro de «una criatura» sin objetivo se abortaba tras gastar el uso y
+  la integridad revertía la devolución («usos recuperados a mano»). Ahora una devolución del uso por la propia actividad
+  en los 3 s siguientes no se revierte (`integrity-auto`), devuelve la acción o acción adicional (`use-refund`) y no
+  cuenta el lanzamiento. Los conjuros de salvación, curación o utilidad sobre una criatura piden un objetivo antes de
+  gastar nada (`no-target`).
+- **Ataque cancelado desde el aviso de cobertura (5, GRAVE):** la acción se devuelve en el momento (antes, a los 10 s y
+  sin aviso).
+- **Rechazar el modo alternativo (9):** la sala se cancela de verdad (`room-cancelled`).
+- **Notas perdidas (6):** `maneuver`, `ammo` y `blade-cantrip` vuelven a la tabla de notas (un comentario las tapaba).
+- **`pc-damage` (7):** sin la tirada de activación de las maniobras que no son ataques (*Feinting Attack*).
+- ***Hex* (10):** el registro de mover la marca lo dice bien y sale una vez.
+- ***Guight* (16):** los disparos justo después de moverse terminaban sin tirada. La IA espera a que acabe la animación
+  del movimiento (`midi-attack-settle`) y reintenta una vez un uso que termina en seguida sin tirada
+  (`midi-attack-retry`). *Drenaje de vida*: daño necrótico si la ficha no trae tipo, el máximo de PG del objetivo baja lo
+  mismo que el daño (efecto `lifeDrain`, `pc-max-hp-reduced`; vuelve al salir) y sustituye **uno** de los ataques del
+  multiataque, no el multiataque entero.
+
+### Added
+- **Armas arrojadizas (4, regla de casa del 10/12):** ventana antes de lanzar (*Lanzar* / *Cancelar*, que no gasta
+  nada); sin unidades no se lanza (`thrown-empty`). El arma lanzada se apunta (`pc-thrown`); al empezar su turno
+  siguiente se ofrece recogerla gastando la acción (`pc-thrown-pickup` / `pc-thrown-left`); el resto se devuelve al
+  terminar el combate o al salir (`pc-thrown-recovered`).
+- **Modo espectador (17, petición del 11/12):** en la ventana de crear mazmorra, *Mirar una partida en juego* lista las
+  partidas en curso. El espectador va a la escena de la instancia y ve con la visión de sus PJ, sin contar para nada.
+  Siempre permitido (sin opción del creador). Eventos `spectate` / `spectate-end`.
+- **Tiradas y mensajes por instancia (8):** las tiradas, tarjetas y avisos de una mazmorra solo los ven sus miembros,
+  sus espectadores y los GM (ajuste nuevo, activado). Lo que el jugador ya hizo privado no se toca.
+- **Foto de recursos al entrar (3):** evento `snapshot` con usos gastados y su periodo, espacios, dados de golpe y PG
+  temporales, para comprobar un descanso hecho fuera.
+- **Congelaciones del ejecutor (14):** `executor-stall` cuando el bucle de eventos llega ≥ 5 s tarde; `diag-health`
+  incluye el mayor retraso desde el informe anterior.
+
 ## [1.1.8] - 2026-12-10
 
 Backlog 1.1.8: errores vistos con la 1.1.7 (08/12), logs del 08 y 09/12, feedback de Xajmar y decisiones del usuario

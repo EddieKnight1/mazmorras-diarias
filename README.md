@@ -40,6 +40,11 @@ Las actualizaciones aparecen en Foundry como cualquier otro módulo.
    - Con Midi-QOL, deja **su pestaña visible** (o en una ventana propia sin minimizar). Con la pestaña en segundo plano,
      los ataques de Midi no terminan; el módulo los resuelve entonces con su plan B, sin reacciones de los jugadores
      (ajuste *Ataques de la IA con la pestaña del ejecutor oculta*).
+   - Desde la 1.1.9, con varios GM conectados, lo que Midi-QOL, DAE (socketlib) y dnd5e mandan «al GM» también lo hace
+     la cuenta ejecutora (ajuste *Tareas de GM de Midi-QOL, DAE y dnd5e en la cuenta ejecutora*, activado). Con
+     *Automático* o si la cuenta ejecutora no está conectada, elige Foundry. Si Midi-QOL tiene un *Preferred GM*, ponlo en
+     *none* o en la cuenta ejecutora (el módulo avisa). En la consola de un GM, `poc.gmAuthority()` dice quién es el GM
+     activo y por qué.
 2. **Macros.** En GM-Servidor: `await dg.installMacros()`.
    - Las de jugador (*Mazmorra: abrir*, *huir*, *mis acciones*, *correr*, *combate atascado*) las ven todos. La macro
      *daño directo* se retiró en la 1.1.7: se borra al volver a instalar las macros.
@@ -115,6 +120,15 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   - **cuerpo a cuerpo** si el objetivo está al alcance;
   - **lanzada** si está más lejos y el arma es arrojadiza;
   - **mano torpe** en el ataque extra de arma ligera.
+- **Armas arrojadizas (1.1.9, regla de casa):** antes de lanzar un arma (daga, jabalina…) sale una ventana que lo avisa;
+  si cancelas, no gastas nada (acércate y ataca cuerpo a cuerpo). El arma lanzada queda en el suelo: al empezar tu
+  turno siguiente se te pregunta si la recoges, y recogerla **gasta tu acción**. Si no, la recuperas al terminar el
+  combate (o al salir de la mazmorra). Sin unidades, no se puede lanzar.
+- **Mirar una partida (1.1.9):** en la ventana de **Mazmorra: abrir**, la sección *Mirar una partida en juego* lista las
+  partidas en curso; *Mirar* te lleva a su escena como espectador. Ves lo que ven sus PJ, pero no cuentas para el grupo,
+  la dificultad, la XP, el botín ni tu entrada del día. *Dejar de mirar* te devuelve. Siempre está permitido.
+- **Dados y mensajes (1.1.9):** las tiradas, tarjetas y avisos de una mazmorra solo los ven sus jugadores, sus
+  espectadores y los GM (ajuste *Tiradas y mensajes de una mazmorra solo para su partida*).
 - **FLEE** (en la ficha) o **Mazmorra: huir** sacan al PJ de la mazmorra. Gasta la partida y no da recompensas.
 - Al completar la mazmorra: XP, monedas (bolsa de la escena y loot de cada criatura derrotada, a partes iguales) y los
   objetos. En SOLO, el objeto es tuyo; en grupo, cada objeto se reparte con una votación **Necesidad / Codicia / Paso**
@@ -264,6 +278,23 @@ Lo que decide el modo alternativo (plan B) es que la **pestaña de GM-Auto esté
 I). Déjala en su propia ventana sin minimizar, o arranca Chrome con `--disable-backgrounding-occluded-windows
 --disable-background-timer-throttling --disable-renderer-backgrounding`, o usa un equipo dedicado.
 
+**GM-Auto en Docker con Chromium (1.1.9):** los parámetros `--disable-background-timer-throttling
+--disable-renderer-backgrounding --disable-backgrounding-occluded-windows` son los adecuados. Para comprobarlo:
+
+- `chrome://version` → *Línea de comandos*: aparecen los tres parámetros (y ninguno de SwiftShader, `--use-gl=swiftshader`
+  o `--disable-gpu`);
+- `chrome://gpu` → *WebGL* y *Rasterization*: «Hardware accelerated»; el *GL_RENDERER* es la GPU, no «SwiftShader»;
+- consola de la pestaña de Foundry: `document.visibilityState` → `"visible"`; `poc.gmAuthority()` → la cuenta ejecutora;
+- en el contenedor, `df -h /dev/shm` con al menos 1 GB (`shm_size` en el compose), salvo que la línea de comandos lleve
+  `--disable-dev-shm-usage` (la imagen de linuxserver lo pone): entonces Chromium usa `/tmp` y el tamaño no importa.
+
+Si el ejecutor se bloquea, el registro anota `executor-stall` (≥ 5 s) y `diag-health` el mayor retraso del bucle.
+
+**Combates fuera de las mazmorras (1.1.9):** un combate **sin escena** se ve en todas las escenas, también dentro de las
+mazmorras, y los jugadores pierden el botón de su turno. El ejecutor lo avisa a los GM (`foreign-combat`): vincúlalo a su
+escena o termínalo. El módulo no mete a un PJ que está en una mazmorra en otro combate; un GM humano sí puede añadirlo a
+sus encuentros (solo se le avisa).
+
 Chrome ralentiza las pestañas en segundo plano. El módulo ya no depende de sus temporizadores, pero va mejor si la
 ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si en `chrome://flags` se desactiva
 *Throttle Javascript timers in background* y, en *Rendimiento*, se excluye el servidor de Foundry del ahorro de memoria.
@@ -271,6 +302,9 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
 ## Ajustes principales
 
 *Configurar ajustes → Mazmorras diarias*:
+
+- **Nuevo en la 1.1.9:** *Tareas de GM de Midi-QOL, DAE y dnd5e en la cuenta ejecutora* (activado) y *Tiradas y
+  mensajes de una mazmorra solo para su partida* (activado).
 
 - **Nuevo en la 1.1.8:** *Hex y Marca del cazador terminan con el combate* se retira (reglas 2024). En *Backends LLM*,
   cada servidor atiende una petición a la vez (cola); uno que falla dos calentamientos seguidos queda en pausa hasta que

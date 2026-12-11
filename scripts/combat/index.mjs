@@ -25,6 +25,8 @@ import * as V115 from "../rules/v115.mjs"; // v1.1.5
 import * as P116 from "../rules/v116.mjs"; // v1.1.6
 import { registerLateMidiGuard } from "./v117.mjs"; // v1.1.7 (#5)
 import * as V117 from "../rules/v117.mjs"; // v1.1.7
+import * as V119 from "../rules/v119.mjs"; // v1.1.9
+import * as Refunds from "./refunds.mjs"; // v1.1.9 (#1)
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -572,7 +574,11 @@ export function initCombat(ctx) {
       const KINDS = { "use-blocked": "pc-use-blocked", "cover-error": "pc-cover-error", grant: "pc-grant", savage: "pc-on-hit", heal: "pc-heal",
         "deflect-skip": "pc-reaction", "mark-choice": "pc-mark-choice", "relaunch-error": "pc-relaunch-error",
         economy: "pc-economy", "pc-cast": "pc-cast", "heal-retarget": "pc-heal-retarget", "damage-ignored": "pc-damage-ignored", "mark-move-denied": "mark-move-denied",
-        "use-cancelled": "pc-use-cancelled", "midi-late": "midi-late-workflow", // v1.1.7 (#5) ammo: "pc-ammo", maneuver: "pc-maneuver-use", "blade-cantrip": "pc-blade-cantrip", // v1.1.4
+        "use-cancelled": "pc-use-cancelled", "midi-late": "midi-late-workflow", // v1.1.7 (#5)
+        // v1.1.9 (#6): estos tres estaban detrás del comentario anterior y salían como `pc-note-unknown` desde la 1.1.7.
+        ammo: "pc-ammo", maneuver: "pc-maneuver-use", "blade-cantrip": "pc-blade-cantrip", // v1.1.4
+        "use-refund": "pc-use-refund", "no-target": "pc-use-blocked", "thrown-confirm": "pc-thrown-confirm", "thrown-empty": "pc-thrown-empty", // v1.1.9 (#1, #4)
+        "combat-viewed": "combat-viewed-mismatch", "foreign-combatant": "foreign-combatant-blocked", // v1.1.9 (#13)
         "economy-denied": "pc-economy-denied", "economy-revert": "pc-economy-revert", "economy-reapply": "pc-economy-reapply", // v1.1.5 (#2)
         "stealth-denied": "stealth-reroll-denied", "stealth-roll": "pc-stealth-attempt", stand: "pc-stand", "stand-declined": "pc-stand-declined", "stand-denied": "pc-stand-denied", // v1.1.5 (#1, #5)
         "roll-dialog": "pc-roll-dialog", "attack-mode-reset": "pc-attack-mode-reset", "sneak-check": "pc-sneak-check" }; // v1.1.6 (#18, #7)
@@ -613,6 +619,7 @@ export function initCombat(ctx) {
         flags: { dae: { specialDuration: ["isAttacked", "turnEndSource"] }, [MOD]: { cover: ac } } }]);
       return { ok: true, by: "módulo" };
     }
+    if (String(data.op ?? "").startsWith("v119-")) return (await ctx.v119?.()?.handle?.(user, data)) ?? { ok: false }; // v1.1.9 (#4)
     if (data.op === "cover-clear") {
       // v1.1.6 (#5): quitar la cobertura que puso un ataque que no llegó a tirarse.
       const t = await fromUuid(data.targetUuid).catch(() => null);
@@ -754,7 +761,9 @@ export function initCombat(ctx) {
           bypass.delete(`c:${activity.uuid}`);
           bypass.delete(activity.uuid);
           if (!r.ok) {
-            ui.notifications.warn(`${item?.name ?? "Ataque"}: no se pudo lanzar el ataque tras la cobertura (${r.error}). No se gasta tu acción.`);
+            // v1.1.9 (#5): la acción se devuelve ya (antes, a los 10 s: el segundo intento se bloqueaba).
+            const back = await ctx.v115?.()?.revertNow?.(activity.uuid, "el ataque no se hizo (ventana de cobertura)").catch(() => false);
+            ui.notifications.warn(`${item?.name ?? "Ataque"}: no se llegó a hacer el ataque (${r.error}). No se gasta tu acción${back ? ": puedes volver a atacar" : ""}.`);
             // v1.1.6 (#5): sin ataque no hay cobertura que caduque con él: se quita el efecto que se puso para este ataque.
             if (bonus?.by === "módulo") netOf()?.request?.("dg.combat", { op: "cover-clear", targetUuid: worst.t.uuid }, 10000).catch(() => {});
             pending.delete(activity.uuid);
@@ -796,6 +805,18 @@ export function initCombat(ctx) {
         return false;
       }
       bypass.delete(`i:${activity.uuid}`);
+      // v1.1.9 (#1): conjuro o rasgo de «una criatura» sin objetivo marcado. Midi gasta el uso y después aborta (log del
+      // 10/12 09:45:16: Shield of Faith de Darian). Se para antes de gastar nada.
+      {
+        const tk = tokenOfActor(actor);
+        const rg = activity.range ?? {};
+        if (inDungeon(tk?.parent) && V119.needsTarget({ affectsType: activity.target?.affects?.type ?? "", count: activity.target?.affects?.count ?? null,
+          rangeUnits: rg.units ?? item?.system?.range?.units ?? "", template: activity.target?.template?.type ?? "", targets: game.user?.targets?.size ?? 0, activityType: activity.type })) {
+          clientNote("no-target", { pc: actor.name, item: item?.name ?? null, activity: activity?.name ?? activity?.type, why: "sin objetivo marcado", mode });
+          ui.notifications.warn(`${item?.name ?? "Acción"}: marca antes a quién va dirigido (si es para ti, márcate a ti mismo). No se ha gastado nada.`);
+          return false;
+        }
+      }
       // v1.1.0 (punto 13): alcance, objetivo aliado y número de objetivos (mismo ajuste que la economía).
       const vc = useCheck(activity, item, actor);
       if (vc && !vc.ok) {
@@ -892,6 +913,12 @@ export function initCombat(ctx) {
     const c = game.combats.get(p.combatId);
     const cbt = c?.combatants.get(p.combatantId);
     if (!cbt) return;
+    // v1.1.9 (#1): el sistema ya devolvió el uso (lanzamiento abortado): no se cobra el hueco.
+    if (Refunds.refundedRecently(itemOf(activity)?.id)) {
+      clientNote("economy-revert", { pc: cbt.name, item: itemOf(activity)?.name ?? null, done: true, why: "el uso no se aplicó (el sistema lo devolvió): no se cobra", waitedMs: 0 });
+      ui.notifications.info(`${itemOf(activity)?.name ?? "La acción"}: no se aplicó, así que no se gasta ni el uso ni la acción. Puedes intentarlo de nuevo.`);
+      return;
+    }
     // v1.0.0: una actividad de Correr (Dash, p. ej. en Acción astuta) duplica el movimiento del turno.
     // v1.0.2: también "esprintar"/"sprint".
     if (P.isDashUse({ name: activity?.name, itemName: itemOf(activity)?.name, identifier: activity?.identifier })) p.next = { ...p.next, dash: (p.next.dash || 0) + 1 };
@@ -912,6 +939,7 @@ export function initCombat(ctx) {
     const prevEco = foundry.utils.deepClone(cbt.getFlag(MOD, "economy") ?? null);
     try { await cbt.setFlag(MOD, "economy", p.next); } catch (err) { console.warn(`${MOD} | economía: no se pudo anotar`, err); }
     const item = itemOf(activity);
+    Refunds.rememberCommit(item?.id, { combatId: c.id, cbtId: cbt.id, previous: prevEco, committed: p.next, pc: cbt.name, item: item?.name ?? null }); // v1.1.9 (#1)
     if (activity?.type === "attack") ctx.v115?.()?.watchAttackRoll({ activity, combat: c, cbt, previous: prevEco, committed: p.next, item: item?.name ?? null, startedAt: p.at ?? null });
     // v1.1.4 (#13): cada uso deja en el log el hueco gastado (acción, ataque n/N, adicional, reacción, concesión).
     { const n = p.next ?? {}; clientNote("economy", { pc: cbt.name, item: item?.name ?? null, activity: activity?.name ?? activity?.type ?? null, slot: p.kind ?? null, note: p.note ?? null, override: p.override ?? null,
@@ -923,6 +951,20 @@ export function initCombat(ctx) {
     if (c.combatant?.id === cbt.id && n.actions >= 1 + (n.extraActions || 0) && !n.attackAction && n.bonus >= 1) {
       ui.notifications.info("Has usado tu acción y tu acción adicional. Cuando termines de moverte, pasa el turno.");
     }
+  }
+
+  /** v1.1.9 (#1): devuelve el hueco de la economía de un uso que el sistema devolvió (si nada cambió desde el cobro). */
+  async function refundEconomy(item) {
+    const cm = Refunds.takeCommit(item?.id);
+    if (!cm) return;
+    const cbt = game.combats.get(cm.combatId)?.combatants?.get?.(cm.cbtId);
+    if (!cbt) return;
+    const cur = cbt.getFlag(MOD, "economy") ?? null;
+    if (JSON.stringify(cur) !== JSON.stringify(cm.committed)) { clientNote("economy-revert", { pc: cm.pc, item: cm.item, done: false, why: "uso devuelto, pero la economía cambió después: no se toca" }); return; }
+    await cbt.unsetFlag(MOD, "economy");
+    if (cm.previous) await cbt.setFlag(MOD, "economy", cm.previous);
+    clientNote("economy-revert", { pc: cm.pc, item: cm.item, done: true, why: "el uso no se aplicó (el sistema lo devolvió)", waitedMs: 0 });
+    ui.notifications.info(`${cm.item ?? "La acción"}: no se aplicó, así que no se gasta ni el uso ni la acción. Puedes intentarlo de nuevo.`);
   }
 
   /** Memoria del cliente: último ataque de mis PJ a cada objetivo (para el crítico del daño extra). */
@@ -1383,7 +1425,10 @@ export function initCombat(ctx) {
     // impedían el ataque, dejando el efecto y la acción gastada).
     Hooks.on("dnd5e.preUseActivity", (activity) => onPreUseAmmo(activity));
     Hooks.on("dnd5e.preUseActivity", (activity, usage) => onPreUse(activity, usage)); // v1.1.2 (punto 4): usage para no consumir
+    Hooks.on("dnd5e.preUseActivity", (activity) => ctx.v119?.()?.onPreUseThrown?.(activity)); // v1.1.9 (#4): aviso antes de lanzar un arma
     Hooks.on("dnd5e.preUseActivity", (activity) => onPreUseCover(activity)); // v1.1.1 (punto 7)
+    // v1.1.9 (#1): el sistema devuelve el uso después de que la economía lo cobrara → se devuelve también el hueco.
+    Hooks.on(`${MOD}.useRefund`, (item) => { refundEconomy(item).catch(() => {}); });
     // v1.1.3 (#6): el modo se decide DESPUÉS de la economía (onPreUse crea `pending` con lightExtra: ataque extra de arma
     // Ligera / Nick → "offhand"); antes se decidía antes y el ataque de Nick se preparaba como principal.
     Hooks.on("dnd5e.preUseActivity", (activity, usage) => onPreUseMode(activity, usage));

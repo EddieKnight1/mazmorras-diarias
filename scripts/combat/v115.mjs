@@ -173,6 +173,30 @@ export function initV115(ctx) {
     setTimeout(() => { if (watching.get(uuid) === w) watching.delete(uuid); }, 120000);
   }
 
+  /**
+   * v1.1.9 (#5): devolver la acción YA (no a los 10 s) cuando el módulo sabe que el ataque no se hizo (relanzamiento
+   * desde la ventana de cobertura que no se completa). Log del 10/12 10:22:18–29: Darian perdió el ataque de Action Surge
+   * porque el segundo intento llegó antes de la devolución.
+   * @param {string} uuid  actividad
+   * @param {string} why   motivo para el registro
+   * @returns {Promise<boolean>} true si se devolvió
+   */
+  async function revertNow(uuid, why) {
+    const w = watching.get(uuid);
+    if (!w || w.reverted) return false;
+    if (w.timer) { clearTimeout(w.timer); w.timer = null; }
+    const cbt = cbtOf(w);
+    if (!cbt) { watching.delete(uuid); return false; }
+    if (!w.rolled && V116.rolledSinceUse({ startedAt: w.since, rolls: rollsOf(w.activity) })) w.rolled = true;
+    const dec = V115.economyRollDecision({ phase: "timeout", rolled: w.rolled, current: cbt.getFlag(MOD, "economy") ?? null, committed: w.committed });
+    if (dec.action !== "revert") { watching.delete(uuid); return false; }
+    try { await setEconomy(cbt, w.previous); } catch (err) { console.warn(`${MOD} | economía: no se pudo devolver`, err); return false; }
+    w.reverted = true;
+    note("economy-revert", { pc: w.pc, item: w.item, done: true, why, waitedMs: Date.now() - w.at, actions: w.previous?.actions ?? 0, attacks: w.previous?.attacks ?? 0 });
+    setTimeout(() => { if (watching.get(uuid) === w) watching.delete(uuid); }, 120000);
+    return true;
+  }
+
   async function onAttackRolled(activity) {
     noteRoll(activity); // v1.1.6 (#15)
     const uuid = activity?.uuid;
@@ -364,5 +388,5 @@ export function initV115(ctx) {
     });
   }
 
-  return { clientInit, executorHooks, watchAttackRoll, standUp: standUpMacro, recordStealthAttempt, resetStealth, advWhy, combatStateOf };
+  return { clientInit, executorHooks, watchAttackRoll, revertNow, standUp: standUpMacro, recordStealthAttempt, resetStealth, advWhy, combatStateOf };
 }

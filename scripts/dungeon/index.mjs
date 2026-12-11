@@ -160,6 +160,21 @@ export function initDungeon(baseCore) {
           if (canvas?.scene?.id === sc.id) reportArrival(sc, why);
           else viewInstance(sc, why);
         }
+        // v1.1.9 (#17): espectador. Al cargar, de vuelta a la partida que mira; si la partida termina (o deja de mirar) y
+        // sigue en una instancia que no es suya, a la escena activa.
+        if (!game.user.isGM) {
+          const spec = Object.values(s.runs).find((r) => r.sceneId && (r.spectators ?? []).includes(game.user.id));
+          const here = canvas?.scene ?? null;
+          if (spec) {
+            const sc = game.scenes.get(spec.sceneId);
+            if (sc && here?.id !== sc.id && why === "arranque") viewInstance(sc, "espectador");
+          } else if (!here || here.getFlag(MOD, "instance")) {
+            const runId = here?.getFlag(MOD, "instance") ?? null;
+            const mine = runId && s.runs[runId]?.members?.some((m) => m.userId === game.user.id && m.status !== MEMBER.EXITED);
+            const back = game.scenes.active;
+            if (!mine && back && back.id !== here?.id && !back.getFlag(MOD, "instance")) Promise.resolve(back.view()).catch(() => {});
+          }
+        }
       } catch (err) {
         console.error(`${MOD} | clientSync`, err);
       }

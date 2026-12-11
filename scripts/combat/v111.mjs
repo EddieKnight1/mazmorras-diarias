@@ -135,6 +135,7 @@ export function initV111(ctx) {
   /* ======================= Ejecutor: efectos creados ======================= */
   const starts = new Map(); // effect.uuid → { round, turnTokenId }
   const markMoves = new Map(); // actorId → at (mover la marca: punto 29)
+  const markMovedLogged = new Set(); // v1.1.9 (#10): un `mark-moved` por movimiento
   const choices = new Map(); // `${actorId}|${root}` → etiqueta elegida (punto 15)
   const groupTimers = new Map();
 
@@ -164,7 +165,9 @@ export function initV111(ctx) {
         const ids = list(t.actor.effects).filter((e) => e.origin === effect.origin).map((e) => e.id);
         if (ids.length) { await t.actor.deleteEmbeddedDocuments("ActiveEffect", ids, { [MOD]: { v111: true } }).catch(() => {}); removed.push(`${t.name} (${ids.length})`); }
       }
-      if (removed.length) await ctx.addEvent({ type: "mark-moved", by: src.actor.name, to: actor.name, from: removed });
+      // v1.1.9 (#10): un registro por movimiento (antes, uno por cada efecto «Maleficio: …» del nuevo objetivo).
+      const mk = `${src.actor.id}|${actor.id}|${markMoves.get(src.actor.id)}`;
+      if (removed.length && !markMovedLogged.has(mk)) { markMovedLogged.add(mk); await ctx.addEvent({ type: "mark-moved", by: src.actor.name, to: actor.name, from: removed }); }
     }
     // 15: efectos alternativos del mismo origen (Hex): se agrupan y se elige uno.
     // v1.1.4 (#2): "Maleficio: Fuerza" (sin espacio antes de los dos puntos) también es una opción.
@@ -399,6 +402,8 @@ export function initV111(ctx) {
       const isNpc = !!src.actor && src.actor.type !== "character";
       const key = `${src.actor?.id ?? origin}|${g.root}|${conc?.id ?? "sin-concentracion"}`;
       const dec = V112.markChoiceDecision({ consumesSlot: !conc || !choices.has(key), remembered: choices.get(key) ?? null });
+      // v1.1.9 (#10): al MOVER la marca (Maldecir a una criatura nueva) el motivo lo dice; antes salía «lanzamiento (gasta espacio)».
+      if (src.actor && markMoves.has(src.actor.id) && Date.now() - markMoves.get(src.actor.id) < 15000) dec.why = dec.ask ? "mover la marca (sin elección guardada)" : dec.why;
       let pick = dec.ask ? null : dec.use;
       let how = pick ? "recordada (mismo lanzamiento)" : null;
       if (!pick && g.options.length === 1) { pick = g.options[0].label; how = "única opción"; }
@@ -593,6 +598,9 @@ export function initV111(ctx) {
           return;
         }
         if (!c.targets.length) return;
+        // v1.1.9 (#7): la tirada de daño de la activación de una maniobra (Feinting Attack con Midi) no se aplica: el dado lo
+        // tira y lo suma el módulo al acertar (pc-maneuver). No va al desglose de daño.
+        if (data?.subject?.type !== "attack" && V114.maneuverRuleOf({ identifier: c.item?.system?.identifier ?? "", name: c.item?.name ?? "", originalName: c.item?.flags?.babele?.originalName ?? "" })) return;
         if (parts.length) send({ kind: "damage", actorUuid: c.actor.uuid, tokenUuid: c.tok?.uuid, item: c.item?.name, targets: c.targets, parts, execId: execOf(rolls, data?.subject, "damage") });
         scheduleTemplateCleanup(data?.subject);
       } catch (err) { /* nada */ }

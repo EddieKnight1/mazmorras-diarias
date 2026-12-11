@@ -47,7 +47,10 @@ export const CODES = {
   spoof: "Petición rechazada: el remitente no coincide.",
   internal: "Error interno de GM-Servidor (queda en el registro).",
   // v1.1.6 (#14)
-  "client-version": "Tu navegador tiene otra versión del módulo que el servidor: recarga la página (Ctrl+F5)."
+  "client-version": "Tu navegador tiene otra versión del módulo que el servidor: recarga la página (Ctrl+F5).",
+  // v1.1.9 (#17): espectadores
+  "not-running": "Esa mazmorra ya no está en juego.",
+  "spectate-member": "Estás dentro de una sala o mazmorra: no puedes mirar otra a la vez."
 };
 
 export class DgError extends Error {

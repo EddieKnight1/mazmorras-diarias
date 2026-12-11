@@ -251,7 +251,7 @@ export const LOG_CATEGORIES = ["partida", "combate", "ia", "pj", "efectos", "int
 export const LOG_ALWAYS = new Set(["integridad", "errores"]);
 
 const DEBUG_TYPES = new Set(["eval", "token-update", "combat-skip", "dg-request", "ai-path-debug", "status-dedup", "pc-roll-dialog", "dg-trace", "scope-skip"]);
-const WARN_RE = /^(integrity|midi-skip|dg-alt-mode|zone-unsupported|ai-stuck|log-trimmed|dg-rewards-mismatch|client-version-mismatch|ai-turn-watchdog|art-missing|pc-economy-denied|pc-rest-denied|llm-backend-down|ai-llm-fallback|midi-late-workflow)/;
+const WARN_RE = /^(integrity|midi-skip|dg-alt-mode|zone-unsupported|ai-stuck|log-trimmed|dg-rewards-mismatch|client-version-mismatch|ai-turn-watchdog|art-missing|pc-economy-denied|pc-rest-denied|llm-backend-down|ai-llm-fallback|midi-late-workflow|executor-stall|foreign-comba|midi-attack-retry|room-cancelled)/; // v1.1.9: los cuatro últimos
 
 /**
  * Nivel y categoría de un tipo de evento. Petición del usuario (08/12 18:48): sección de registro con un desplegable de
