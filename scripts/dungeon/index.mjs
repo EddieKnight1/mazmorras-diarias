@@ -163,6 +163,7 @@ export function initDungeon(baseCore) {
         // v1.1.9 (#17): espectador. Al cargar, de vuelta a la partida que mira; si la partida termina (o deja de mirar) y
         // sigue en una instancia que no es suya, a la escena activa.
         if (!game.user.isGM) {
+          core.refreshSpectator?.(why); // v1.1.10 (#1): la visión del espectador sigue al estado, no solo a canvasReady
           const spec = Object.values(s.runs).find((r) => r.sceneId && (r.spectators ?? []).includes(game.user.id));
           const here = canvas?.scene ?? null;
           if (spec) {
@@ -182,6 +183,8 @@ export function initDungeon(baseCore) {
     setTimeout(() => clientSync("arranque"), 1000);
     net.on("dg.notice", (msg) => ui.notifications?.[msg.level === "warn" ? "warn" : msg.level === "error" ? "error" : "info"](msg.text, { permanent: msg.level !== "info" }));
     net.on("dg.open-ui", () => DungeonSelectApp.open());
+    // v1.1.10 (#1): el ejecutor ha copiado la niebla del creador de la sala al espectador.
+    net.on("dg.fog-reload", (msg) => { try { if (canvas?.scene?.id === msg.sceneId) Promise.resolve(canvas.fog?.load?.()).catch(() => {}); } catch (err) { /* sin lienzo */ } });
     // v1.1.0 (punto 19): ventana del reparto del botín.
     lootClient = initLootVoteClient(net, MOD);
 

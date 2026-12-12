@@ -337,7 +337,13 @@ export class Executor {
       case "dg.cancel": return this.reqCancel(userId, data);
       case "dg.start": return this.reqStart(userId, data);
       case "dg.arrived": return this.reqArrived(userId, { ...(data ?? {}), clientVersion: v ?? null });
-      case "dg.trace": return { ok: true }; // v0.6.1.1: traza del cliente (ya queda en dg-request)
+      case "dg.trace": {
+        // v0.6.1.1: traza del cliente (ya queda en dg-request, nivel debug). v1.1.10 (#1): las del espectador, también como
+        // evento propio (`dg-spectate-view`, `dg-spectate-vision-empty`) para verlas con el nivel *info*.
+        const step = String(data?.step ?? "");
+        if (/^spectate-/.test(step)) this.event({ ...Object.fromEntries(Object.entries(data ?? {}).filter(([k]) => k !== "step").slice(0, 10)), type: step, user: this.userName(userId) });
+        return { ok: true };
+      }
       case "dg.flee": return this.reqFlee(userId, data);
       case "dg.kick": return this.reqKick(userId, data);
       case "dg.mailbox": return this.reqMailbox(userId);
@@ -361,6 +367,14 @@ export class Executor {
    * Estado: run.spectators = [userId]. Un usuario solo mira una partida a la vez.
    */
   async reqSpectate(userId, { runId } = {}) {
+    // v1.1.10 (#1, decisión del usuario 12/12 07:16): un GM (también la cuenta ejecutora) no se apunta como espectador ni
+    // se avisa a los jugadores: su navegador abre la escena (ya lo ve todo).
+    if (this.g.users.get(userId)?.isGM) {
+      const run = this.store.get().runs[runId];
+      if (!run || !run.sceneId || !(run.phase === PHASE.STARTING || run.phase === PHASE.RUNNING)) throw new DgError("not-running");
+      this.event({ type: "spectate-gm", run: runId, user: this.userName(userId), executor: userId === this.g.user.id });
+      return { runId, sceneId: run.sceneId, gm: true };
+    }
     let run0 = null;
     await this.store.mutate((s) => {
       if (membershipOf(s, userId)) throw new DgError("spectate-member");
@@ -373,6 +387,8 @@ export class Executor {
     this.event({ type: "spectate", run: runId, user: this.userName(userId), spectators: (run0.spectators ?? []).map((id) => this.userName(id)) });
     this.notice(run0.members.map((m) => m.userId), `${this.userName(userId)} está mirando la partida (espectador).`, "info");
     this.net.push("dg.view", { userIds: [userId], sceneId: run0.sceneId });
+    // v1.1.10 (#1, decisión 1): la niebla explorada del grupo (la del creador de la sala) también para el espectador.
+    this.core.spectatorFog?.copy(run0, userId, "empieza a mirar").catch?.(() => {});
     return { runId, sceneId: run0.sceneId };
   }
 
@@ -600,6 +616,8 @@ export class Executor {
       const hp = am && this.core.pcHpSnapshot ? this.core.pcHpSnapshot([this.g.actors.get(am.actorId)])[0] ?? null : null;
       // v1.1.7 (#19): con la versión del módulo en el navegador del jugador.
       this.event({ type: "arrived", run: runId, user: this.userName(userId), hp, clientVersion, executorVersion: this.core.CODE_VERSION ?? this.core.VERSION ?? null });
+      // v1.1.10 (#19): datos mal importados de la ficha (aviso a los GM; no bloquea).
+      if (am) this.core.sheetCheck?.(this.g.actors.get(am.actorId), { run: runId })?.catch?.(() => {});
       // v1.1.0 (punto 23, log del 30/11: Pulga entró con velocidad 0 por un efecto de su ficha): aviso al llegar.
       try {
         const warn = am ? this.core.arrivalWarning?.(this.g.actors.get(am.actorId)) : null;
@@ -624,7 +642,15 @@ export class Executor {
     const chk = this.fleeCheck(run, m);
     if (!chk.ok) {
       this.event({ type: "flee-denied", run: run.id, user: this.userName(userId), actor: chk.actor, code: chk.code, why: chk.why, combat: chk.combat, source });
-      throw new DgError(chk.code, `${CODES[chk.code]} (${chk.why})`);
+      // v1.1.10 (#2, log del 11/12: 9 huidas denegadas en 31 min con el combate parado en el turno del Pirata E): si el turno
+      // actual es de un PNJ parado, se desatasca ya; en cualquier caso, el aviso dice cómo desatascarlo.
+      let extra = "";
+      if (chk.code === "flee-not-turn") {
+        const fixed = this.core.checkStalls?.("huida denegada") ?? [];
+        extra = fixed.length ? ` El combate estaba parado: se ha pasado el turno de ${fixed.map((f) => f.npc).join(", ")}.`
+          : " Si el combate no avanza, usa la macro «Mazmorra: combate atascado».";
+      }
+      throw new DgError(chk.code, `${CODES[chk.code]} (${chk.why})${extra}`);
     }
     let queued = false;
     await this.store.mutate((d) => {

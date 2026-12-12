@@ -2,6 +2,50 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.10] - 2026-12-12
+
+Backlog 1.1.10: logs del 11/12 (seis partidas: Ruvana, Aren, Xandor, Darian, Gumersindo, Laker), el modo espectador que
+no funcionaba y decisiones del usuario (12/12 07:16: espectador sin fichas, GM sin apuntar, objetos a mano revertidos,
+reglas 2024 siempre). Reglas puras en `rules/v1110.mjs` (`tests/v1110.test.mjs`); monje y revisión de ficha en
+`combat/v1110.mjs`; niebla del espectador en `dungeon/spectator.mjs`; integración en `tests/v1110-integration.test.mjs`;
+regresión de la 1.1.7–1.1.9 en `tests/v117-119.test.mjs` (las pruebas de esas versiones nunca llegaron al repositorio).
+
+### Fixed
+- **Modo espectador (1, GRAVE):** `dg.spectate` y `dg.unspectate` no estaban en la lista de peticiones del socket: el
+  ejecutor ignoraba el *Mirar* de los jugadores. Un GM ya no se apunta como espectador (se le abre la escena; aviso en la
+  cuenta ejecutora). Visión: también `_isFogExplorationSource` (Foundry 14) y reinicio de la visión cuando cambia el
+  estado; niebla copiada del creador de la sala (`spectate-fog`); trazas `dg-spectate-view` / `dg-spectate-vision-empty`.
+- **Combate colgado (2, GRAVE):** `passTurnIf` dejaba la clave del turno bloqueada para siempre; si el combate volvía al
+  mismo turno de un PNJ, nadie podía pasarlo (31 min el 11/12). Ahora se libera, y un vigilante pasa (o juega) cada 20 s
+  el turno de un PNJ parado (`combat-stall-fixed`), también al denegar una huida. `combat-turn-change` registra los
+  cambios de turno ajenos o hacia atrás.
+- **Congelación del ejecutor por las huidas (3, GRAVE):** la búsqueda de casilla de huida (14–57 s el 11/12) va acotada a
+  la velocidad, por orden, cediendo el hilo y con presupuesto de 300 ms; antes de mover se comprueba que sigue siendo su
+  turno (`ai-flee-aborted`).
+- **Derribado al levantarse (4, GRAVE):** el efecto estándar del estado (con los cambios de desventaja de Midi/DAE) se
+  borra en vez de desnudarse; `pc-unconscious` dice si quedó algo (`proneLeft`).
+- **Jabalinas duplicadas (5):** la devolución al terminar el combate se hacía dos veces; ahora en fila e idempotente. El
+  relanzamiento desde la ventana de cobertura ya no vuelve a pedir confirmar el lanzamiento. Botón *Atacar cuerpo a
+  cuerpo* en el aviso de arma arrojadiza si el objetivo está al alcance.
+- **Uncanny Metabolism (6):** la recuperación de *Focus Point* por otra actividad ya no se revierte (`integrity-auto
+  why: "recuperación por …"`). Regla 2024: se ofrece al tirar la iniciativa (`pc-feature-offer`); en otro momento, no.
+- **Ataque sin tirada (8):** se devuelve la acción aunque el PJ se haya movido (se conserva el movimiento) y, si era un
+  conjuro, el espacio (se vuelve a gastar si la tirada llega tarde).
+- **Ataque de oportunidad con cobertura (9):** no abre la ventana de cobertura: la cobertura se aplica sola (total = sin
+  ataque). Antes el resultado salía vacío al momento y el ataque llegaba en el turno siguiente.
+- **Errores y ruido:** restauración tolerante a efectos ya borrados (10); la IA no ataca con el combate cerrándose (13);
+  `zone-unsupported` y `pc-mastery-skip` solo dentro de una mazmorra (17).
+- **Registro (11):** tres reintentos antes del modo antiguo y vuelta a archivos cada 10 min (`log-retry`, `log-restored`).
+
+### Added
+- **Objetos y cantidades a mano (14):** se revierten dentro de la mazmorra (`integrity-reverted`).
+- **Pociones (15):** acción adicional (2024) aunque la ficha diga reacción.
+- **Open Hand Technique (16):** solo tras un golpe de *Flurry of Blows* en tu turno (`pc-feature-denied`).
+- **Revisión de la ficha al entrar (19):** `dg-sheet-warnings` y susurro a los GM.
+- **IA atascada (pendiente de la 1.1.8 #1):** dos turnos sin poder acercarse → se reúne con el compañero más cercano
+  (`ai-approach-ally`).
+- **Registro:** `gm-delegate` con las claves cambiadas (12).
+
 ## [1.1.9] - 2026-12-11
 
 Backlog 1.1.9: cuatro logs del 10 y 11/12 (Darian, Yago, Xandor, Laker, dos mazmorras a la vez), peticiones y decisiones

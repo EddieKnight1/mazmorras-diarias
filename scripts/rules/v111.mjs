@@ -31,8 +31,11 @@ export function dedupDecision({ newStatuses = [], hasChanges = false, existing =
 }
 
 /**
- * Plan para quitar un estado entero: effects = [{ id, statuses, changes }]. Los efectos que solo aportan el estado se
- * borran; a los que traen más cosas (cambios u otros estados) se les quita solo ese estado.
+ * Plan para quitar un estado entero: effects = [{ id, statuses, changes, standard? }]. Los efectos que solo aportan el
+ * estado se borran; a los que traen más cosas (cambios u otros estados) se les quita solo ese estado.
+ * v1.1.10 (#4, log del 12/12 23:09–23:17): el efecto estándar del estado («Derribado» de `toggleStatusEffect`, con los
+ * cambios de desventaja que le pone Midi/DAE) se borra siempre (`standard: true`); antes se desnudaba y la desventaja
+ * seguía (6 de 7 ataques de Ruvana con desventaja tras levantarse).
  */
 export function statusRemovalPlan(effects = [], status) {
   const out = [];
@@ -41,7 +44,8 @@ export function statusRemovalPlan(effects = [], status) {
     if (!st.includes(status)) continue;
     const rest = st.filter((s) => s !== status);
     const changes = asArray(e.changes).length;
-    if (!changes && !rest.length) out.push({ id: e.id, action: "delete" });
+    if (e.standard && !rest.length) out.push({ id: e.id, action: "delete" });
+    else if (!changes && !rest.length) out.push({ id: e.id, action: "delete" });
     else out.push({ id: e.id, action: "strip", statuses: rest });
   }
   return out;

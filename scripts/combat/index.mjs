@@ -13,6 +13,7 @@
 // ctx: funciones internas de main.mjs (visión, estados, daño, chat, registro, rejilla…).
 
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
+import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#15)
 import * as P from "./pure.mjs";
 import { midiStatus, useMidi, midiConfig, npcAttackMidi, registerMidiClientHooks, registerAiRollGuard, aiRollOf, beginAiRoll, endAiRoll } from "./midi.mjs";
 import RIDERS from "../rules/rider-rules.js";
@@ -581,7 +582,8 @@ export function initCombat(ctx) {
         "combat-viewed": "combat-viewed-mismatch", "foreign-combatant": "foreign-combatant-blocked", // v1.1.9 (#13)
         "economy-denied": "pc-economy-denied", "economy-revert": "pc-economy-revert", "economy-reapply": "pc-economy-reapply", // v1.1.5 (#2)
         "stealth-denied": "stealth-reroll-denied", "stealth-roll": "pc-stealth-attempt", stand: "pc-stand", "stand-declined": "pc-stand-declined", "stand-denied": "pc-stand-denied", // v1.1.5 (#1, #5)
-        "roll-dialog": "pc-roll-dialog", "attack-mode-reset": "pc-attack-mode-reset", "sneak-check": "pc-sneak-check" }; // v1.1.6 (#18, #7)
+        "roll-dialog": "pc-roll-dialog", "attack-mode-reset": "pc-attack-mode-reset", "sneak-check": "pc-sneak-check", // v1.1.6 (#18, #7)
+        "feature-denied": "pc-feature-denied" }; // v1.1.10 (#6, #16)
       // v1.1.6 (#3): una nota desconocida se registra (antes se descartaba sin rastro).
       const type = KINDS[data.kind] ?? "pc-note-unknown";
       const clean = {};
@@ -631,7 +633,8 @@ export function initCombat(ctx) {
     }
     if (data.op === "mastery-skip") {
       const actor = await fromUuid(data.actorUuid).catch(() => null);
-      if (actor?.testUserPermission?.(user, "OWNER")) await noteMasterySkip(actor, String(data.item ?? "?"), String(data.why ?? "").slice(0, 200));
+      // v1.1.10 (#17): fuera de una mazmorra no se registra (log del 11/12 22:15).
+      if (actor?.testUserPermission?.(user, "OWNER") && dungeonSceneOfActor(actor, game.scenes)) await noteMasterySkip(actor, String(data.item ?? "?"), String(data.why ?? "").slice(0, 200));
       return { ok: true };
     }
     if (data.op === "mastery") {
@@ -721,9 +724,31 @@ export function initCombat(ctx) {
     }
   }
 
+  /**
+   * v1.1.10 (#9, log del 11/12 11:08:42 y 11:12:20): un ataque de oportunidad no abre la ventana de cobertura. Antes, la
+   * ventana paraba el uso, el resultado salía vacío al momento (`hit: false, total: null`), la IA seguía y el ataque real
+   * llegaba en el turno siguiente (y coincidió con el combate colgado del punto 2). Ahora la cobertura se aplica sola
+   * antes de atacar; con cobertura total no se ataca.
+   * @returns {Promise<{ level: string, ac?: number, cause?: string }>}
+   */
+  async function oaApplyCover(actor, tok) {
+    try {
+      const target = tok?.document ?? tok;
+      const me = tokenOfActor(actor);
+      const scene = me?.parent ?? target?.parent;
+      if (!scene || !target || !ctx.coverOf) return { level: "none" };
+      const c = ctx.coverOf(scene, me, target) ?? { level: "none" };
+      if (c.level === "none") return c;
+      netOf()?.request?.("dg.combat", { op: "cover-note", pc: actor.name, target: target.name, level: c.level, cause: c.cause ?? null, decision: "automática (ataque de oportunidad)", item: null }, 10000).catch(() => {});
+      if (c.level !== "total") await netOf()?.request?.("dg.combat", { op: "cover", targetUuid: target.uuid, level: c.level, ac: c.ac }, 10000).catch(() => null);
+      return c;
+    } catch (err) { return { level: "none" }; }
+  }
+
   function onPreUseCover(activity) {
     try {
       if (game.user.isGM || activity?.type !== "attack") return undefined;
+      if (oaUses.has(activity.uuid)) return undefined; // v1.1.10 (#9): la cobertura del ataque de oportunidad ya está aplicada
       const item = itemOf(activity);
       const actor = activity?.actor ?? item?.actor;
       if (!actor || actor.type !== "character" || item?.flags?.[MOD]?.flee) return undefined;
@@ -832,7 +857,9 @@ export function initCombat(ctx) {
         bypass.delete(`v:${activity.uuid}`);
       }
       const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
-      const use = { activation: activity.activation?.type, isWeaponAttack: isWeaponAttack(activity, item), isLight: isLight(item), identifier: identifierOf(item) };
+      // v1.1.10 (#15, log del 12/12 23:08:45): una poción cuenta como acción adicional (2024) aunque la ficha diga otra cosa.
+      const use = { activation: V1110.economyActivation({ activation: activity.activation?.type, itemType: item?.type, consumableType: item?.system?.type?.value }),
+        isWeaponAttack: isWeaponAttack(activity, item), isLight: isLight(item), identifier: identifierOf(item) };
       // v1.1.2 (punto 4): concesiones (Ráfaga de golpes: dos golpes por una acción adicional y un punto).
       const classLevels = Object.fromEntries(Object.entries(actor.classes ?? {}).map(([k, c]) => [k, Number(c?.system?.levels) || 0]));
       // v1.1.4 (#23, #30): Hoja sedienta da Ataque extra solo con el arma del pacto (también si la importación añadió un
@@ -1491,6 +1518,7 @@ export function initCombat(ctx) {
                 const r = await ctx.v114().bladeForOaStart(actor, sp, tok, blade);
                 if (!r?.act) { doneB({ error: r?.why ?? "sin arma cuerpo a cuerpo" }); return; }
                 wact = r.act;
+                { const cov = await oaApplyCover(actor, tok); if (cov.level === "total") { doneB({ error: "cobertura total", hit: false, total: null, refundReaction: true }); return; } } // v1.1.10 (#9)
                 oaUses.add(wact.uuid);
                 if (useMidi(MOD) && globalThis.MidiQOL?.completeActivityUse) {
                   const wf = await globalThis.MidiQOL.completeActivityUse(wact, { midiOptions: { targetUuids: [tok.uuid] } }, { configure: false }, {});
@@ -1515,6 +1543,7 @@ export function initCombat(ctx) {
           ui.notifications.info(`War Caster: ${sp.name} contra ${tok.name} (reacción).`);
           (async () => {
             try {
+              if (sact.type === "attack") { const cov = await oaApplyCover(actor, tok); if (cov.level === "total") { done2({ error: "cobertura total", hit: false, total: null, refundReaction: true }); return; } } // v1.1.10 (#9)
               oaUses.add(sact.uuid);
               if (useMidi(MOD) && globalThis.MidiQOL?.completeActivityUse) {
                 const wf = await globalThis.MidiQOL.completeActivityUse(sact, { midiOptions: { targetUuids: [tok.uuid] } }, { configure: false }, {});
@@ -1543,6 +1572,8 @@ export function initCombat(ctx) {
         ui.notifications.info(`Ataque de oportunidad con ${item.name} contra ${tok.name}.`);
         (async () => {
           try {
+            const cov = await oaApplyCover(actor, tok); // v1.1.10 (#9)
+            if (cov.level === "total") { ui.notifications.warn(`${tok.name} tiene cobertura total: no hay ataque de oportunidad.`); done({ error: "cobertura total", hit: false, total: null, refundReaction: true }); return; }
             oaUses.add(act.uuid);
             if (useMidi(MOD) && globalThis.MidiQOL?.completeActivityUse) {
               const wf = await globalThis.MidiQOL.completeActivityUse(act, { midiOptions: { targetUuids: [tok.uuid] } }, { configure: false }, {});

@@ -109,7 +109,16 @@ export function planRestore(actor, snapshot, rules, { mod = "mazmorras-diarias" 
 /** Aplica el plan. Devuelve un resumen para el registro. */
 export async function applyRestore(actor, plan, { mod = "mazmorras-diarias" } = {}) {
   const ids = plan.deleteEffects.filter((id) => actor.effects.has?.(id) ?? true);
-  if (ids.length) await actor.deleteEmbeddedDocuments("ActiveEffect", ids);
+  if (ids.length) {
+    // v1.1.10 (#10, log del 11/12 14:53:28): el fin de una zona (Espíritus guardianes al salir el clérigo) puede borrar el
+    // mismo efecto a la vez: «ActiveEffect … does not exist!» cortaba la fase. Se reintenta con los que quedan.
+    try { await actor.deleteEmbeddedDocuments("ActiveEffect", ids); }
+    catch (err) {
+      if (!/does not exist/i.test(String(err?.message ?? err))) throw err;
+      const still = ids.filter((id) => actor.effects.has?.(id));
+      if (still.length) await actor.deleteEmbeddedDocuments("ActiveEffect", still).catch(() => {});
+    }
+  }
   const offDone = [];
   for (const st of plan.statusesOff) {
     if (!actor.statuses?.has?.(st)) continue;

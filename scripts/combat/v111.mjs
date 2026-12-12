@@ -17,6 +17,7 @@
 
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V from "../rules/v111.mjs";
+import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#4)
 import * as V117 from "../rules/v117.mjs"; // v1.1.7 (#3, #7)
 import * as V112 from "../rules/v112.mjs"; // v1.1.2
 import * as V113 from "../rules/v113.mjs"; // v1.1.3
@@ -80,7 +81,12 @@ export function initV111(ctx) {
   /** Quita un estado entero (todos los efectos que lo aportan). */
   async function removeStatus(actor, status, why = null) {
     if (!actor) return 0;
-    const plan = V.statusRemovalPlan(list(actor.effects).map((e) => ({ id: e.id, statuses: effStatuses(e), changes: effChanges(e) })), status);
+    // v1.1.10 (#4): ¿es el efecto estándar del estado? (id de CONFIG.statusEffects, statusId de core o su nombre).
+    const def = list(globalThis.CONFIG?.statusEffects).find((x) => x?.id === status) ?? null;
+    const label = def ? String(globalThis.game?.i18n?.localize?.(def.name ?? def.label ?? "") ?? def.name ?? "") : "";
+    const plan = V.statusRemovalPlan(list(actor.effects).map((e) => ({ id: e.id, statuses: effStatuses(e), changes: effChanges(e),
+      standard: V1110.isStandardStatusEffect({ id: e.id, statusDefId: def?._id ?? null, statusId: e.getFlag?.("core", "statusId") ?? e.flags?.core?.statusId ?? null,
+        status, name: e.name, label, statuses: effStatuses(e) }) })), status);
     const del = plan.filter((p) => p.action === "delete").map((p) => p.id);
     if (del.length) await actor.deleteEmbeddedDocuments("ActiveEffect", del, { [MOD]: { v111: true } }).catch(() => {});
     const strips = plan.filter((x) => x.action === "strip").map((p) => ({ _id: p.id, statuses: p.statuses }));

@@ -87,8 +87,10 @@ export class DungeonSelectApp extends ApplicationV2 {
     if (this.rendered) this.render();
   }
 
+  /** Petición al ejecutor desde la ventana. v1.1.10: devuelve la respuesta (o null si falla). */
   async #send(type, data, okText) {
-    if (this.pending) return;
+    if (this.pending) return null;
+    let out = null;
     this.pending = true;
     this.message = null;
     this.render();
@@ -97,6 +99,7 @@ export class DungeonSelectApp extends ApplicationV2 {
       // v1.1.2 (punto 20): modo alternativo: se pregunta a cada jugador antes de crear nada.
       if (res?.altMode?.length) this.message = { level: "warn", text: `Modo alternativo (${res.altMode.join("; ")}): cada jugador confirma si entra. Quien no entre no gasta la partida.` };
       else if (okText) this.message = { level: "info", text: okText };
+      out = res ?? {};
     } catch (err) {
       this.message = { level: "error", text: err.message };
       if (err.code === "room-started" || err.code === "room-full") this.message.text += " Elige otra sala.";
@@ -104,6 +107,7 @@ export class DungeonSelectApp extends ApplicationV2 {
       this.pending = false;
       this.render();
     }
+    return out;
   }
 
   static #onCreate() {
@@ -122,7 +126,28 @@ export class DungeonSelectApp extends ApplicationV2 {
   // v0.6.2: huir (confirmación y petición en fleeFlow) y expulsar de la sala (creador, solo en LOBBY).
   static async #onFlee() { await DungeonSelectApp.flee?.(); this.render(); }
   static #onKick(event, target) { return this.#send("dg.kick", { runId: target.dataset.run, userId: target.dataset.user }, "Jugador fuera de la sala."); }
-  static #onSpectate(event, target) { return this.#send("dg.spectate", { runId: target.dataset.run }, "Entrando como espectador…"); }
+  /**
+   * v1.1.9 (#17) / v1.1.10 (#1): mirar una partida. Un GM no cuenta como espectador: se le abre la escena. En la cuenta
+   * ejecutora, antes un aviso (decisión del usuario 12/12: no se rechaza, pero cambiar su escena puede frenar las partidas).
+   */
+  static async #onSpectate(event, target) {
+    const { core } = this.ctx;
+    const g = core.game();
+    const runId = target.dataset.run;
+    if (core.isExecutor?.()) {
+      const ok = await foundry.applications.api.DialogV2.confirm({ window: { title: "Mirar una partida" }, rejectClose: false,
+        content: "<p>Eres la <b>cuenta ejecutora</b>: cambiar de escena en este navegador puede ralentizar las partidas en curso.</p><p>¿Abrir la escena igualmente?</p>" }).catch(() => false);
+      if (!ok) return null;
+    }
+    const res = await this.#send("dg.spectate", { runId }, "Entrando como espectador…");
+    if (res?.gm && res.sceneId) {
+      const sc = g.scenes.get(res.sceneId);
+      this.message = { level: "info", text: sc ? "Escena abierta. Como GM no cuentas como espectador." : "La escena de la partida no está en tu navegador." };
+      this.render();
+      if (sc) await Promise.resolve(sc.view()).catch(() => {});
+    }
+    return res;
+  }
   static #onUnspectate() { return this.#send("dg.unspectate", {}, "Has dejado de mirar la partida."); }
   static #onRefresh() { this.message = null; this.check(); this.render(); }
 

@@ -12,8 +12,11 @@
 // Identidad: si Foundry entrega el id del remitente como segundo argumento del listener, manda ese. Si no lo entrega,
 // se usa el userId del mensaje (se registra cuál se usó en `dg-request`). Si ambos existen y no coinciden, se rechaza.
 
+// v1.1.10 (#1): faltaban dg.spectate y dg.unspectate (v1.1.9): el ejecutor ignoraba en silencio el «Mirar» de los jugadores
+// (solo funcionaba desde la cuenta ejecutora, que no pasa por el socket). tests/v1110.test.mjs comprueba que cada petición
+// que atiende `executor.handle` está aquí.
 export const REQUESTS = new Set(["dg.check", "dg.create", "dg.join", "dg.leave", "dg.cancel", "dg.start", "dg.arrived", "dg.trace",
-  "dg.flee", "dg.kick", "dg.mailbox", "dg.combat", "dg.loot"]); // v1.1.0: dg.loot (voto del reparto)
+  "dg.flee", "dg.kick", "dg.mailbox", "dg.combat", "dg.loot", "dg.spectate", "dg.unspectate"]); // v1.1.0: dg.loot (voto del reparto)
 export const REPLY_TIMEOUT_MS = 8000;
 
 export const CODES = {

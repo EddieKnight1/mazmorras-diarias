@@ -15,9 +15,11 @@
 // viejas las borra el GM a mano (lo dice el informe).
 
 import * as V117 from "../rules/v117.mjs";
+import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#11)
 
 const SUMMARY_CAP = 300;
 const SETTING_CAP = 4000;
+const RETRY_PENDING_CAP = 2000; // v1.1.10 (#11): con más pendientes no se espera: modo antiguo
 const RECENT_CAP = 5000;
 
 /**
@@ -44,6 +46,12 @@ export class LogStore {
     this.mode = null; // "files" | "setting" (se decide al primer volcado)
     this.fallbackWhy = null; // v1.1.8 (#10): motivo del modo antiguo (se avisa una vez por sesión)
     this.fallbackNotified = false;
+    // v1.1.10 (#11, log del 11/12 16:08: un solo «subida rechazada» dejó toda la sesión en el ajuste del mundo): reintentos
+    // antes del modo antiguo y, desde el modo antiguo por fallo, una prueba de vuelta a archivos cada 10 min.
+    this.uploadFails = 0;
+    this.retryAt = 0;
+    this.fallbackBy = null; // "config" | "fallo"
+    this.fallbackAt = 0;
     this.stats = { written: 0, filtered: 0, chunks: 0, failures: 0, lastFlushMs: null, flushMs: [] };
   }
 
@@ -83,8 +91,10 @@ export class LogStore {
   }
 
   /** v1.1.8 (#10): pasa al modo antiguo y lo anota (y avisa al GM) una sola vez por sesión. */
-  toFallback(why) {
+  toFallback(why, by = "config") {
     this.mode = "setting";
+    this.fallbackBy = by;
+    this.fallbackAt = Date.now();
     const first = !this.fallbackWhy;
     this.fallbackWhy = why;
     if (first) {
@@ -114,7 +124,7 @@ export class LogStore {
     await this.ensureDir(p.dayDir);
     const file = new File([V117.toJsonArray(batch)], p.name, { type: "application/json" });
     const res = await FP.upload("data", p.dayDir, file, {}, { notify: false });
-    if (res === false || res?.status === "error") throw new Error(res?.message ?? "subida rechazada");
+    if (res === false || res?.status === "error") throw new Error(`${res?.message ?? "subida rechazada"}${res?.status ? ` (estado ${res.status})` : ""}`);
     this.stats.chunks++;
   }
 
@@ -128,19 +138,42 @@ export class LogStore {
   flush() {
     this.queue = this.queue.then(async () => {
       if (!this.pending.length || !this.d.isExecutor()) return;
-      const batch = this.pending.splice(0);
       const t0 = Date.now();
-      const mode = await this.resolveMode();
+      let mode = await this.resolveMode();
+      if (mode === "files" && t0 < this.retryAt && this.pending.length < RETRY_PENDING_CAP) return; // v1.1.10 (#11): esperando para reintentar
+      // v1.1.10 (#11): en el modo antiguo por un fallo, cada 10 min se prueba a volver a los archivos.
+      if (mode === "setting" && V1110.logTryFilesAgain({ by: this.fallbackBy, sinceMs: t0 - this.fallbackAt, wantFiles: this.config().storage === "files" })) {
+        this.fallbackAt = t0;
+        try {
+          await this.writeChunk([{ t: t0, iso: new Date(t0).toISOString(), type: "log-restored", note: "se vuelve a guardar en archivos", failures: this.stats.failures }]);
+          this.mode = mode = "files";
+          this.fallbackBy = null;
+          this.fallbackWhy = null;
+          this.uploadFails = 0;
+          this.recent.push({ t: t0, iso: new Date(t0).toISOString(), type: "log-restored", note: "se vuelve a guardar en archivos" });
+        } catch (err) { /* sigue en el ajuste */ }
+      }
+      const batch = this.pending.splice(0);
       try {
         if (mode === "files") {
           try {
             await this.writeChunk(batch);
+            this.uploadFails = 0;
+            this.retryAt = 0;
             // Resumen pequeño en el ajuste: solo avisos y errores (para ver el estado sin abrir archivos).
             const important = batch.filter((e) => ["warn", "error", "fatal"].includes(V117.classifyEvent(e.type, e).level));
             if (important.length) await this.appendSetting(important, SUMMARY_CAP);
           } catch (err) {
             this.stats.failures++;
-            this.toFallback(String(err?.message ?? err));
+            this.uploadFails++;
+            const delay = V1110.logRetryDelayMs(this.uploadFails);
+            if (delay != null && this.pending.length + batch.length < RETRY_PENDING_CAP) {
+              this.pending.unshift(...batch);
+              this.retryAt = Date.now() + delay;
+              this.recent.push({ t: Date.now(), iso: new Date().toISOString(), type: "log-retry", attempt: this.uploadFails, inSec: Math.round(delay / 1000), why: String(err?.message ?? err).slice(0, 200) });
+              return;
+            }
+            this.toFallback(`${String(err?.message ?? err)} (tras ${this.uploadFails} intentos)`, "fallo");
             await this.appendSetting([...batch, ...this.pending.splice(0)], SETTING_CAP);
           }
         } else {

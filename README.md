@@ -127,6 +127,10 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
 - **Mirar una partida (1.1.9):** en la ventana de **Mazmorra: abrir**, la sección *Mirar una partida en juego* lista las
   partidas en curso; *Mirar* te lleva a su escena como espectador. Ves lo que ven sus PJ, pero no cuentas para el grupo,
   la dificultad, la XP, el botín ni tu entrada del día. *Dejar de mirar* te devuelve. Siempre está permitido.
+  1.1.10: funciona desde las cuentas de jugador (en la 1.1.9 el botón no hacía nada). Ves los tokens con la visión de
+  los PJ y la niebla explorada por el grupo (la del creador de la sala), sin acceso a sus fichas. Un **GM** que pulsa
+  *Mirar* solo abre la escena (no cuenta como espectador); en la cuenta ejecutora sale antes un aviso, porque cambiar su
+  escena puede frenar las partidas.
 - **Dados y mensajes (1.1.9):** las tiradas, tarjetas y avisos de una mazmorra solo los ven sus jugadores, sus
   espectadores y los GM (ajuste *Tiradas y mensajes de una mazmorra solo para su partida*).
 - **FLEE** (en la ficha) o **Mazmorra: huir** sacan al PJ de la mazmorra. Gasta la partida y no da recompensas.
@@ -236,7 +240,13 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
 - **Usos y espacios recuperados a mano (1.1.7):** se deshacen solos, con aviso en el chat (fuera de un descanso
   permitido o de lo que devuelve dnd5e cada turno).
 - **Daño directo (1.1.7):** ya no existe. Si un jugador lo pide desde la consola, se bloquea y queda en el registro como
-  posible trampa. Si un combate se queda atascado, usa **Mazmorra: combate atascado**.
+  posible trampa. Si un combate se queda atascado, usa **Mazmorra: combate atascado**. 1.1.10: el ejecutor pasa solo
+  el turno de una criatura que lleva más de 20 s parada, y una huida denegada «no es tu turno» lo comprueba al momento.
+- **Objetos y cantidades a mano (1.1.10):** dentro de la mazmorra no se añaden objetos ni se suben cantidades desde la
+  ficha (por ejemplo, poner munición o jabalinas): se deshace con aviso. Lo que hace una actividad o el módulo, no.
+- **Reglas 2024 (1.1.10):** *Uncanny Metabolism* se ofrece al tirar la iniciativa (no se puede usar en otro momento);
+  *Open Hand Technique* solo tras golpear con *Flurry of Blows* en tu turno; una poción cuenta como acción adicional
+  aunque la ficha diga otra cosa.
 - **Iniciativa (1.1.7):** se tira sola para todos (PJ y criaturas). Ventaja solo si estás **escondido** (Sigilo) al
   empezar el combate; si no, tirada normal. Nunca hay desventaja.
 - **Ficha limpia al entrar (1.1.7):** al llegar a INICIO se quitan los estados y los efectos temporales que traigas de
@@ -318,6 +328,11 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
   de 4000 eventos y sin reenviarse a todos los navegadores. *Exportar registro* junta los archivos de los últimos días
   (14 por defecto); *Borrar registro* marca desde dónde exportar (Foundry no deja a un módulo borrar archivos: las
   carpetas viejas se borran a mano). Si no se pueden escribir archivos, vuelve al modo antiguo (ajuste del mundo).
+  1.1.10: antes reintenta tres veces (5, 15 y 60 s, `log-retry`) y, desde el modo antiguo, prueba a volver a los
+  archivos cada 10 min (`log-restored`).
+- **Nuevo en la 1.1.10: revisión de la ficha al entrar.** El ejecutor avisa por susurro a los GM (y `dg-sheet-warnings`)
+  de datos mal importados: efectos con duración que se transfieren a la ficha (siempre activos), rasgos con usos que su
+  activación no gasta, consumos sin destino, daño sin tipo, sintonía «NaN», recuperaciones mal importadas. No bloquea.
 
 - **Nuevo en la 1.1.6:** *Ocultar el token de los PNJ muertos* (activado). El módulo solo actúa en las escenas que son
   instancias de una partida; el contenido de prueba de las PoC se ha retirado (`api.scopeReport()` muestra qué se ha

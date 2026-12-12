@@ -31,6 +31,7 @@ import * as V116 from "../rules/v116.mjs"; // v1.1.6 (#17, #20)
 import * as V117 from "../rules/v117.mjs"; // v1.1.7
 import * as V118 from "../rules/v118.mjs"; // v1.1.8 (#12, #13, #16)
 import * as V119 from "../rules/v119.mjs"; // v1.1.9
+import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#6, #14)
 import * as Refunds from "./refunds.mjs"; // v1.1.9 (#1)
 import { isSpiritGuardians } from "./v117.mjs"; // v1.1.7 (#22)
 import { ownerUserOf } from "./prompt.mjs";
@@ -96,6 +97,8 @@ export function initV114(ctx) {
   const bladePending = new Map(); // actorId → { blade, cantrip, targetId, turnKey, at, spellMod }
   const magazineShots = new Map(); // actorId → { itemId, ammo: [{ id, qty }], at }
   const recentUse = new Map(); // actorId → ms (integridad: cambios por un uso legítimo)
+  // v1.1.10 (#6): último uso de cada actor con lo que consume (para reconocer que un objeto recupera los usos de otro).
+  const recentActivity = new Map(); // actorId → { itemId, itemName, identifier, targets: [{ type, target, value }], at }
   const recentCast = new Map(); // v1.1.6 (#17): actorId → ms del último lanzamiento (espacios gastados por Midi más tarde)
   const restWindow = new Map(); // actorId → { long, until }
   let reportedAt = 0;
@@ -184,6 +187,8 @@ export function initV114(ctx) {
       const tok = tokenOfActor(actor, scene);
       if (!tok) return undefined;
       recentUse.set(actor.id, Date.now());
+      recentActivity.set(actor.id, { itemId: item?.id ?? null, itemName: item?.name ?? null, identifier: item?.system?.identifier ?? "",
+        targets: list(activity.consumption?.targets).map((t) => ({ type: t?.type ?? "", target: t?.target ?? "", value: t?.value ?? "" })), at: Date.now() });
       if (bypass.has(activity.uuid)) return undefined;
       const targets = [...(game.user?.targets ?? [])].map((t) => t.document).filter((t) => t?.parent?.id === scene.id);
       const kind = activity.type;
@@ -623,12 +628,30 @@ export function initV114(ctx) {
             Hooks.callAll(`${MOD}.useRefund`, item);
           }
         }
-        integritySend(actor, hdPaths ? { doc: "actor", op: "update", paths: ["system.attributes.hd.spent"] } : { doc: "item", op: "update", paths, usesUp, quantityDown, nameHint: item.name, turnRecovery, itemId: item.id, periods, refund },
+        // v1.1.10 (#6, log del 11/12 11:09:25): un objeto que recupera los usos de otro (Uncanny Metabolism → Focus Point).
+        let crossRecovery = null;
+        if ("system.uses.spent" in flat && Number(flat["system.uses.spent"]) < spentNow && viaActivity(actor)) {
+          const ra = recentActivity.get(actor.id);
+          const v = V1110.crossItemRecovery({ itemId: item.id, identifier: item.system?.identifier ?? "", name: item.name,
+            recent: ra && ra.itemId !== item.id ? ra : null, sinceMs: ra ? Date.now() - ra.at : null });
+          if (v.ok) crossRecovery = v.by;
+        }
+        integritySend(actor, hdPaths ? { doc: "actor", op: "update", paths: ["system.attributes.hd.spent"] } : { doc: "item", op: "update", paths, usesUp, quantityDown, nameHint: item.name, turnRecovery, itemId: item.id, periods, refund, crossRecovery,
+            ...("system.quantity" in flat ? { qtyBefore: Number(item.system?.quantity) || 0, qtyAfter: Number(flat["system.quantity"]) || 0 } : {}) },
           { item: item.name, before: Object.fromEntries(paths.slice(0, 6).map((p) => [p, foundry.utils.getProperty(item, p)])), after: Object.fromEntries(paths.slice(0, 6).map((p) => [p, flat[p]])) });
       } catch (err) { /* nada */ }
     });
     Hooks.on("preCreateItem", (item, data, options, userId) => {
       try { const actor = item?.parent; if (userId === game.user.id && !options?.[MOD] && pcInDungeon(actor)) integritySend(actor, { doc: "item", op: "create", nameHint: data?.name ?? item.name }, { item: data?.name ?? item.name }); } catch (err) { /* nada */ }
+    });
+    // v1.1.10 (#14): objeto creado por el jugador dentro de la mazmorra (arrastrado del compendio o de otra ficha): se
+    // manda con su id para que el ejecutor pueda borrarlo. Lo que crea una actividad (viaActivity) o el módulo, no.
+    Hooks.on("createItem", (item, options, userId) => {
+      try {
+        const actor = item?.parent;
+        if (userId !== game.user.id || options?.[MOD] || !pcInDungeon(actor)) return;
+        integritySend(actor, { doc: "item", op: "created", itemId: item.id, nameHint: item.name, qty: Number(item.system?.quantity) || 1 }, { item: item.name });
+      } catch (err) { /* nada */ }
     });
     Hooks.on("preDeleteItem", (item, options, userId) => {
       try {
@@ -830,6 +853,7 @@ export function initV114(ctx) {
         const lab = V117.castSlotLabel({ itemType: "spell", level: base, consumesSlot, slotKey: slotKey || null, fromItem: from });
         note("pc-cast", { pc: actor.name, spell: item.name, level: V116.castLevel({ base, slot: slotLvl }), baseLevel: base, slot: lab.slot, charges: lab.charges, activity: activity.name ?? activity.type, from,
           targets: [...(game.user.targets ?? [])].map((t) => t.name), concentration: !!(activity.duration?.concentration ?? item.system?.duration?.concentration) });
+        if (lab.slot) Hooks.callAll(`${MOD}.pcCastSlot`, { activity, actorId: actor.id, slot: lab.slot, at: Date.now() }); // v1.1.10 (#8)
       } catch (err) { /* nada */ }
     });
     registerIntegrityClient();
@@ -1407,6 +1431,14 @@ export function initV114(ctx) {
       await ctx.addEvent({ type: "integrity-auto", pc: actor.name, doc: ch.doc, op: ch.op, item: ch.nameHint ?? null, why: "uso devuelto por un lanzamiento que no se aplicó" });
       return { ok: true };
     }
+    // v1.1.10 (#14, decisión del usuario 12/12 07:16: se revierten): cantidades subidas a mano y objetos añadidos a mano.
+    if (await revertManualItems(actor, user, ch)) return { ok: true };
+    if (ch.doc === "item" && ch.op === "created") return { ok: true }; // creado por una actividad: lo anota el `create` previo
+    // v1.1.10 (#6): un objeto que recupera los usos de otro con su actividad (Uncanny Metabolism → Focus Point).
+    if (ch.crossRecovery && ch.viaActivity && ch.doc === "item") {
+      await ctx.addEvent({ type: "integrity-auto", pc: actor.name, doc: ch.doc, op: ch.op, item: ch.nameHint ?? null, why: `recuperación por ${ch.crossRecovery}` });
+      return { ok: true };
+    }
     // v1.1.7 (#14, decisión del 08/12 18:57): usos o espacios recuperados a mano se revierten, se avisa y se registran.
     if (await revertRecovery(actor, user, ch, data.detail ?? {})) return { ok: true };
     const c = V114.integrityClassify(ch);
@@ -1466,6 +1498,34 @@ export function initV114(ctx) {
     const tok = ctx.tokensOfActor(actor)?.[0] ?? null;
     await ctx.addEvent({ type: "integrity-reverted", pc: actor.name, user: user?.name ?? null, changes: done.map((c) => `${c.label}: ${c.kind === "uses" ? "gastados" : "disponibles"} ${c.before} → ${c.after} → ${c.before} (${c.why})`), scene: tok?.parent?.name ?? null });
     await ctx.say(tok?.parent ?? null, `<p><i>${esc(actor.name)}: los usos y espacios no se recuperan a mano en la mazmorra; se ha deshecho el cambio (${done.map((c) => esc(c.label)).join(", ")}).</i></p>`);
+    return true;
+  }
+
+  /**
+   * v1.1.10 (#14): deshace una subida de cantidad hecha a mano (fuera de una actividad y del módulo) o borra un objeto
+   * creado a mano dentro de la mazmorra. Log del 11/12 11:19:59: Darian puso sus jabalinas de 0 a 3 en pleno combate.
+   * @returns {Promise<boolean>} true si se ha revertido algo
+   */
+  async function revertManualItems(actor, user, ch) {
+    const v = V1110.manualItemVerdict({ doc: ch.doc, op: ch.op, qtyBefore: ch.qtyBefore ?? null, qtyAfter: ch.qtyAfter ?? null, viaActivity: !!ch.viaActivity, moduleOption: !!ch.moduleOption });
+    if (!v.revert) return false;
+    await new Promise((r) => setTimeout(r, 1500));
+    const it = actor.items.get(ch.itemId);
+    if (!it) return false;
+    let what;
+    try {
+      if (v.action === "quantity") {
+        if ((Number(it.system?.quantity) || 0) !== Number(ch.qtyAfter)) return false;
+        await it.update({ "system.quantity": Number(ch.qtyBefore) || 0 }, { [MOD]: { v1110: "revert-quantity" } });
+        what = `${it.name}: cantidad ${ch.qtyBefore} → ${ch.qtyAfter} → ${ch.qtyBefore}`;
+      } else {
+        await it.delete({ [MOD]: { v1110: "revert-create" } });
+        what = `${it.name}: objeto añadido a mano, borrado`;
+      }
+    } catch (err) { await ctx.addEvent({ type: "error", where: "integrity-revert-item", pc: actor.name, msg: err.message }); return false; }
+    const tok = ctx.tokensOfActor(actor)?.[0] ?? null;
+    await ctx.addEvent({ type: "integrity-reverted", pc: actor.name, user: user?.name ?? null, changes: [`${what} (${v.why})`], scene: tok?.parent?.name ?? null });
+    await ctx.say(tok?.parent ?? null, `<p><i>${esc(actor.name)}: en la mazmorra no se añaden objetos ni cantidades a mano; se ha deshecho (${esc(it.name)}).</i></p>`);
     return true;
   }
 

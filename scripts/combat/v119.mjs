@@ -10,6 +10,7 @@
 
 import * as P from "./pure.mjs";
 import * as V119 from "../rules/v119.mjs";
+import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#5)
 import { inDungeon, dungeonSceneOfActor } from "../dungeon/scope.mjs";
 import { normalize, SETTING, MEMBER } from "../dungeon/state.mjs";
 
@@ -35,7 +36,12 @@ export function initV119(ctx) {
   const boxOf = (t, size) => ({ x: t.x, y: t.y, w: (Number(t.width) || 1) * size, h: (Number(t.height) || 1) * size });
 
   /* ======================= 4: armas arrojadizas (cliente) ======================= */
-  const bypass = new Set();
+  // v1.1.10 (#5, log del 11/12 11:29:03–14): tras «Lanzar», el uso se relanza; si entonces sale la ventana de cobertura y
+  // ésta relanza otra vez, el aviso de arma arrojadiza ya está contestado (antes volvía a salir y la cobertura fallaba con
+  // «el uso no se completó», en bucle). La decisión vale 30 s o hasta la tirada.
+  const bypass = new Map(); // activity.uuid → ms de la decisión
+  const BYPASS_MS = 30000;
+  const rolledAt = new Map(); // activity.uuid → ms de la última tirada de ataque
   const qtyAtRoll = new Map(); // activity.uuid → cantidad antes de tirar
 
   async function relaunch(activity) {
@@ -55,7 +61,7 @@ export function initV119(ctx) {
       const item = itemOf(activity);
       const actor = activity?.actor ?? item?.actor;
       if (!actor || actor.type !== "character" || item?.type !== "weapon" || !has(item.system?.properties, "thr")) return undefined;
-      if (bypass.has(activity.uuid)) { bypass.delete(activity.uuid); return undefined; }
+      if (Date.now() - (bypass.get(activity.uuid) ?? 0) < BYPASS_MS) return undefined; // v1.1.10 (#5)
       const token = tokenOfActor(actor);
       const scene = token?.parent;
       if (!inDungeon(scene)) return undefined;
@@ -71,19 +77,29 @@ export function initV119(ctx) {
         note("thrown-empty", { pc: actor.name, item: item.name, qty });
         return false;
       }
-      const far = distFt != null ? `${target.name} está a ${Math.round(distFt)} ft, fuera de tu alcance cuerpo a cuerpo (${reachFt} ft). ` : "";
+      const inReach = distFt != null && distFt <= reachFt + 0.01;
+      const far = distFt != null && !inReach ? `${target.name} está a ${Math.round(distFt)} ft, fuera de tu alcance cuerpo a cuerpo (${reachFt} ft). ` : "";
       foundry.applications.api.DialogV2.wait({ window: { title: "Lanzar un arma" }, rejectClose: false,
         content: `<p>${esc(far)}Vas a <b>lanzar ${esc(item.name)}</b>: es un <b>ataque a distancia</b>.</p>
           <p>El arma se queda en el suelo. Puedes recogerla en tu <b>siguiente turno</b> gastando tu <b>acción</b>; si no, la recuperas al <b>terminar el combate</b>.</p>
           <p>Si prefieres no lanzarla, cancela y acércate al objetivo para atacar cuerpo a cuerpo (no se gasta nada).</p>`,
-        buttons: [{ action: "throw", label: `Lanzar ${item.name}`, default: true }, { action: "cancel", label: "Cancelar" }] })
+        // v1.1.10 (pendiente de la 1.1.9 #4): con el objetivo al alcance, botón para atacar cuerpo a cuerpo sin lanzarla.
+        buttons: [{ action: "throw", label: `Lanzar ${item.name}`, default: true }, ...(inReach ? [{ action: "melee", label: "Atacar cuerpo a cuerpo" }] : []), { action: "cancel", label: "Cancelar" }] })
         .then(async (choice) => {
-          note("thrown-confirm", { pc: actor.name, item: item.name, decision: choice === "throw" ? "lanzar" : "cancelar", distFt: distFt != null ? Math.round(distFt) : null, qty });
+          note("thrown-confirm", { pc: actor.name, item: item.name, decision: choice === "throw" ? "lanzar" : choice === "melee" ? "cuerpo a cuerpo" : "cancelar", distFt: distFt != null ? Math.round(distFt) : null, qty });
+          if (choice === "melee") {
+            try { item.updateSource({ [`flags.dnd5e.last.${activity.id}.attackMode`]: has(item.system?.properties, "two") ? "twoHanded" : "oneHanded" }); } catch (err) { /* solo local */ }
+            bypass.set(activity.uuid, Date.now());
+            const okM = await relaunch(activity);
+            if (!okM) setTimeout(() => { if ((rolledAt.get(activity.uuid) ?? 0) < Date.now() - 25000) ui.notifications.warn(`${item.name}: no se llegó a atacar. No se gasta tu acción.`); }, 25000);
+            return;
+          }
           if (choice !== "throw") return;
-          bypass.add(activity.uuid);
+          const at = Date.now();
+          bypass.set(activity.uuid, at);
           const ok = await relaunch(activity);
-          bypass.delete(activity.uuid);
-          if (!ok) ui.notifications.warn(`${item.name}: no se llegó a lanzar. No se gasta tu acción.`);
+          // v1.1.10 (#5): si el uso se paró (p. ej. en la ventana de cobertura), se espera a ver si la tirada llega.
+          if (!ok) setTimeout(() => { if ((rolledAt.get(activity.uuid) ?? 0) < at) ui.notifications.warn(`${item.name}: no se llegó a lanzar. No se gasta tu acción.`); }, 25000);
         }).catch(() => {});
       return false;
     } catch (err) {
@@ -106,6 +122,7 @@ export function initV119(ctx) {
   function onRolledThrown(rolls, data) {
     try {
       const a = data?.subject;
+      if (a?.uuid) { rolledAt.set(a.uuid, Date.now()); bypass.delete(a.uuid); } // v1.1.10 (#5)
       const item = itemOf(a);
       const actor = a?.actor ?? item?.actor;
       if (game.user.isGM || !actor?.isOwner || actor.type !== "character" || item?.type !== "weapon") return;
@@ -143,12 +160,26 @@ export function initV119(ctx) {
     return { ok: true };
   }
 
-  /** Devuelve las armas lanzadas (las de un combate, o todas). */
-  async function returnThrown(actor, { combatId = null, why = "fin del combate" } = {}) {
+  /**
+   * Devuelve las armas lanzadas (las de un combate, o todas).
+   * v1.1.10 (#5, log del 11/12 11:22 y 11:24): al terminar un combate llegan `combatEnd` y `deleteCombat` casi a la vez y
+   * las dos devolvían lo mismo (las jabalinas de Darian pasaron de 3 a 5). Ahora las devoluciones de un actor van en fila y
+   * cada entrada se marca como devuelta antes de tocar la cantidad.
+   */
+  const returnQueue = new Map(); // actorId → Promise
+  const returnedIds = new Set(); // id de entrada ya devuelta
+  function returnThrown(actor, opts = {}) {
+    if (!actor) return Promise.resolve([]);
+    const job = (returnQueue.get(actor.id) ?? Promise.resolve()).then(() => returnThrownNow(actor, opts)).catch(() => []);
+    returnQueue.set(actor.id, job);
+    return job;
+  }
+  async function returnThrownNow(actor, { combatId = null, why = "fin del combate" } = {}) {
     const all = thrownOf(actor);
-    const back = all.filter((e) => !combatId || e.combatId === combatId);
+    const back = V1110.thrownToReturn(all, { combatId, returned: returnedIds });
     if (!back.length) return [];
     const done = [];
+    for (const e of back) returnedIds.add(e.id);
     for (const e of back) {
       const it = actor.items.get(e.itemId);
       if (!it) continue;
@@ -286,24 +317,65 @@ export function initV119(ctx) {
     return s ? Object.values(s.runs).find((r) => r.sceneId && list(r.spectators).includes(game.user.id)) ?? null : null;
   };
 
+  // v1.1.10 (#1): en Foundry 14 el token tiene `_isVisionSource` y `_isFogExplorationSource`; el espectador necesita los dos
+  // (ver y descubrir la niebla). Sin permisos sobre los PJ: el parche solo actúa en su navegador.
+  const spectatorPcToken = (doc) => {
+    const run = spectatingRun();
+    if (!run || doc?.parent?.id !== run.sceneId || !canvas?.visibility?.tokenVision) return false;
+    if (!doc.sight?.enabled) return false;
+    return doc.getFlag?.(MOD, "runPc") === run.id || list(run.members).some((m) => m.tokenId === doc.id && m.status !== MEMBER.EXITED);
+  };
+  const visionPatch = { vision: "no disponible", fog: "no disponible" };
   function installSpectatorVision() {
     const proto = foundry.canvas?.placeables?.Token?.prototype ?? globalThis.Token?.prototype;
     if (!proto || typeof proto._isVisionSource !== "function") return "no disponible";
-    const orig = proto._isVisionSource;
-    proto._isVisionSource = function (...args) {
-      const r = orig.apply(this, args);
-      if (r) return r;
-      try {
-        const run = spectatingRun();
-        const doc = this.document;
-        if (!run || doc?.parent?.id !== run.sceneId || !canvas?.visibility?.tokenVision) return r;
-        if (!doc.sight?.enabled || !this.hasSight) return r;
-        const pc = doc.getFlag?.(MOD, "runPc") === run.id || list(run.members).some((m) => m.tokenId === doc.id);
-        return pc ? true : r;
-      } catch (err) { return r; }
+    const wrap = (name, extra = () => true) => {
+      if (typeof proto[name] !== "function") return "no disponible";
+      const orig = proto[name];
+      proto[name] = function (...args) {
+        const r = orig.apply(this, args);
+        if (r) return r;
+        try { return spectatorPcToken(this.document) && extra(this) ? true : r; } catch (err) { return r; }
+      };
+      return "ok";
     };
-    Hooks.on("canvasReady", () => { if (spectatingRun()) canvas.perception?.update?.({ initializeVision: true, refreshVision: true }); });
-    return "ok";
+    visionPatch.vision = wrap("_isVisionSource", (t) => !!t.hasSight);
+    visionPatch.fog = wrap("_isFogExplorationSource");
+    Hooks.on("canvasReady", () => { if (spectatingRun()) refreshSpectatorVision("canvasReady"); });
+    return visionPatch.vision;
+  }
+
+  /**
+   * v1.1.10 (#1): vuelve a preparar la visión del espectador (al cargar la escena y cada vez que cambia lo que mira en el
+   * estado: `dg.view` puede llegar antes que el ajuste del mundo). Deja una traza `spectate-view` una vez por escena.
+   * @param {string} why
+   */
+  let lastSpectated = null;
+  const traced = new Set();
+  function refreshSpectatorVision(why) {
+    try {
+      if (game.user.isGM || !globalThis.canvas?.ready) return;
+      const run = spectatingRun();
+      const now = run ? `${run.id}|${run.sceneId}` : null;
+      const changed = now !== lastSpectated;
+      lastSpectated = now;
+      if (!changed && why !== "canvasReady") return;
+      if (!run && !changed) return;
+      for (const t of canvas.tokens?.placeables ?? []) t.initializeVisionSource?.();
+      canvas.perception?.update?.({ initializeVision: true, refreshVision: true, refreshLighting: true });
+      if (!run || canvas.scene?.id !== run.sceneId) return;
+      setTimeout(() => {
+        const key = `${run.id}|${canvas.scene?.id}`;
+        if (traced.has(key)) return;
+        traced.add(key);
+        const sources = canvas.effects?.visionSources?.size ?? null;
+        const pcs = (canvas.tokens?.placeables ?? []).filter((t) => spectatorPcToken(t.document)).map((t) => t.name);
+        const data = { step: "spectate-view", scene: canvas.scene?.name ?? null, why, vision: visionPatch.vision, fog: visionPatch.fog,
+          tokenVision: !!canvas.visibility?.tokenVision, pcs, sources };
+        ctx.net?.()?.request?.("dg.trace", data).catch(() => {});
+        if (sources === 0 && pcs.length) ctx.net?.()?.request?.("dg.trace", { ...data, step: "spectate-vision-empty" }).catch(() => {});
+      }, 1500);
+    } catch (err) { /* solo visión */ }
   }
 
   /* ======================= montaje ======================= */
@@ -335,5 +407,5 @@ export function initV119(ctx) {
     return { ok: false };
   }
 
-  return { clientInit, executorHooks, handle, onPreUseThrown, pcTurnStart, returnThrown, spectatingRun };
+  return { clientInit, executorHooks, handle, onPreUseThrown, pcTurnStart, returnThrown, spectatingRun, refreshSpectatorVision, visionPatch };
 }

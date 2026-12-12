@@ -18,6 +18,7 @@
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V115 from "../rules/v115.mjs";
 import * as V116 from "../rules/v116.mjs"; // v1.1.6
+import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#8)
 import { ownerUserOf } from "./prompt.mjs";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -157,18 +158,30 @@ export function initV115(ctx) {
     const cbt = cbtOf(w);
     if (!cbt) { watching.delete(uuid); return; }
     if (!w.rolled && V116.rolledSinceUse({ startedAt: w.since, rolls: rollsOf(w.activity) })) w.rolled = true; // v1.1.6 (#15)
-    const dec = V115.economyRollDecision({ phase: "timeout", rolled: w.rolled, current: cbt.getFlag(MOD, "economy") ?? null, committed: w.committed });
+    const current = cbt.getFlag(MOD, "economy") ?? null;
+    const dec = V115.economyRollDecision({ phase: "timeout", rolled: w.rolled, current, committed: w.committed });
     if (dec.action === "keep") { watching.delete(uuid); return; }
+    // v1.1.10 (#8, log del 12/12 23:14: Laker perdió espacio y acción de un Guiding Bolt sin tirada porque se movió): si lo
+    // único que cambió desde el cobro es el movimiento, se devuelve el uso conservando el movimiento hecho.
+    let target = w.previous;
+    let why = dec.why;
     if (dec.action === "skip") {
-      note("economy-revert", { pc: w.pc, item: w.item, done: false, why: dec.why, waitedMs: Date.now() - w.at });
-      watching.delete(uuid);
-      return;
+      const keep = V1110.refundKeepingMove({ previous: w.previous, committed: w.committed, current });
+      if (!keep.ok) {
+        note("economy-revert", { pc: w.pc, item: w.item, done: false, why: dec.why, waitedMs: Date.now() - w.at });
+        watching.delete(uuid);
+        return;
+      }
+      target = keep.value;
+      why = "sin tirada de ataque (se conserva el movimiento)";
     }
-    try { await setEconomy(cbt, w.previous); } catch (err) { console.warn(`${MOD} | economía: no se pudo devolver`, err); return; }
+    try { await setEconomy(cbt, target); } catch (err) { console.warn(`${MOD} | economía: no se pudo devolver`, err); return; }
     w.reverted = true;
-    note("economy-revert", { pc: w.pc, item: w.item, done: true, why: `${dec.why} en ${Math.round(V115.ROLL_WAIT_MS / 1000)} s`, waitedMs: Date.now() - w.at,
-      actions: w.previous?.actions ?? 0, attacks: w.previous?.attacks ?? 0 });
-    try { ui.notifications.info(`${w.item ?? "El ataque"}: no se llegó a tirar el ataque, así que no se gasta tu acción.`); } catch (err) { /* nada */ }
+    w.revertedTo = target;
+    const slot = await refundSlot(w).catch(() => null);
+    note("economy-revert", { pc: w.pc, item: w.item, done: true, why: `${why} en ${Math.round(V115.ROLL_WAIT_MS / 1000)} s`, waitedMs: Date.now() - w.at,
+      actions: target?.actions ?? 0, attacks: target?.attacks ?? 0, ...(slot ? { slotRefunded: slot } : {}) });
+    try { ui.notifications.info(`${w.item ?? "El ataque"}: no se llegó a tirar el ataque, así que no se gasta tu acción${slot ? " ni el espacio de conjuro" : ""}.`); } catch (err) { /* nada */ }
     // Se sigue vigilando un rato por si la tirada llega tarde (ventana abierta mucho tiempo).
     setTimeout(() => { if (watching.get(uuid) === w) watching.delete(uuid); }, 120000);
   }
@@ -197,6 +210,30 @@ export function initV115(ctx) {
     return true;
   }
 
+  /* v1.1.10 (#8): espacio de conjuro de un ataque de conjuro sin tirada. El lanzamiento lo anota combat/v114.mjs
+     (`${MOD}.pcCastSlot`: actividad, espacio y hora); se devuelve con la acción y se vuelve a gastar si la tirada llega. */
+  const castSlots = new Map(); // activity.uuid → { actorId, slot, at }
+  Hooks.on(`${MOD}.pcCastSlot`, (d) => { try { if (d?.activity?.uuid && d.slot) castSlots.set(d.activity.uuid, { actorId: d.actorId, slot: d.slot, at: d.at ?? Date.now() }); } catch (err) { /* nada */ } });
+  async function refundSlot(w) {
+    const c = castSlots.get(w.activity?.uuid);
+    castSlots.delete(w.activity?.uuid);
+    const actor = w.activity?.actor ?? game.actors.get(c?.actorId);
+    const plan = V1110.slotRefundPlan({ slot: c?.slot ?? null, castAt: c?.at ?? null, useAt: w.since, value: Number(actor?.system?.spells?.[c?.slot]?.value), max: Number(actor?.system?.spells?.[c?.slot]?.max) });
+    if (!plan.ok || !actor?.isOwner) return null;
+    await actor.update({ [`system.spells.${c.slot}.value`]: plan.value }, { [MOD]: { v1110: "slot-refund" } });
+    w.slotRefunded = { slot: c.slot, actorId: actor.id };
+    return c.slot;
+  }
+  async function respendSlot(w) {
+    const r = w.slotRefunded;
+    w.slotRefunded = null;
+    const actor = game.actors.get(r?.actorId);
+    const v = Number(actor?.system?.spells?.[r?.slot]?.value);
+    if (!actor?.isOwner || !(v > 0)) return;
+    await actor.update({ [`system.spells.${r.slot}.value`]: v - 1 }, { [MOD]: { v1110: "slot-respend" } });
+    note("economy-reapply", { pc: w.pc, item: w.item, done: true, why: "la tirada llegó tarde: el espacio se vuelve a gastar", slot: r.slot });
+  }
+
   async function onAttackRolled(activity) {
     noteRoll(activity); // v1.1.6 (#15)
     const uuid = activity?.uuid;
@@ -208,7 +245,8 @@ export function initV115(ctx) {
     watching.delete(uuid);
     const cbt = cbtOf(w);
     if (!cbt) return;
-    const dec = V115.economyRollDecision({ phase: "late-roll", reverted: true, current: cbt.getFlag(MOD, "economy") ?? null, committed: w.committed, previous: w.previous });
+    const dec = V115.economyRollDecision({ phase: "late-roll", reverted: true, current: cbt.getFlag(MOD, "economy") ?? null, committed: w.committed, previous: w.revertedTo ?? w.previous });
+    if (w.slotRefunded) await respendSlot(w).catch(() => {}); // v1.1.10 (#8): la tirada llegó: el espacio sí se gastó
     if (dec.action !== "reapply") { note("economy-reapply", { pc: w.pc, item: w.item, done: false, why: dec.why }); return; }
     try { await setEconomy(cbt, w.committed); } catch (err) { return; }
     note("economy-reapply", { pc: w.pc, item: w.item, done: true, why: dec.why, lateMs: Date.now() - w.at });

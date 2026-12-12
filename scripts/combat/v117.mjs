@@ -6,6 +6,7 @@
 // Quién decide: las reglas puras de rules/v117.mjs. Quién aplica: el ejecutor (GM-Auto), desde los hooks de movimiento,
 // turno y concentración. Correlación: la zona del clérigo se identifica por el id del efecto de concentración.
 
+import { dungeonSceneOfActor } from "../dungeon/scope.mjs"; // v1.1.10 (#17)
 import * as V117 from "../rules/v117.mjs";
 import { inDungeon } from "../dungeon/scope.mjs";
 
@@ -170,6 +171,7 @@ export function initV117(ctx) {
   /* ---------------- hooks del ejecutor ---------------- */
 
   function executorHooks() {
+    // v1.1.10 (#17): `zone-unsupported` solo dentro de una mazmorra (log del 11/12 22:11: Laker fuera de una).
     Hooks.on("createActiveEffect", (effect) => {
       if (!isExec() || !effect.statuses?.has?.("concentrating")) return;
       const actor = effect.parent;
@@ -177,7 +179,7 @@ export function initV117(ctx) {
       const m = String(effect.origin ?? "").match(/Item\.([^.]+)/);
       const item = (m ? actor.items.get(m[1]) : null) ?? (effect.flags?.dnd5e?.item?.id ? actor.items.get(effect.flags.dnd5e.item.id) : null);
       if (!isSpiritGuardians(item)) return;
-      setTimeout(() => { try { const a = startAura(effect, item); if (!a) ctx.addEvent({ type: "zone-unsupported", pc: actor.name, spell: item.name, why: "Espíritus guardianes fuera de una mazmorra" }).catch(() => {}); } catch (err) { ctx.addEvent({ type: "error", where: "aura-start", msg: err.message }).catch(() => {}); } }, 1500);
+      setTimeout(() => { try { const a = startAura(effect, item); if (!a && dungeonSceneOfActor(actor, game.scenes)) ctx.addEvent({ type: "zone-unsupported", pc: actor.name, spell: item.name, why: "Espíritus guardianes: no se pudo crear la zona" }).catch(() => {}); } catch (err) { ctx.addEvent({ type: "error", where: "aura-start", msg: err.message }).catch(() => {}); } }, 1500);
     });
     Hooks.on("deleteActiveEffect", (effect) => {
       if (!isExec()) return;

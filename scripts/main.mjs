@@ -107,8 +107,11 @@ import { initV117 } from "./combat/v117.mjs"; // v1.1.7 (#22)
 import { initV118 } from "./combat/v118.mjs"; // v1.1.8 (#7, #13, #14)
 import * as V118 from "./rules/v118.mjs"; // v1.1.8
 import * as V119 from "./rules/v119.mjs"; // v1.1.9
+import * as V1110 from "./rules/v1110.mjs"; // v1.1.10
 import { installGmAuthority } from "./dungeon/gm-authority.mjs"; // v1.1.9 (#11)
-import { initV119 } from "./combat/v119.mjs"; // v1.1.9 (#4, #8, #13, #17)
+import { initV119 } from "./combat/v119.mjs";
+import { initV1110 } from "./combat/v1110.mjs"; // v1.1.10 (#6, #16, #19) // v1.1.9 (#4, #8, #13, #17)
+import { initSpectatorFog } from "./dungeon/spectator.mjs"; // v1.1.10 (#1)
 import { LogStore } from "./dungeon/logstore.mjs"; // v1.1.7 (#30, #33, #34)
 import { makeLogConfigApp } from "./dungeon/ui/log-config.mjs"; // v1.1.7 (#34)
 import { registerMigrationSetting, migrateClientSettings, migrateWorld, legacyActiveWarning, OLD_ID } from "./migrate.mjs";
@@ -116,7 +119,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.9";
+const VERSION = "1.1.10";
 
 const state = {
   startedAt: Date.now(),
@@ -215,7 +218,7 @@ function noteGmAuthority(why, user = null, connected = null) {
 
 /** En el ejecutor: un GM que no es el ejecutor cambia un actor o un efecto de una mazmorra (uno por GM cada 30 s). */
 const gmDelegateLast = new Map();
-function noteGmDelegate(kind, actor, doc, userId) {
+function noteGmDelegate(kind, actor, doc, userId, changes = null) {
   if (!state.executor || !userId) return;
   const author = game.users.get(userId);
   if (!author?.isGM || userId === game.user.id) return; // lo normal: cambios de jugadores o del propio ejecutor
@@ -223,7 +226,11 @@ function noteGmDelegate(kind, actor, doc, userId) {
   const now = Date.now();
   if (!V119.shouldLogGmDelegate({ authorId: userId, authorIsGM: !!author?.isGM, executorId: game.user.id, inDungeon: !!scene, lastAt: gmDelegateLast.get(userId) ?? null, now })) return;
   gmDelegateLast.set(userId, now);
+  // v1.1.10 (#12): qué cambió (log del 11/12: xajmar-dm tocaba cada PNJ recién colocado y no se sabía qué).
+  const keys = changes ? V1110.changedKeys(changes, { max: 12 }) : [];
+  const hp = changes?.system?.attributes?.hp ? { value: changes.system.attributes.hp.value ?? null, max: changes.system.attributes.hp.max ?? null } : null;
   addEvent({ type: "gm-delegate", user: author?.name ?? userId, kind, actor: actor?.name ?? null, doc: doc ?? null, scene: scene?.name ?? null, activeGM: game.users.activeGM?.name ?? null,
+    ...(keys.length ? { keys } : {}), ...(hp ? { hp } : {}),
     note: "otro GM ha hecho un cambio en una mazmorra (Midi, DAE o dnd5e lo mandan al GM activo); con «Tareas de GM… en la cuenta ejecutora» activado no debería pasar" });
 }
 
@@ -2039,6 +2046,7 @@ async function openEncounter(combat, scene, seen, adv = new Set()) {
   await addEvent({ type: "encounter-open", scene: scene.name, combat: combat.id, deadline: new Date(deadline).toISOString(), pcs: pcs.map((c) => c.name), npcs: npcs.map((c) => c.name) });
   await rollNpcInit(combat, npcs, adv, "npc-auto");
   await autoInit(combat, pcs, adv, "pj-auto"); // v1.1.7 (#6)
+  v1110?.offerAtInitiative(combat, pcs).catch(() => {}); // v1.1.10 (#6): Uncanny Metabolism al tirar la iniciativa (sin esperar)
   armTimer(combat.id, deadline);
   await checkStart(combat);
 }
@@ -2679,7 +2687,7 @@ async function driveTurn(combat, via) {
     {
       state.stuck ??= new Map();
       const sk = `${combat.id}|${cbt.tokenId}`;
-      const stuckNow = ["sin-camino", "sin-objetivo-visible"].includes(result);
+      const stuckNow = ["sin-camino", "sin-objetivo-visible", "se-acerca-al-aliado"].includes(result); // v1.1.10: sigue contando mientras se reúne con un compañero
       const n = stuckNow ? (state.stuck.get(sk) ?? 0) + 1 : 0;
       state.stuck.set(sk, n);
       if (n === 2) {
@@ -2778,6 +2786,7 @@ async function passTurnIf(combat, key, why) {
   if (!c || turnKey(c) !== key) return false;
   state.passing.add(key);
   try {
+    state.ownTurnChange = { combatId: c.id, at: Date.now() }; // v1.1.10 (#2): para `combat-turn-change`
     await c.nextTurn();
     await addEvent({ type: "ai-turn-passed", combat: c.id, key, why, now: c.combatant?.name ?? null, round: c.round });
     return true;
@@ -2785,7 +2794,78 @@ async function passTurnIf(combat, key, why) {
     state.counters.errors += 1;
     await addEvent({ type: "error", where: "nextTurn", msg: err.message });
     return false;
+  } finally {
+    // v1.1.10 (#2, log del 11/12 11:12–11:43): la clave se quedaba para siempre en `passing`. Cuando el combate volvió al
+    // turno del Pirata E (misma clave), el vigilante y la macro «combate atascado» no podían pasarlo: 31 min parado.
+    state.passing.delete(key);
   }
+}
+
+/**
+ * v1.1.10: estado de lo que la 1.1.10 da por supuesto de Foundry 14 (visión y niebla del espectador) para validarlo con una
+ * macro en cualquier navegador. Sin efectos secundarios.
+ */
+function diag1110() {
+  const proto = globalThis.foundry?.canvas?.placeables?.Token?.prototype ?? globalThis.Token?.prototype ?? null;
+  const cls = globalThis.CONFIG?.FogExploration?.documentClass ?? null;
+  const run = v119?.spectatingRun?.() ?? null;
+  return {
+    version: VERSION, user: game.user?.name ?? null, isGM: !!game.user?.isGM, executor: isExecutor(),
+    token: { _isVisionSource: typeof proto?._isVisionSource, _isFogExplorationSource: typeof proto?._isFogExplorationSource },
+    fog: { documentClass: !!cls, getDocuments: typeof cls?.getDocuments, load: typeof cls?.load, get: typeof cls?.get, sceneFog: globalThis.canvas?.scene?.fog ?? null },
+    spectator: { watching: run?.id ?? null, scene: globalThis.canvas?.scene?.name ?? null, patch: v119?.visionPatch ?? null,
+      visionSources: globalThis.canvas?.effects?.visionSources?.size ?? null, tokenVision: !!globalThis.canvas?.visibility?.tokenVision }
+  };
+}
+
+/**
+ * v1.1.10 (#2): registro de los cambios de turno que no hace el ejecutor o que van hacia atrás (`combat-turn-change`). En
+ * el log del 11/12 algo devolvió el combate al turno del Pirata E y no quedó rastro de quién.
+ */
+function noteTurnChange(combat, changes, userId) {
+  try {
+    state.turnSeen ??= new Map();
+    const prev = state.turnSeen.get(combat.id) ?? null;
+    const cur = { round: combat.round ?? 0, turn: combat.turn ?? 0, name: combat.combatant?.name ?? null };
+    state.turnSeen.set(combat.id, cur);
+    const own = userId === game.user.id;
+    const backwards = V1110.turnWentBack(prev, cur);
+    if (own && !backwards) return;
+    addEvent({ type: "combat-turn-change", combat: combat.id, from: prev ? `r${prev.round} ${prev.name ?? "?"}` : null, to: `r${cur.round} ${cur.name ?? "?"}`,
+      by: game.users.get(userId)?.name ?? userId ?? null, byExecutor: own, backwards });
+  } catch (err) { /* solo registro */ }
+}
+
+/**
+ * v1.1.10 (#2): vigilante de turnos de PNJ parados. Un PNJ cuyo turno ya jugó la IA (o que nadie empezó) y que sigue siendo
+ * el turno actual más de `V1110.STALL_MS` se pasa (o se juega). Sin límite de veces; un intento cada `STALL_MS` por turno.
+ * Lo llaman los eventos (checkAiWatchdogs), un reloj de 10 s y una huida denegada.
+ * @param {string} via  quién lo pide (registro)
+ * @returns {Array<{combat:string, npc:string, action:string}>} lo que se hizo
+ */
+function checkStalledNpcTurns(via, { now = Date.now() } = {}) {
+  const out = [];
+  if (!state.executor) return out;
+  state.turnSince ??= new Map();
+  for (const c of game.combats ?? []) {
+    try {
+      if (!c?.started || !c.getFlag?.(MOD, "encounter") || combatClosing(c)) continue;
+      const cbt = c.combatant;
+      if (!cbt) continue;
+      const k = turnKey(c);
+      let ts = state.turnSince.get(c.id);
+      if (!ts || ts.key !== k) { ts = { key: k, at: now, fixAt: null }; state.turnSince.set(c.id, ts); }
+      const v = V1110.stalledTurn({ isNpc: !cbt.hasPlayerOwner, aiDone: state.aiDone.has(k), aiBusy: state.aiBusy.get(c.id) === k,
+        sinceMs: now - ts.at, sinceFixMs: ts.fixAt == null ? null : now - ts.fixAt });
+      if (!v.stalled) continue;
+      ts.fixAt = now;
+      out.push({ combat: c.id, npc: cbt.name, action: v.action });
+      addEvent({ type: "combat-stall-fixed", combat: c.id, scene: sceneOfCombat(c)?.name ?? null, now: cbt.name, round: c.round, stalledSec: Math.round((now - ts.at) / 1000), action: v.action, why: v.why, via });
+      if (v.action === "pasar") { state.aiDone.add(k); passTurnIf(c, k, "atascado"); }
+      else driveTurn(c, "vigilante");
+    } catch (err) { addEvent({ type: "error", where: "stall-check", msg: err.message }); }
+  }
+  return out;
 }
 
 /**
@@ -2845,6 +2925,7 @@ function checkAiWatchdogs(via) {
   // v1.1.0: plazos de las preguntas a los jugadores y del turno de los PJ (también por eventos, no solo temporizadores).
   try { combatApi?.prompts?.checkDeadlines(via); } catch (err) { /* nada */ }
   try { checkPcTurns(via); } catch (err) { /* nada */ }
+  try { checkStalledNpcTurns(via); } catch (err) { /* nada */ } // v1.1.10 (#2)
   for (const [combatId, { key, deadline }] of state.aiDeadline) {
     if (Date.now() < deadline || state.aiAbort.has(key)) continue;
     if (combatClosing({ id: combatId })) { state.aiDeadline.delete(combatId); continue; } // v1.1.4 (#12)
@@ -2859,7 +2940,9 @@ function checkAiWatchdogs(via) {
   }
 }
 
-const stillMyTurn = (combat, key) => turnKey(combat) === key && !state.aiAbort.has(key);
+// v1.1.10 (#13, log del 11/12 14:26:45): con el combate cerrándose, ningún paso más del turno (el segundo disparo del Jefe de
+// los bandidos salió tras `combat-end`).
+const stillMyTurn = (combat, key) => turnKey(combat) === key && !state.aiAbort.has(key) && !combatClosing(combat);
 
 /**
  * Turno de un hostil (v0.4.0): paso de la rotación del LLM (si hay) → plan de ataques (multiataque o ataque concreto)
@@ -3119,6 +3202,12 @@ async function npcTurn(combat, cbt, key) {
       const r = await seekUnseen(scene, combat, key, cbt, token, grid, speedFt, blockers, walls, start, pcs, resolved, tell);
       if (r) return r;
     }
+    // v1.1.10 (pendiente de la 1.1.8 #1): dos turnos seguidos sin poder acercarse → hacia el compañero más cercano que sigue
+    // en combate (log del 04/12: el Esqueleto D pasó 8 rondas quieto mientras sus compañeros luchaban).
+    if ((why === "sin-camino" || why === "sin-objetivo-visible") && (state.stuck?.get(`${combat.id}|${cbt.tokenId}`) ?? 0) >= 2 && stillMyTurn(combat, key)) {
+      const r = await approachAlly(scene, combat, key, token, grid, speedFt, blockers, walls, start, tell).catch((err) => { addEvent({ type: "error", where: "approachAlly", msg: err.message }); return null; });
+      if (r) return r;
+    }
     const txt = { "sin-camino": "no encuentra camino hasta sus enemigos", "sin-objetivo-visible": "no ve a ningún enemigo", "sin-objetivo-en-pie": "no tiene enemigos en pie" }[why];
     await tell(`<p><i>${token.name} ${txt} y espera.</i></p>`);
     return why;
@@ -3205,6 +3294,27 @@ function rememberSighting(npcToken, c, combat, grid) {
   if (!c?.token || !combat) return;
   const cell = cellOf(c.token, grid);
   state.lastSeen.set(npcToken.id, { c: cell.c, r: cell.r, pc: c.pc ?? c.token.name, combat: combat.id, at: Date.now() });
+}
+
+/**
+ * v1.1.10 (pendiente de la 1.1.8 #1): un hostil atascado se acerca al compañero vivo más cercano por camino (como mucho
+ * 4 compañeros probados, búsqueda acotada a su velocidad). → "se-acerca-al-aliado" o null.
+ */
+async function approachAlly(scene, combat, key, token, grid, speedFt, blockers, walls, start, tell) {
+  const allies = combatAllies(scene, combat, token).filter((a) => a.id !== token.id && isAlive(a))
+    .sort((a, b) => tokenDistFt(scene, token, a) - tokenDistFt(scene, token, b)).slice(0, 4);
+  let best = null;
+  for (const al of allies) {
+    const path = findPath(scene, grid, start, reachGoals(scene, grid, al, blockers, walls), blockers, walls, 4000);
+    if (path && (!best || path.costFt < best.path.costFt)) best = { al, path };
+  }
+  if (!best || !stillMyTurn(combat, key)) return null;
+  const plan = truncatePath(best.path, speedFt, blockers, grid);
+  if (plan.cells.length < 2) return null;
+  const moved = await moveWithOa(scene, token, plan.cells, grid, { combat, occ: blockers });
+  await addEvent({ type: "ai-approach-ally", npc: token.name, ally: best.al.name, from: cellXY(plan.cells[0]), to: cellXY(plan.cells.at(-1)), ft: plan.costFt, ok: moved.ok, why: "dos turnos sin poder acercarse a un PJ" });
+  await tell(`<p><i>${token.name} se reúne con ${best.al.name}.</i></p>`);
+  return "se-acerca-al-aliado";
 }
 
 async function seekUnseen(scene, combat, key, cbt, token, grid, speedFt, blockers, walls, start, pcs, resolved, tell) {
@@ -4256,6 +4366,8 @@ async function aiUtility({ scene, combat, cbt, token, actor, pcs, primary, tell 
 
 /** Punto 4: turno de huida. Se aleja de los PJ (o hacia un aliado); si al final nadie lo ve, sale del combate. */
 async function fleeTurn({ scene, combat, cbt, token, grid, speedFt, blockers, walls, start, standing, why, tell }) {
+  const t0 = Date.now();
+  const key0 = turnKey(combat); // v1.1.10 (#3): el turno en el que empezó la huida
   const pcCells = standing.map((p) => footprint(p, grid));
   const minPc = (cell) => Math.min(...pcCells.map((fc) => distToCells(cell, fc, grid)));
   const cur = minPc(start);
@@ -4266,17 +4378,33 @@ async function fleeTurn({ scene, combat, cbt, token, grid, speedFt, blockers, wa
   for (const rad of [R, Math.ceil(R / 2)]) for (let i = 0; i < 16; i++) { const a = (i / 16) * 2 * Math.PI; add(start.c + Math.round(Math.cos(a) * rad), start.r + Math.round(Math.sin(a) * rad)); }
   const allies = combatAllies(scene, combat, token);
   for (const al of allies) { const ac = cellOf(al, grid); for (const [dc, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) add(ac.c + dc, ac.r + dr); }
+  // v1.1.10 (#3, log del 11/12: el Druida B congeló el ejecutor 35 y 57 s, el Caballero A 14 s dos veces): los candidatos
+  // más alejados de los PJ primero, búsqueda de camino acotada a su velocidad, cesión del hilo cada pocos candidatos y un
+  // presupuesto de tiempo; agotado, se queda con lo mejor visto.
+  const ordered = V1110.fleeOrder(cells.map((cell) => ({ ...cell, minPcFt: minPc(cell) })));
   const opts = [];
-  for (const cell of cells) {
-    const path = findPath(scene, grid, start, new Set([ckey(cell.c, cell.r)]), blockers, walls, 8000);
+  let evaluated = 0, budgetHit = false;
+  for (const cell of ordered) {
+    if (V1110.fleeBudgetSpent({ elapsedMs: Date.now() - t0, found: opts.length })) { budgetHit = true; break; }
+    if (evaluated && evaluated % 4 === 0) await new Promise((r) => setTimeout(r, 0));
+    if (!stillMyTurn(combat, key0)) break;
+    evaluated += 1;
+    const path = findPath(scene, grid, start, new Set([ckey(cell.c, cell.r)]), blockers, walls, 4000, { maxCostFt: speedFt });
     if (!path || path.costFt > speedFt + 1e-6) continue;
     const seenByPc = standing.some((p) => !wallsBlock(scene, "sight", tokenCenter(p, scene), cellCenter(cell, grid), p.level ?? null).blocked);
     const nearAllyFt = allies.length ? Math.min(...allies.map((al) => cellDistFt(cell, cellOf(al, grid), grid))) : null;
-    opts.push({ ...cell, costFt: path.costFt, minPcFt: minPc(cell), seenByPc, nearAllyFt, path });
+    opts.push({ c: cell.c, r: cell.r, costFt: path.costFt, minPcFt: cell.minPcFt, seenByPc, nearAllyFt, path });
+  }
+  const searchMs = Date.now() - t0;
+  if (!stillMyTurn(combat, key0)) {
+    await addEvent({ type: "ai-flee-aborted", npc: token.name, why: "el turno terminó durante la búsqueda", ms: searchMs, evaluated });
+    return "abortado";
   }
   const best = pickFleeCell(opts, cur);
   if (!best) { await addEvent({ type: "ai-flee-blocked", npc: token.name, why, note: "no hay sitio mejor: sigue luchando" }); return null; }
   const hpBeforeMove = Number(hpOf(token).value) || 0;
+  // v1.1.10 (#3): antes de mover, el turno sigue siendo suyo (11/12 11:28:45: el druida huyó en el turno de Darian).
+  if (!stillMyTurn(combat, key0)) { await addEvent({ type: "ai-flee-aborted", npc: token.name, why: "el turno terminó antes de moverse", ms: searchMs, evaluated }); return "abortado"; }
   oaHitsOn.delete(token.id);
   const moved = await moveWithOa(scene, token, best.path.cells, grid, { combat, occ: blockers, noOa: !!aiActions?.hasBonusDisengage(token.actor) }); // Huida ágil y similares: se retira sin provocar
   // v1.1.8 (backlog 1.1.8 #11, decisión del usuario 09/12 20:27): la huida se decide al terminar el turno, con los ataques
@@ -4288,7 +4416,8 @@ async function fleeTurn({ scene, combat, cbt, token, grid, speedFt, blockers, wa
   const stillStanding = standing.filter((p) => isAlive(p));
   const seenBy = stillStanding.filter((p) => canSee(scene, p, live).seen).map((p) => p.name);
   const seenNow = seenBy.length > 0;
-  await addEvent({ type: "ai-flee", npc: token.name, why, from: cellXY(start), to: cellXY(best), ft: best.costFt, minPcFt: best.minPcFt, seenByPcWalls: best.seenByPc, seenNow, ok: moved.ok });
+  await addEvent({ type: "ai-flee", npc: token.name, why, from: cellXY(start), to: cellXY(best), ft: best.costFt, minPcFt: best.minPcFt, seenByPcWalls: best.seenByPc, seenNow, ok: moved.ok,
+    ms: searchMs, evaluated, candidates: ordered.length, ...(budgetHit ? { budget: "agotado" } : {}) });
   const dec = V118.fleeEndOfTurn({ seenBy, alive: isAlive(live) });
   if (dec.action === "dead") return "derribado";
   await tell(`<p><i>${esc(token.name)} huye${seenNow ? ", pero aún se le ve" : ""}.</i></p>`);
@@ -4614,7 +4743,7 @@ function bodyGoals(scene, g, body, target, atk, walls) {
 }
 
 // A* para criaturas grandes. Estado = (posición, sub-bloque, paridad diagonal). Coste ×2 en las posiciones apretadas.
-function findPathBody(scene, g, start, goals, occ, maxNodes = 60000) {
+function findPathBody(scene, g, start, goals, occ, maxNodes = 60000, { maxCostFt = null } = {}) {
   const body = occ.body;
   if (!goals.size) return null;
   const o0 = Number.isFinite(start.o) ? start.o : body.startState(start.c, start.r, null);
@@ -4653,6 +4782,7 @@ function findPathBody(scene, g, start, goals, occ, maxNodes = 60000) {
         if (dc && dr) { const st = diagStep(g, cur.p); if (!st) continue; [cost, np] = st; }
         if (no >= 0) cost *= 2;
         const ng = cur.g + cost;
+        if (maxCostFt != null && ng * g.distance > maxCostFt + 1e-6) continue; // v1.1.10 (#3): no busca más allá de su velocidad
         const nk = skey(nc, nr, no, np);
         if (ng >= (best.get(nk) ?? Infinity) - 1e-9) continue;
         best.set(nk, ng);
@@ -4707,8 +4837,13 @@ function dangerCells(scene, g, token) {
   return out.size ? out : null;
 }
 
-function findPath(scene, g, start, goals, occ, walls, maxNodes = 40000) {
-  if (occ.body) return findPathBody(scene, g, start, goals, occ, maxNodes);
+/**
+ * A* de casillas. v1.1.10 (#3): `opts.maxCostFt` corta la búsqueda en ese coste real (ft): con una meta inalcanzable ya no
+ * recorre hasta `maxNodes` estados (la huida probaba ~40 metas así y congelaba el ejecutor 14–57 s, log del 11/12).
+ */
+function findPath(scene, g, start, goals, occ, walls, maxNodes = 40000, opts = {}) {
+  const maxCostFt = opts?.maxCostFt ?? null;
+  if (occ.body) return findPathBody(scene, g, start, goals, occ, maxNodes, opts);
   if (!goals.size) return null;
   if (goals.has(ckey(start.c, start.r))) return { cells: [start], costFt: 0 };
   const goalList = [...goals].map((k) => { const [c, r] = k.split(",").map(Number); return { c, r }; });
@@ -4754,6 +4889,7 @@ function findPath(scene, g, start, goals, occ, walls, maxNodes = 40000) {
       let phase = false;
       if (wallsBlock(scene, "move", a, cellCenter({ c: nc, r: nr }, g), null, walls).blocked) { if (!occ.incorporeal) continue; rough = true; phase = true; }
       if (rough) cost *= 2;
+      if (maxCostFt != null && ((cur.rg ?? 0) + cost) * g.distance > maxCostFt + 1e-6) continue; // v1.1.10 (#3)
       if (phase) (occ.phaseSteps ??= new Set()).add(`${cur.c},${cur.r}>${nc},${nr}`);
       const pen = occ.danger?.has(ckey(nc, nr)) ? zonePen : 0;
       const ng = cur.g + cost + pen;
@@ -6188,7 +6324,9 @@ async function syncUnconscious(actor) {
     const walk = Number(actor.system?.attributes?.movement?.walk) || 30;
     const scene = tokensOfActor(actor)[0]?.parent ?? null;
     await say(scene, `<p><b>${actor.name}</b> recupera la consciencia${stood ? " y se levanta" : ""}: ${stood ? `levantarse le cuesta la mitad de su velocidad (${Math.floor(walk / 2)} ft) en este turno` : "ya puede actuar"}.</p>`);
-    await addEvent({ type: "pc-unconscious", pc: actor.name, on: false, stoodUp: stood, halfSpeedFt: stood ? Math.floor(walk / 2) : null });
+    // v1.1.10 (#4): comprobar que de verdad ya no está derribado (12/12: «se levanta» y el efecto seguía dando desventaja).
+    const proneLeft = stood ? listOf(actor.effects).filter((e) => [...(e.statuses ?? [])].includes("prone") || /^(derribad[oa]|prone)$/i.test(String(e.name ?? "").trim())).map((e) => e.name) : [];
+    await addEvent({ type: "pc-unconscious", pc: actor.name, on: false, stoodUp: stood, halfSpeedFt: stood ? Math.floor(walk / 2) : null, ...(proneLeft.length ? { proneLeft } : {}) });
   }
 }
 
@@ -6333,8 +6471,9 @@ function registerHooks() {
     const left = combat.combatants.map((c) => scene?.tokens.get(c.tokenId)).filter((t) => t && !isPC(t) && isAlive(t)).map((t) => t.name);
     addEvent({ type: "combat-deleted", combat: combat.id, by: game.users.get(userId)?.name ?? null, round: combat.round, hostilesLeft: left });
   });
-  Hooks.on("updateCombat", (combat, changes) => {
+  Hooks.on("updateCombat", (combat, changes, options, userId) => {
     if (!state.executor) return;
+    if (("turn" in changes || "round" in changes) && combat?.getFlag?.(MOD, "encounter")) noteTurnChange(combat, changes, userId);
     checkAiWatchdogs("updateCombat");
     if (!("turn" in changes || "round" in changes)) return;
     // v1.1.6 (#12): red de seguridad: en cada cambio de turno se comprueba el final (un combate sin hostiles que puedan
@@ -6522,7 +6661,7 @@ function registerHooks() {
     if (user?.isGM && user.id !== game.user.id) noteGmAuthority("otro GM", user, connected); // v1.1.9 (#11)
   });
   // v1.1.9 (#11): cambios en una mazmorra hechos por otro GM.
-  Hooks.on("updateActor", (actor, changes, options, userId) => noteGmDelegate("updateActor", actor, null, userId));
+  Hooks.on("updateActor", (actor, changes, options, userId) => noteGmDelegate("updateActor", actor, null, userId, changes));
   for (const ev of ["createActiveEffect", "deleteActiveEffect"]) {
     Hooks.on(ev, (effect, options, userId) => {
       const actor = effect?.parent instanceof Actor ? effect.parent : effect?.parent?.actor;
@@ -6879,6 +7018,7 @@ let v115 = null; // v1.1.5
 let v117 = null; // v1.1.7 (#22)
 let v118 = null; // v1.1.8 (#7, #13, #14)
 let v119 = null; // v1.1.9 (#4, #8, #13, #17)
+let v1110 = null; // v1.1.10 (#6, #16, #19)
 
 /** v0.7.0: empuja un token N casillas alejándolo del atacante (maestría Empujar), sin cruzar muros ni criaturas. */
 async function pushToken(scene, fromTok, tok, cells = 2) {
@@ -7036,7 +7176,12 @@ const core = {
   startInstanceEncounters, crToXp, DIFF_LABELS, mapWarnings,
   recalcUntouchedRegions, SELECTOR: V111.SELECTOR, selectorOf: V111.selectorOf, validSelector: V111.validSelector, coverageMatrix: (sc) => coverageMatrix(sc), // v1.1.1
   llmWarmup: (why) => llmWarmup(why), flushEvents: () => flushEvents(), // v1.0.1
-  arrivalWarning: (actor) => arrivalWarning(actor) // v1.1.0
+  arrivalWarning: (actor) => arrivalWarning(actor), // v1.1.0
+  checkStalls: (via) => checkStalledNpcTurns(via), // v1.1.10 (#2): una huida denegada «no es tu turno» comprueba si está parado
+  refreshSpectator: (why) => v119?.refreshSpectatorVision(why), // v1.1.10 (#1)
+  sheetCheck: (actor, opts) => v1110?.sheetCheck(actor, opts) ?? Promise.resolve([]), // v1.1.10 (#19)
+  // v1.1.10 (#1): niebla del espectador (copia de la del creador de la sala, en el ejecutor).
+  spectatorFog: initSpectatorFog({ addEvent: (e) => addEvent(e), push: (type, payload) => ext.net?.push(type, payload), state: () => ext.store?.get() ?? { runs: {} } })
 };
 
 /**
@@ -7106,7 +7251,8 @@ if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, a
   checkCombatEnd, checkPcTurns, armPcTurn, npcHpLoss, runRiders, attackOptions, resolvePlan, getAiActions: () => aiActions, repairJson, arrivalWarning, npcSave, legendaryAfterTurn, oaAgainstPc, moveWithOa, parseEncounterRegion, mapWarnings2: mapWarnings, // v1.1.0
   onStealthRoll, conditionMods, getV113: () => v113, getV111: () => v111, // v1.1.3
   checkStealth, npcSearch, getV115: () => v115, // v1.1.5
-  getV118: () => v118, getV114: () => v114, getV117: () => v117, findPath, dangerCells, startInSightWarnings, llmChat, fleeTurn }; // v1.1.8
+  getV118: () => v118, getV114: () => v114, getV117: () => v117, findPath, dangerCells, startInSightWarnings, llmChat, fleeTurn, // v1.1.8
+  passTurnIf, checkStalledNpcTurns, noteTurnChange, getV119: () => v119, getV1110: () => v1110, approachAlly }; // v1.1.10
 
 /* ======================= Init ======================= */
 
@@ -7291,6 +7437,9 @@ Hooks.once("init", () => {
     combatApi: () => combatApi, net: () => ext.net, executorId: () => designatedExecutor()?.id ?? null, isExecutor: () => state.executor,
     notice: (userId, text) => { try { ext.net?.push?.("dg.notice", { userIds: [userId], level: "warn", text }); } catch (err) { /* sin red */ } } });
   v119.executorHooks();
+  // v1.1.10 (#6, #16, #19): Uncanny Metabolism al tirar la iniciativa, Open Hand Technique y revisión de la ficha al entrar.
+  v1110 = initV1110({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isExecutor: () => state.executor, combatApi: () => combatApi,
+    net: () => ext.net, turnKey: (c) => turnKey(c) });
   reg("dgRollAudience", {
     name: "Tiradas y mensajes de una mazmorra solo para su partida",
     hint: "Activado: las tiradas, tarjetas y avisos de una mazmorra diaria los ven solo sus jugadores, sus espectadores y los GM (también los dados 3D). Lo que el jugador ya hace privado no se toca. Desactívalo si Midi-QOL deja de aplicar algo.",
@@ -7424,7 +7573,11 @@ Hooks.once("ready", () => {
     // v1.1.4: macros de los jugadores (recargar un arma con cargador, reportar un fallo del módulo, descanso corto).
     reload: (itemName = null) => v114?.reload(itemName), reportIssue: (text = "") => v114?.report(text), shortRest: () => v114?.shortRest(),
     standUp: () => v115?.standUp(), // v1.1.5 (#5): macro «Mazmorra: levantarse»
-    gmAuthority: () => gmAuthorityStatus() // v1.1.9 (#11): quién es el GM activo y por qué
+    gmAuthority: () => gmAuthorityStatus(), // v1.1.9 (#11): quién es el GM activo y por qué
+    // v1.1.10: comprobaciones para las macros de validación (claude/macros-validacion-1.1.10.md).
+    diag1110: () => diag1110(),
+    sheetCheck: (name) => { const a = game.actors.getName(name) ?? game.actors.get(name); return a ? v1110?.sheetCheck(a, { run: "macro" }) : Promise.resolve(`no existe el actor ${name}`); },
+    stallCheck: () => checkStalledNpcTurns("macro")
   };
   // v0.7.0: hooks del cliente del combate (economía de acciones, crítico del daño extra, maestrías con Midi).
   combatApi?.clientInit(ext.net);
@@ -7434,6 +7587,7 @@ Hooks.once("ready", () => {
   v114?.clientInit(ext.net); // v1.1.4
   v115?.clientInit(ext.net); // v1.1.5
   v119?.clientInit(); // v1.1.9 (#4, #8, #13, #17)
+  v1110?.clientInit(); // v1.1.10 (#6, #16)
   trackTokenMoves(); // v1.1.9 (#16)
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
   if (game.user.isGM) Object.assign(globalThis, { poc: game.modules.get(MOD).api, npc, enc, llm });
@@ -7454,6 +7608,8 @@ Hooks.once("ready", () => {
   if (!globalThis.__MAZMORRA_TEST__) setInterval(() => { if (isExecutor()) addEvent({ type: "diag-health", ...healthSnapshot() }); }, 15 * 60 * 1000);
   if (!globalThis.__MAZMORRA_TEST__) startLagWatch(); // v1.1.9 (#14)
   if (!globalThis.__MAZMORRA_TEST__) setInterval(() => { if (isExecutor()) llmWarmup("reintento"); }, 10 * 60 * 1000); // v1.1.8 (#3)
+  if (!globalThis.__MAZMORRA_TEST__) setInterval(() => { if (isExecutor()) checkStalledNpcTurns("reloj"); }, 10 * 1000); // v1.1.10 (#2)
+  if (!globalThis.__MAZMORRA_TEST__) setInterval(() => { if (isExecutor()) core.spectatorFog.tick().catch(() => {}); }, 20 * 1000); // v1.1.10 (#1)
   // v1.0.0: migración desde el módulo de pruebas (una vez) y aviso si sigue activo.
   legacyActiveWarning(MOD);
   const clientCopied = migrateClientSettings(MOD);
