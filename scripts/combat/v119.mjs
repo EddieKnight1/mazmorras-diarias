@@ -13,6 +13,7 @@ import * as V119 from "../rules/v119.mjs";
 import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#5)
 import { inDungeon, dungeonSceneOfActor } from "../dungeon/scope.mjs";
 import { normalize, SETTING, MEMBER } from "../dungeon/state.mjs";
+import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#1, #2)
 
 const list = (c) => (c ? (Array.isArray(c) ? c : c.contents ?? [...c]) : []);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -378,8 +379,45 @@ export function initV119(ctx) {
     } catch (err) { /* solo visión */ }
   }
 
+  /* ======================= v1.1.11 (#2): indicador discreto para los que juegan ======================= */
+  function refreshSpectatorBadge() {
+    try {
+      if (game.user.isGM || !globalThis.document?.body) return;
+      const s = dgState();
+      const names = Object.fromEntries(game.users.map((u) => [u.id, u.name]));
+      const b = V1111.spectatorBadge({ runs: Object.values(s?.runs ?? {}), userId: game.user.id, memberExited: MEMBER.EXITED, names });
+      let el = document.getElementById("dg-spectator-badge");
+      if (!b.show) { el?.remove(); return; }
+      if (!el) {
+        el = document.createElement("div");
+        el.id = "dg-spectator-badge";
+        el.className = "dg-spectator-badge";
+        document.body.appendChild(el);
+      }
+      el.innerHTML = `<i class="fas fa-eye"></i> ${b.text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c])}`;
+      el.title = b.title;
+    } catch (err) { /* solo indicador */ }
+  }
+
+  /* v1.1.11 (#1): en el navegador del espectador, traza de las primeras tiradas que le llegan (si las ve y si hay Dice So Nice). */
+  const rollSeen = new Map(); // runId → n
+  function onSpectatorMessage(msg) {
+    try {
+      const run = spectatingRun();
+      if (!run || !msg?.rolls?.length) return;
+      const n = rollSeen.get(run.id) ?? 0;
+      if (n >= 3) return;
+      rollSeen.set(run.id, n + 1);
+      ctx.net?.()?.request?.("dg.trace", { step: "spectate-roll-seen", run: run.id, visible: !!msg.visible, whisperHasMe: list(msg.whisper).includes(game.user.id), whispered: list(msg.whisper).length,
+        blind: !!msg.blind, author: msg.author?.name ?? msg.user?.name ?? null, dsn: !!game.modules.get("dice-so-nice")?.active }).catch(() => {});
+    } catch (err) { /* nada */ }
+  }
+
   /* ======================= montaje ======================= */
   function clientInit() {
+    Hooks.on("updateSetting", (setting) => { if (setting?.key === `${MOD}.${SETTING}`) refreshSpectatorBadge(); }); // v1.1.11 (#2)
+    Hooks.on("createChatMessage", (msg) => onSpectatorMessage(msg)); // v1.1.11 (#1)
+    setTimeout(() => refreshSpectatorBadge(), 3000);
     Hooks.on("dnd5e.preRollAttack", (config) => onPreRollThrown(config));
     Hooks.on("dnd5e.rollAttack", (rolls, data) => onRolledThrown(rolls, data));
     Hooks.on("preCreateCombatant", (cbt, data, options, userId) => onPreCreateCombatant(cbt, data, options, userId));

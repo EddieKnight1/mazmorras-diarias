@@ -151,10 +151,23 @@ export function initV115(ctx) {
     if (value) await cbt.setFlag(MOD, "economy", value);
   }
 
+  /** v1.1.11 (#14): ¿hay abierta una ventana de tirada de esta actividad en este navegador? */
+  function rollDialogOpen(uuid) {
+    try {
+      for (const app of globalThis.foundry?.applications?.instances?.values?.() ?? []) {
+        if (app?.config?.subject?.uuid === uuid && app.rendered !== false && /RollConfigurationDialog/.test(app.constructor?.name ?? "")) return true;
+      }
+    } catch (err) { /* sin interfaz */ }
+    return false;
+  }
+
   async function onRollTimeout(uuid) {
     const w = watching.get(uuid);
     if (!w) return;
     w.timer = null;
+    // v1.1.11 (#14, log del 12/12 13:14: Yago tardó 13 s en la ventana de munición y se le devolvió la acción a los 10 s):
+    // con la ventana de tirada abierta se espera (de 5 en 5 s, hasta 2 min).
+    if (rollDialogOpen(uuid) && Date.now() - w.at < 120000) { w.timer = setTimeout(() => onRollTimeout(uuid).catch(() => {}), 5000); w.waitedDialog = true; return; }
     const cbt = cbtOf(w);
     if (!cbt) { watching.delete(uuid); return; }
     if (!w.rolled && V116.rolledSinceUse({ startedAt: w.since, rolls: rollsOf(w.activity) })) w.rolled = true; // v1.1.6 (#15)

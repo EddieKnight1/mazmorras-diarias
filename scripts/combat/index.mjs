@@ -14,6 +14,7 @@
 
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#15)
+import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#5)
 import * as P from "./pure.mjs";
 import { midiStatus, useMidi, midiConfig, npcAttackMidi, registerMidiClientHooks, registerAiRollGuard, aiRollOf, beginAiRoll, endAiRoll } from "./midi.mjs";
 import RIDERS from "../rules/rider-rules.js";
@@ -80,6 +81,8 @@ export function initCombat(ctx) {
     name: "Los hostiles abren puertas", hint: "Una puerta cerrada (no atrancada) entre el hostil y su objetivo: la abre al llegar a ella (una por turno). Inteligentes: Inteligencia 5 o más y no bestias, cienos ni plantas.",
     type: String, default: "smart", choices: { smart: "Solo los inteligentes", all: "Todos", none: "Ninguno" }
   });
+  // v1.1.11 (#11): decisión del usuario (13/12): Atacante salvaje también repite los dados extra que hace el propio arma.
+  reg("savageWeaponExtra", { name: "Atacante salvaje: también los dados extra del arma", hint: "v1.1.11: además del dado del arma, repite los dados de daño extra que da el propio arma mágica (Matadragones, Lengua de fuego…). Nunca los de rasgos o conjuros (Ataque furtivo, Hex…).", type: Boolean, default: true });
   reg("masteryAuto", { name: "Maestrías de arma automáticas (PJ)", hint: "Derribar, Debilitar, Hostigar, Ralentizar, Empujar y Rozar se aplican solas; Hender y Mella dan el ataque extra en la economía de acciones.", type: Boolean, default: true });
   // v1.1.0 (decisión del usuario, 29/11): las salvaciones de los PJ las tira el jugador en su navegador; si no responde a
   // tiempo, las tira el ejecutor.
@@ -329,7 +332,13 @@ export function initCombat(ctx) {
     const timeoutMs = Math.max(5, Number(S("pcSaveTimeoutSec", 30)) || 30) * 1000;
     // v1.1.1 (punto 30.2): ventaja por un rasgo de la ficha leído de la descripción (Ascendencia feérica contra hechizado…).
     const v = ctx.v111?.();
-    const edge = v ? v.V.saveAdvantageFor(v.saveRulesOf(tActor), conditions) : null;
+    let edge = v ? v.V.saveAdvantageFor(v.saveRulesOf(tActor), conditions) : null;
+    // v1.1.11 (#5): Esquivar da ventaja en las salvaciones de Destreza.
+    if (!edge && ability === "dex") {
+      const mv = tActor.system?.attributes?.movement ?? {};
+      const speedFt = Math.max(0, ...["walk", "fly", "swim", "climb", "burrow"].map((k) => Number(mv[k]) || 0));
+      if (V1111.dodgeDexSaveAdvantage({ statuses: [...(tActor.statuses ?? [])], speedFt })) edge = { condition: "efectos que piden Destreza (esquivando)" };
+    }
     const user = S("pcSavesInBrowser", true) ? ownerUserOf(tActor, game.users) : null;
     let asked = null;
     if (user) {
@@ -583,7 +592,8 @@ export function initCombat(ctx) {
         "economy-denied": "pc-economy-denied", "economy-revert": "pc-economy-revert", "economy-reapply": "pc-economy-reapply", // v1.1.5 (#2)
         "stealth-denied": "stealth-reroll-denied", "stealth-roll": "pc-stealth-attempt", stand: "pc-stand", "stand-declined": "pc-stand-declined", "stand-denied": "pc-stand-denied", // v1.1.5 (#1, #5)
         "roll-dialog": "pc-roll-dialog", "attack-mode-reset": "pc-attack-mode-reset", "sneak-check": "pc-sneak-check", // v1.1.6 (#18, #7)
-        "feature-denied": "pc-feature-denied" }; // v1.1.10 (#6, #16)
+        "feature-denied": "pc-feature-denied", // v1.1.10 (#6, #16)
+        "ammo-auto": "pc-ammo-auto", "target-confirm": "pc-target-confirm", "reaction-denied": "pc-reaction-denied" }; // v1.1.11 (#4, #14)
       // v1.1.6 (#3): una nota desconocida se registra (antes se descartaba sin rastro).
       const type = KINDS[data.kind] ?? "pc-note-unknown";
       const clean = {};
@@ -859,7 +869,8 @@ export function initCombat(ctx) {
       const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
       // v1.1.10 (#15, log del 12/12 23:08:45): una poción cuenta como acción adicional (2024) aunque la ficha diga otra cosa.
       const use = { activation: V1110.economyActivation({ activation: activity.activation?.type, itemType: item?.type, consumableType: item?.system?.type?.value }),
-        isWeaponAttack: isWeaponAttack(activity, item), isLight: isLight(item), identifier: identifierOf(item) };
+        isWeaponAttack: isWeaponAttack(activity, item) || !!V1111.unarmedOption({ itemIdentifier: identifierOf(item), itemName: `${item?.name ?? ""} ${item?.flags?.babele?.originalName ?? ""}`, activityName: activity?.name, activityIdentifier: activity?.identifier }), // v1.1.11 (#7)
+        isLight: isLight(item), identifier: identifierOf(item) };
       // v1.1.2 (punto 4): concesiones (Ráfaga de golpes: dos golpes por una acción adicional y un punto).
       const classLevels = Object.fromEntries(Object.entries(actor.classes ?? {}).map(([k, c]) => [k, Number(c?.system?.levels) || 0]));
       // v1.1.4 (#23, #30): Hoja sedienta da Ataque extra solo con el arma del pacto (también si la importación añadió un
@@ -1415,6 +1426,31 @@ export function initCombat(ctx) {
     } catch (err) { console.warn(`${MOD} | modo de ataque (uso)`, err); }
   }
 
+  /**
+   * v1.1.11 (#14): fija `config.ammunition` en el ataque de un PJ con un arma de munición (la elegida antes o la de
+   * `V117.pickAmmo`). Devuelve true si la deja fijada.
+   */
+  function presetAmmo(activity, config) {
+    try {
+      if (game.user.isGM || config.ammunition) return false;
+      const item = itemOf(activity);
+      const actor = activity?.actor ?? item?.actor;
+      if (!actor || actor.type !== "character" || item?.type !== "weapon") return false;
+      const props = item.system?.properties;
+      if (!(props?.has?.("amm") || (Array.isArray(props) && props.includes("amm")))) return false;
+      if (!ctx.isDungeonScene?.(tokenOfActor(actor)?.parent)) return false;
+      const ammoType = item.system?.ammunition?.type ?? null;
+      const ammo = [...(actor.items ?? [])].filter((i) => i.type === "consumable" && i.system?.type?.value === "ammo")
+        .map((i) => ({ id: i.id, name: i.name, qty: Number(i.system?.quantity) || 0, type: i.system?.type?.subtype ?? null }));
+      const selectedId = item.flags?.dnd5e?.last?.[activity.id]?.ammunition ?? null;
+      const pick = V117.pickAmmo({ ammoType, selectedId, ammo });
+      if (!pick.ok || !pick.id) return false;
+      config.ammunition = pick.id;
+      clientNote("ammo-auto", { pc: actor.name, item: item.name, ammo: pick.name, qty: pick.qty });
+      return true;
+    } catch (err) { return false; }
+  }
+
   function onPreRollMode(config, dialog) {
     try {
       const activity = config?.subject;
@@ -1426,8 +1462,11 @@ export function initCombat(ctx) {
         if (dialog && typeof dialog === "object") dialog.configure = false;
         return;
       }
+      // v1.1.11 (#14): con munición elegida (o una sola válida), sin la ventana de «elegir munición» (log del 12/12: 8 de 8
+      // ataques con el arco corto de Yago abrían el diálogo de dnd5e).
+      const ammoSet = presetAmmo(activity, config);
       const d = attackModeFor(activity, { current: config.attackMode ?? null });
-      if (!d) return;
+      if (!d) { if (ammoSet && dialog && typeof dialog === "object") dialog.configure = false; return; }
       if (d.mode) {
         config.attackMode = d.mode;
         // v1.1.3 (#6): el mismo modo para el daño que tire Midi en este uso.
@@ -1650,7 +1689,23 @@ export function initCombat(ctx) {
         const before = parts[i];
         parts[i] = V112.savageFormula(before);
         r0.parts = parts;
-        clientNote("savage", { pc: actor.name, feature: p.feat.name, option: "usado", formulaBefore: before, formulaAfter: parts[i], rule: "dados del arma dos veces, el mayor (regla de casa aprobada)" });
+        // v1.1.11 (#11, decisión del usuario 13/12: opción b): también los dados extra que hace el propio arma (las otras
+        // partes de daño de la actividad: Matadragones, Lengua de fuego…). Las bonificaciones del actor (conjuros, rasgos)
+        // van dentro de la primera tirada y no se tocan.
+        const extra = [];
+        if (S("savageWeaponExtra", true)) {
+          for (const r of config.rolls.slice(1)) {
+            const ps = [...(r?.parts ?? [])];
+            const j = ps.findIndex((f) => V112.savageFormula(f));
+            if (j < 0) continue;
+            const b = ps[j];
+            ps[j] = V112.savageFormula(b);
+            r.parts = ps;
+            extra.push(`${b} → ${ps[j]}`);
+          }
+        }
+        clientNote("savage", { pc: actor.name, feature: p.feat.name, option: "usado", formulaBefore: before, formulaAfter: parts[i], ...(extra.length ? { weaponExtra: extra } : {}),
+          rule: "dados del arma dos veces, el mayor (regla de casa aprobada); también los dados extra del propio arma (decisión 13/12)" });
       } catch (err) { console.warn(`${MOD} | Atacante salvaje`, err); }
     });
     const ONHIT_RE = /once on each of your turns when you hit|once per turn when you hit|una vez en cada uno de tus turnos,? cuando (?:impactas|golpeas|aciertas)|una vez por turno,? cuando (?:impactas|golpeas|aciertas)/i;
@@ -1846,9 +1901,30 @@ export function initCombat(ctx) {
     return ok;
   }
 
+  /** v1.1.11 (#6): avisos de la ficha de un PNJ (daño sin tipo), una vez por actor y sesión. */
+  const npcWarned = new Set();
+  async function npcSheetCheck(actor) {
+    if (!actor || actor.type !== "npc" || npcWarned.has(actor.id)) return;
+    npcWarned.add(actor.id);
+    const items = [];
+    for (const it of (actor.items?.contents ?? [...(actor.items ?? [])])) {
+      const acts = [...(it.system?.activities?.values?.() ?? Object.values(it.system?.activities ?? {}))].filter((a) => a?.type === "attack");
+      if (!acts.length) continue;
+      items.push({ name: it.name, attacks: acts.map((a) => {
+        const parts = [...(a.damage?.parts ?? [])];
+        let untyped = parts.filter((p) => !(p?.types?.size ?? p?.types?.length)).length;
+        if (a.damage?.includeBase !== false && it.system?.damage?.base && !(it.system.damage.base.types?.size ?? it.system.damage.base.types?.length) && (it.system.damage.base.number || it.system.damage.base.custom?.formula)) untyped++;
+        return { name: a.name ?? "", untypedParts: untyped };
+      }) });
+    }
+    const warnings = V1111.npcSheetWarnings(items);
+    if (warnings.length) await ctx.addEvent({ type: "npc-sheet-warnings", actor: actor.name, warnings, note: "pon el tipo de daño en la ficha (Desviar ataques y las resistencias lo necesitan)" });
+  }
+
   /** Token e imagen del actor: si uno falta y el otro existe, se copia; si faltan los dos, se registra. */
   async function ensureArt(actor) {
     if (!actor || !game.user.isGM) return { actor: actor?.name, fixed: false };
+    npcSheetCheck(actor).catch(() => {}); // v1.1.11 (#6)
     const img = actor.img, tok = actor.prototypeToken?.texture?.src;
     const [hasImg, hasTok] = await Promise.all([artExists(img), artExists(tok)]);
     if (hasImg && hasTok) return { actor: actor.name, fixed: false, ok: true };

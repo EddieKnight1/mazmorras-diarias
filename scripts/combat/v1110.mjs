@@ -9,6 +9,7 @@
 // Correlación: la oferta, por combate + combatiente; el uso desde la oferta, por la actividad (bypass de 30 s).
 
 import * as V1110 from "../rules/v1110.mjs";
+import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#9, #15)
 import { inDungeon } from "../dungeon/scope.mjs";
 import { ownerUserOf } from "./prompt.mjs";
 
@@ -130,8 +131,10 @@ export function initV1110(ctx) {
       itemIds: ids,
       items: list(actor?.items).map((i) => ({
         id: i.id, name: i.name, type: i.type, attunement: i.system?.attunement ?? null,
+        // v1.1.11 (#9, #15)
+        level: Number(i.system?.level) || 0, identifier: i.system?.identifier ?? "", originalName: i.flags?.babele?.originalName ?? "", itemActivation: i.system?.activation?.type ?? "",
         uses: { max: i.system?.uses?.max ?? null, recovery: list(i.system?.uses?.recovery).map((r) => ({ period: r?.period ?? "", type: r?.type ?? "", formula: r?.formula ?? "" })) },
-        activities: list(i.system?.activities).map((a) => ({ type: a.type, activation: a.activation?.type ?? "", targets: list(a.consumption?.targets).map((t) => ({ type: t?.type ?? "", target: t?.target ?? "" })),
+        activities: list(i.system?.activities).map((a) => ({ type: a.type, activation: a.activation?.type ?? "", override: !!a.activation?.override, spellSlot: !!a.consumption?.spellSlot, targets: list(a.consumption?.targets).map((t) => ({ type: t?.type ?? "", target: t?.target ?? "" })),
           effects: list(a.effects).length, damageTypes: list(a.damage?.parts).map((p) => list(p?.types)) })),
         effects: list(i.effects).map((e) => ({ name: e.name, transfer: !!e.transfer, disabled: !!e.disabled, seconds: Number(e.duration?.seconds ?? (e.duration?.units === "seconds" ? e.duration?.value : null)) || null,
           rounds: Number(e.duration?.rounds ?? (e.duration?.units === "rounds" ? e.duration?.value : null)) || null, changes: list(e.changes ?? e.system?.changes).length }))
@@ -142,7 +145,8 @@ export function initV1110(ctx) {
   /** Ejecutor (al llegar): avisos de ficha a los GM. No bloquea nada. */
   async function sheetCheck(actor, { run = null } = {}) {
     try {
-      const w = V1110.sheetWarnings(sheetSummary(actor));
+      const sum = sheetSummary(actor);
+      const w = [...V1110.sheetWarnings(sum), ...V1111.sheetWarnings1111(sum)].slice(0, 16); // v1.1.11 (#9, #15)
       if (!w.length) return [];
       await ctx.addEvent({ type: "dg-sheet-warnings", run, actor: actor.name, warnings: w });
       const gms = game.users.filter((u) => u.isGM && u.active && u.id !== game.user.id).map((u) => u.id);

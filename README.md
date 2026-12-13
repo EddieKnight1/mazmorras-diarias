@@ -131,6 +131,7 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   los PJ y la niebla explorada por el grupo (la del creador de la sala), sin acceso a sus fichas. Un **GM** que pulsa
   *Mirar* solo abre la escena (no cuenta como espectador); en la cuenta ejecutora sale antes un aviso, porque cambiar su
   escena puede frenar las partidas.
+  1.1.11: los que juegan ven un pequeño indicador fijo arriba («👁 Mirando: X»), sin ventanas que interrumpan.
 - **Dados y mensajes (1.1.9):** las tiradas, tarjetas y avisos de una mazmorra solo los ven sus jugadores, sus
   espectadores y los GM (ajuste *Tiradas y mensajes de una mazmorra solo para su partida*).
 - **FLEE** (en la ficha) o **Mazmorra: huir** sacan al PJ de la mazmorra. Gasta la partida y no da recompensas.
@@ -160,6 +161,15 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   reacción, sale una ventana **antes de tirar el daño** (20 s): *Desviar* tira 1d10 + Des + nivel de monje y lo resta.
   Si el daño queda en 0, te quedan puntos de concentración y hay criaturas a 5 ft, puedes redirigirlo (1 punto) a una de
   ellas: la lista sale marcada con tu objetivo solo si está a 5 ft. Funciona con Midi y en el modo alternativo.
+- **Reacciones (1.1.11):** el módulo te ofrece la reacción cuando toca, con una ventana de 15 s (el ataque espera):
+  *Escudo* cuando te aciertan (+5 CA, también contra ese ataque); *Palabras cortantes* y *Púas plateadas* cuando un
+  enemigo que ves a 60 ft acierta a cualquiera del grupo (también a ti), si te queda un uso de *Inspiración bárdica* o
+  un espacio de conjuro; *Esquiva asombrosa* y *Absorber elementos* con el daño ya tirado; *Reprensión infernal* después
+  de recibirlo. Gasta tu reacción y el recurso. Durante un combate de la mazmorra no se pueden usar desde la ficha (para
+  que no se usen fuera de su momento). Ajustes *Reacciones de los jugadores* y *segundos para contestar*.
+- **Esquivar (1.1.11):** con *Esquivar* (o *Patient Defense*) las criaturas te atacan con desventaja si las ves.
+- **Atacante salvaje (1.1.11):** también repite los dados extra que hace el propio arma mágica (Matadragones, Lengua de
+  fuego…), nunca los de rasgos o conjuros (ajuste *Atacante salvaje: también los dados extra del arma*).
 - **Librarte de un estado (1.1.2):** si empiezas tu turno *Agarrado* o *Apresado*, una ventana te ofrece liberarte con
   Atletismo o Acrobacias contra la CD de escape (gasta tu acción). Al terminar tu turno, si un estado permite repetir la
   salvación, se te pide la tirada.
@@ -330,6 +340,9 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
   carpetas viejas se borran a mano). Si no se pueden escribir archivos, vuelve al modo antiguo (ajuste del mundo).
   1.1.10: antes reintenta tres veces (5, 15 y 60 s, `log-retry`) y, desde el modo antiguo, prueba a volver a los
   archivos cada 10 min (`log-restored`).
+  1.1.11: *Exportar registro* lee siempre los archivos del disco **y** el ajuste del mundo (antes, uno u otro según el
+  modo del momento) y dice en la cabecera (`log.sources`, `log.gaps`) de dónde sale cada cosa y los huecos. Funciona
+  desde cualquier GM aunque GM-Auto esté cerrado. Al cerrar GM-Auto se sube el último lote (`executor-stop`).
 - **Nuevo en la 1.1.10: revisión de la ficha al entrar.** El ejecutor avisa por susurro a los GM (y `dg-sheet-warnings`)
   de datos mal importados: efectos con duración que se transfieren a la ficha (siempre activos), rasgos con usos que su
   activación no gasta, consumos sin destino, daño sin tipo, sintonía «NaN», recuperaciones mal importadas. No bloquea.

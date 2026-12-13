@@ -184,6 +184,8 @@ export function initDungeon(baseCore) {
     net.on("dg.notice", (msg) => ui.notifications?.[msg.level === "warn" ? "warn" : msg.level === "error" ? "error" : "info"](msg.text, { permanent: msg.level !== "info" }));
     net.on("dg.open-ui", () => DungeonSelectApp.open());
     // v1.1.10 (#1): el ejecutor ha copiado la niebla del creador de la sala al espectador.
+    // v1.1.11 (#2b): el ejecutor pide al creador de la sala que guarde su exploración (para copiarla al espectador).
+    net.on("dg.fog-save", (msg) => { try { if (canvas?.scene?.id === msg.sceneId) Promise.resolve(canvas.fog?.save?.() ?? canvas.fog?.commit?.()).catch(() => {}); } catch (err) { /* sin lienzo */ } });
     net.on("dg.fog-reload", (msg) => { try { if (canvas?.scene?.id === msg.sceneId) Promise.resolve(canvas.fog?.load?.()).catch(() => {}); } catch (err) { /* sin lienzo */ } });
     // v1.1.0 (punto 19): ventana del reparto del botín.
     lootClient = initLootVoteClient(net, MOD);

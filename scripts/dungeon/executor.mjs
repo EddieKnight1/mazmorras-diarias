@@ -341,7 +341,8 @@ export class Executor {
         // v0.6.1.1: traza del cliente (ya queda en dg-request, nivel debug). v1.1.10 (#1): las del espectador, también como
         // evento propio (`dg-spectate-view`, `dg-spectate-vision-empty`) para verlas con el nivel *info*.
         const step = String(data?.step ?? "");
-        if (/^spectate-/.test(step)) this.event({ ...Object.fromEntries(Object.entries(data ?? {}).filter(([k]) => k !== "step").slice(0, 10)), type: step, user: this.userName(userId) });
+        // v1.1.11 (#4, #7, #14): también las de reacciones fuera de su momento, Empujar/Agarrar y la confirmación de objetivos.
+        if (/^(spectate-|pc-reaction-denied$|pc-shove$|pc-target-confirm$)/.test(step)) this.event({ ...Object.fromEntries(Object.entries(data ?? {}).filter(([k]) => k !== "step").slice(0, 12)), type: step, user: this.userName(userId) });
         return { ok: true };
       }
       case "dg.flee": return this.reqFlee(userId, data);

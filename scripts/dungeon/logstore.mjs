@@ -16,6 +16,7 @@
 
 import * as V117 from "../rules/v117.mjs";
 import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#11)
+import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#3)
 
 const SUMMARY_CAP = 300;
 const SETTING_CAP = 4000;
@@ -32,6 +33,9 @@ const RECENT_CAP = 5000;
  * @property {() => any} filePicker   clase FilePicker de Foundry (o null en Node)
  * @property {() => (Record<string,string>|string[]|null)} [allowedExtensions]   `CONST.UPLOADABLE_FILE_EXTENSIONS`
  * @property {(text: string) => void} [notifyGM]   aviso al GM (una vez por sesión)
+ * @property {(o: { dir: string, name: string, text: string, keepalive?: boolean }) => Promise<{ ok: boolean, status: number|null, message: string|null }>} [rawUpload]
+ *   v1.1.11 (#3): subida directa a la ruta `upload` de Foundry (para saber el estado HTTP de un fallo y para el último lote
+ *   al cerrar la pestaña). Sin ella (Node), no se usa.
  */
 
 export class LogStore {
@@ -98,7 +102,7 @@ export class LogStore {
     const first = !this.fallbackWhy;
     this.fallbackWhy = why;
     if (first) {
-      const note = { t: Date.now(), iso: new Date().toISOString(), type: "log-fallback", why: String(why).slice(0, 200), note: "no se pudieron escribir los archivos del registro: se guarda en el ajuste del mundo (modo antiguo)" };
+      const note = { t: Date.now(), iso: new Date().toISOString(), type: "log-fallback", why: String(why).slice(0, 200), status: this.lastFailure?.status ?? null, bytes: this.lastFailure?.bytes ?? null, path: this.lastFailure?.path ?? null, note: "no se pudieron escribir los archivos del registro: se guarda en el ajuste del mundo (modo antiguo)" };
       this.recent.push(note);
       this.pending.push(note);
     }
@@ -122,9 +126,24 @@ export class LogStore {
     await this.ensureDir(p.dir.split("/").slice(0, -1).join("/"));
     await this.ensureDir(p.dir);
     await this.ensureDir(p.dayDir);
-    const file = new File([V117.toJsonArray(batch)], p.name, { type: "application/json" });
-    const res = await FP.upload("data", p.dayDir, file, {}, { notify: false });
-    if (res === false || res?.status === "error") throw new Error(`${res?.message ?? "subida rechazada"}${res?.status ? ` (estado ${res.status})` : ""}`);
+    const text = V117.toJsonArray(batch);
+    const file = new File([text], p.name, { type: "application/json" });
+    let res;
+    try { res = await FP.upload("data", p.dayDir, file, {}, { notify: false }); } catch (err) { res = { status: "error", message: String(err?.message ?? err) }; }
+    if (res === false || res?.status === "error") {
+      // v1.1.11 (#3): FilePicker solo devuelve `false`; una subida directa del mismo lote dice el estado HTTP. Si esa
+      // funciona, el lote queda guardado igualmente.
+      let http = null;
+      if (this.d.rawUpload) {
+        try {
+          http = await this.d.rawUpload({ dir: p.dayDir, name: p.name, text });
+          if (http?.ok) { this.stats.chunks++; this.stats.rawSaves = (this.stats.rawSaves ?? 0) + 1; return; }
+        } catch (err) { http = { ok: false, status: null, message: String(err?.message ?? err) }; }
+      }
+      const f = V1111.uploadFailure({ result: res, http, bytes: text.length, path: `${p.dayDir}/${p.name}`, online: globalThis.navigator?.onLine ?? null });
+      this.lastFailure = { ...f, at: new Date().toISOString() };
+      throw new Error(f.why);
+    }
     this.stats.chunks++;
   }
 
@@ -140,6 +159,7 @@ export class LogStore {
       if (!this.pending.length || !this.d.isExecutor()) return;
       const t0 = Date.now();
       let mode = await this.resolveMode();
+      const batchExtra = [];
       if (mode === "files" && t0 < this.retryAt && this.pending.length < RETRY_PENDING_CAP) return; // v1.1.10 (#11): esperando para reintentar
       // v1.1.10 (#11): en el modo antiguo por un fallo, cada 10 min se prueba a volver a los archivos.
       if (mode === "setting" && V1110.logTryFilesAgain({ by: this.fallbackBy, sinceMs: t0 - this.fallbackAt, wantFiles: this.config().storage === "files" })) {
@@ -151,9 +171,14 @@ export class LogStore {
           this.fallbackWhy = null;
           this.uploadFails = 0;
           this.recent.push({ t: t0, iso: new Date(t0).toISOString(), type: "log-restored", note: "se vuelve a guardar en archivos" });
-        } catch (err) { /* sigue en el ajuste */ }
+        } catch (err) {
+          // v1.1.11 (#3, log del 13/12: 3 h en el ajuste sin saber por qué): cada intento fallido se anota.
+          const e = { t: Date.now(), iso: new Date().toISOString(), type: "log-restore-failed", why: String(err?.message ?? err).slice(0, 200), status: this.lastFailure?.status ?? null };
+          this.recent.push(e);
+          batchExtra.push(e);
+        }
       }
-      const batch = this.pending.splice(0);
+      const batch = [...this.pending.splice(0), ...batchExtra];
       try {
         if (mode === "files") {
           try {
@@ -196,33 +221,61 @@ export class LogStore {
   }
 
   /**
-   * Eventos guardados en archivos de los últimos `days` días (UTC), más los de la sesión que aún no estén en archivo.
-   * @param {{ days?: number, since?: number|null }} o
-   * @returns {Promise<object[]>}
+   * Eventos guardados de los últimos `days` días (UTC): **archivos + ajuste del mundo + memoria**, sin duplicados y en
+   * orden. v1.1.11 (#3): hasta la 1.1.10 se leían los archivos o el ajuste según el modo de este momento, nunca los dos
+   * (la descarga del 13/12, en modo antiguo, no traía ningún archivo; la del 12/12, nada del ajuste).
+   * @param {{ days?: number, since?: number|null, until?: number|null }} o
+   * @returns {Promise<{ events: object[], sources: { files: number, setting: number, memory: number, duplicates: number, filesRead: number, filesBad: number, days: string[] } }>}
    */
-  async collect({ days = 3, since = null } = {}) {
-    await this.flush();
-    const mode = await this.resolveMode();
-    if (mode !== "files") return [...(this.d.get("events") ?? []), ...this.pending].filter((e) => !since || (e.t ?? 0) >= since);
+  async collectAll({ days = 3, since = null, until = null } = {}) {
+    try { await this.flush(); } catch (err) { /* lo que no se pudo guardar sigue en memoria */ }
+    const now = until ?? Date.now();
+    const from = Math.max(since ?? 0, now - Math.max(1, Math.floor(days)) * 86400000);
     const FP = this.d.filePicker();
-    const out = [];
-    const today = Date.now();
-    for (let i = Math.max(1, Math.floor(days)) - 1; i >= 0; i--) {
-      const dayDir = V117.logChunkPath({ base: this.base(), at: today - i * 86400000 }).dayDir;
-      let files = [];
-      try { files = (await FP.browse("data", dayDir))?.files ?? []; } catch (err) { continue; }
-      for (const f of [...files].sort()) {
-        if (!/\.jsonl?$/.test(f)) continue; // v1.1.8: `.json` (y `.jsonl` por compatibilidad)
-        try { const txt = await (await fetch(f, { cache: "no-store" })).text(); out.push(...V117.fromJsonArray(txt)); } catch (err) { /* archivo ilegible */ }
+    const fromFiles = [];
+    let filesRead = 0;
+    let filesBad = 0;
+    const dayList = V1111.logDaysBetween({ fromMs: from, toMs: now });
+    if (FP && this.config().storage === "files") {
+      for (const day of dayList) {
+        let files = [];
+        try { files = (await FP.browse("data", `${this.base()}/${day}`))?.files ?? []; } catch (err) { continue; }
+        for (const f of [...files].sort()) {
+          if (!/\.jsonl?$/.test(f)) continue; // v1.1.8: `.json` (y `.jsonl` por compatibilidad)
+          try { const txt = await (await fetch(f, { cache: "no-store" })).text(); fromFiles.push(...V117.fromJsonArray(txt)); filesRead++; } catch (err) { filesBad++; }
+        }
       }
     }
-    out.sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
-    return out.filter((e) => !since || (e.t ?? 0) >= since);
+    const setting = [...(this.d.get("events") ?? [])];
+    const memory = [...this.recent, ...this.pending];
+    const m = V1111.mergeLogEvents(fromFiles, setting, memory);
+    const events = m.events.filter((e) => (e.t ?? 0) >= from && (e.t ?? 0) <= now + 60000);
+    return { events, sources: { files: m.counts[0], setting: m.counts[1], memory: m.counts[2], duplicates: m.duplicates, filesRead, filesBad, days: dayList } };
+  }
+
+  /** Compatibilidad (1.1.7–1.1.10): solo la lista de eventos. */
+  async collect(o = {}) { return (await this.collectAll(o)).events; }
+
+  /**
+   * v1.1.11 (#3): al cerrar o recargar la pestaña, se intenta guardar lo pendiente sin esperar (subida directa con
+   * `keepalive`). Si no cabe o no hay subida directa, va al ajuste del mundo (sin esperar la respuesta).
+   * @returns {"files"|"setting"|"nothing"}
+   */
+  flushOnUnload() {
+    if (!this.pending.length || !this.d.isExecutor()) return "nothing";
+    const batch = this.pending.splice(0);
+    const text = V117.toJsonArray(batch);
+    if (this.mode === "files" && this.d.rawUpload && V1111.fitsKeepalive(text.length)) {
+      const p = V117.logChunkPath({ base: this.base(), at: Date.now(), seq: this.seq++ });
+      try { this.d.rawUpload({ dir: p.dayDir, name: p.name, text, keepalive: true }); return "files"; } catch (err) { /* al ajuste */ }
+    }
+    try { this.appendSetting(batch, SETTING_CAP); } catch (err) { /* nada */ }
+    return "setting";
   }
 
   status() {
     const avg = this.stats.flushMs.length ? Math.round(this.stats.flushMs.reduce((s, x) => s + x, 0) / this.stats.flushMs.length) : null;
-    return { mode: this.mode ?? this.config().storage, fallbackWhy: this.fallbackWhy, folder: this.base(), level: this.config().level, ...this.stats, flushMs: undefined, avgFlushMs: avg, recent: this.recent.length, pending: this.pending.length };
+    return { mode: this.mode ?? this.config().storage, fallbackWhy: this.fallbackWhy, lastFailure: this.lastFailure ?? null, folder: this.base(), level: this.config().level, ...this.stats, flushMs: undefined, avgFlushMs: avg, recent: this.recent.length, pending: this.pending.length };
   }
 
   async clear() {

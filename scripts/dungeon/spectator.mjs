@@ -22,14 +22,27 @@ export function initSpectatorFog(ctx) {
   const fogClass = () => globalThis.CONFIG?.FogExploration?.documentClass ?? globalThis.FogExploration ?? null;
 
   /** Exploración guardada de un usuario en una escena (o null). Prueba las tres formas de consulta de v11–v14. */
+  // v1.1.11 (#2b, log del 12/12 10:28–10:34: 19 «el creador aún no ha explorado nada»): se anota qué consulta respondió
+  // y qué devolvió, para saber si falla la consulta o es que el jugador aún no ha guardado su exploración.
+  const lookups = new Map(); // `${sceneId}|${userId}` → resumen de la última consulta
   async function load(sceneId, userId) {
     const cls = fogClass();
+    const info = { cls: !!cls, tried: [] };
+    lookups.set(`${sceneId}|${userId}`, info);
     if (!cls) return null;
     const q = { scene: sceneId, user: userId };
-    try { if (typeof cls.getDocuments === "function") { const r = await cls.getDocuments(q); if (r?.length) return r[0]; } } catch (err) { /* sigue */ }
-    try { if (typeof cls.load === "function") { const r = await cls.load(q); if (r) return r; } } catch (err) { /* sigue */ }
-    try { if (typeof cls.get === "function") { const r = await cls.get(q); if (r) return r; } } catch (err) { /* sigue */ }
-    return null;
+    const attempt = async (name, fn) => {
+      try { const r = await fn(); const doc = Array.isArray(r) ? r[0] ?? null : r ?? null; info.tried.push(`${name}:${Array.isArray(r) ? r.length : doc ? 1 : 0}`); return doc; }
+      catch (err) { info.tried.push(`${name}:error ${String(err?.message ?? err).slice(0, 60)}`); return null; }
+    };
+    let doc = null;
+    if (typeof cls.getDocuments === "function") doc = await attempt("getDocuments", () => cls.getDocuments(q));
+    if (!doc && typeof cls.getDocuments === "function") doc = await attempt("getDocuments(query)", () => cls.getDocuments({ query: q }));
+    if (!doc && typeof cls.load === "function") doc = await attempt("load", () => cls.load(q));
+    if (!doc && typeof cls.get === "function") doc = await attempt("get", () => cls.get(q));
+    info.found = !!doc;
+    info.explored = doc ? (typeof doc.explored === "string" ? doc.explored.length : doc.explored ? 1 : 0) : 0;
+    return doc;
   }
 
   /**
@@ -46,7 +59,11 @@ export function initSpectatorFog(ctx) {
         if (scene?.fog?.exploration === false) out = { ok: false, why: "la escena no guarda la exploración" };
         else {
           const src = await load(run.sceneId, from);
-          if (!src?.explored) out = { ok: false, why: "el creador aún no ha explorado nada" };
+          if (!src?.explored) {
+            // v1.1.11 (#2b): se pide al navegador del creador que guarde su exploración; el reloj vuelve a intentarlo.
+            ctx.push("dg.fog-save", { userIds: [from], sceneId: run.sceneId });
+            out = { ok: false, why: src ? "la exploración del creador está vacía" : "no se encuentra la exploración del creador (se le pide que la guarde)", lookup: lookups.get(`${run.sceneId}|${from}`) ?? null };
+          }
           else {
             const key = `${run.sceneId}|${userId}`;
             const ts = src.timestamp ?? src._source?.timestamp ?? null;

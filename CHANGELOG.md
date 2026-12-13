@@ -2,6 +2,52 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.11] - 2026-12-13
+
+Backlog 1.1.11 (`claude/backlog-1.1.11.md`): registros del 10–13/12 (ZIP con los 1552 archivos de la carpeta del registro),
+prueba del modo espectador, comentarios de Xajmar, Byorj, Balandil y PXE65788, y decisiones del usuario del 13/12
+(Cutting Words y Silvery Barbs siempre que se puedan usar; también Shield, Hellish Rebuke, Absorb Elements y Uncanny
+Dodge; aviso del espectador discreto y solo para los que juegan; Atacante salvaje con los dados extra del arma; sin cambios
+en el Docker ni en Chromium). Reglas puras en `rules/v1111.mjs` (`tests/v1111.test.mjs`); reacciones en
+`combat/v1111.mjs`. `tests/v1110.test.mjs` reescrito (las pruebas de la 1.1.10 no llegaron al repositorio).
+
+### Added
+- **Reacciones de los jugadores (4, GRAVE):** ventana del módulo cuando toca: *Shield*, *Cutting Words* y *Silvery Barbs*
+  tras un ataque que acierta (también contra aliados a 60 ft, si la regla lo permite); *Uncanny Dodge* y *Absorb
+  Elements* con el daño tirado; *Hellish Rebuke* tras recibirlo. El módulo comprueba la reacción y el recurso (uso de
+  *Bardic Inspiration*, espacio o usos del objeto), tira, gasta y aplica (el impacto puede pasar a fallo). Desde la ficha
+  no se pueden usar durante un combate de la mazmorra, y Midi ya no las ofrece por su cuenta. Ajustes `pcReactions` y
+  `reactionPromptSec`. Trazas `pc-reaction-offer`, `pc-reaction`, `pc-reaction-denied`.
+- **Aviso discreto del espectador (2):** los que juegan ven un pequeño indicador fijo «👁 Mirando: X» (sin ventanas).
+- **Empujar y Agarrar (7):** el jugador ve el resultado de la salvación del objetivo (`pc-shove`); cuentan como un ataque
+  de la acción de Atacar.
+- **Avisos de fichas (6, 9, 15):** daño sin tipo en los PNJ (`npc-sheet-warnings`); conjuros de dote que se lanzan sin
+  gastar nada; reacciones que no son reacción; *Healing Word* que no es acción adicional.
+- **Registro (3, 14):** `executor-stop` al cerrar GM-Auto; `pc-ammo-auto`, `pc-target-confirm`, `spectate-roll-seen`,
+  `llm-order`.
+
+### Fixed
+- **Esquivar (5, GRAVE):** los ataques de la IA (y los de oportunidad) contra un PJ que esquiva (`dodging`, también
+  *Patient Defense*) tienen desventaja si ve al atacante; ventaja en las salvaciones de Destreza que pide el módulo.
+- **Descarga del registro (3):** lee los archivos de disco **y** el ajuste del mundo **y** la memoria, sin duplicados; la
+  cabecera dice de dónde sale cada cosa y los huecos. Al cerrar la pestaña, el último lote se sube sin esperar. Si
+  FilePicker rechaza la subida, una subida directa dice el estado HTTP (y guarda el lote si funciona); cada intento
+  fallido de volver a archivos queda anotado.
+- **Daño sin tipo (6):** *Deflect Attacks* toma el tipo del arma base (o del nombre) cuando el daño de un ataque con arma no
+  lo tiene (Daga umbría del Familiar vampírico).
+- **Munición (14):** el ataque con un arma de munición ya no abre la ventana de «elegir munición» si hay una válida; la
+  devolución de la acción espera mientras la ventana de tirada siga abierta.
+- **Conjuro sin coste (9):** un conjuro de nivel ≥ 1 con los usos agotados que la actividad no gasta no se puede lanzar.
+- **Niebla del espectador (2b):** si no se encuentra la exploración del creador, se le pide que la guarde, y se anota qué
+  consulta respondió.
+- **LLM (8):** los backends que están calentando o fallaron el último calentamiento van detrás de los sanos (el GTX 1660
+  hacía esperar 45 s cada combate).
+- **Ruido (10):** `gm-delegate` no anota los cambios de dnd5e (`lastMovedToken`) ni de *BG3 HUD*.
+
+### Changed
+- **Atacante salvaje (11, decisión del usuario 13/12):** también repite los dados extra que hace el propio arma
+  (Matadragones, Lengua de fuego…); nunca los de rasgos o conjuros. Ajuste `savageWeaponExtra`.
+
 ## [1.1.10] - 2026-12-12
 
 Backlog 1.1.10: logs del 11/12 (seis partidas: Ruvana, Aren, Xandor, Darian, Gumersindo, Laker), el modo espectador que

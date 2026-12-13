@@ -108,8 +108,10 @@ import { initV118 } from "./combat/v118.mjs"; // v1.1.8 (#7, #13, #14)
 import * as V118 from "./rules/v118.mjs"; // v1.1.8
 import * as V119 from "./rules/v119.mjs"; // v1.1.9
 import * as V1110 from "./rules/v1110.mjs"; // v1.1.10
+import * as V1111 from "./rules/v1111.mjs"; // v1.1.11
 import { installGmAuthority } from "./dungeon/gm-authority.mjs"; // v1.1.9 (#11)
 import { initV119 } from "./combat/v119.mjs";
+import { initV1111 } from "./combat/v1111.mjs"; // v1.1.11 (#4)
 import { initV1110 } from "./combat/v1110.mjs"; // v1.1.10 (#6, #16, #19) // v1.1.9 (#4, #8, #13, #17)
 import { initSpectatorFog } from "./dungeon/spectator.mjs"; // v1.1.10 (#1)
 import { LogStore } from "./dungeon/logstore.mjs"; // v1.1.7 (#30, #33, #34)
@@ -119,7 +121,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.10";
+const VERSION = "1.1.11";
 
 const state = {
   startedAt: Date.now(),
@@ -224,10 +226,12 @@ function noteGmDelegate(kind, actor, doc, userId, changes = null) {
   if (!author?.isGM || userId === game.user.id) return; // lo normal: cambios de jugadores o del propio ejecutor
   const scene = actor ? dungeonSceneOfActor(actor, game.scenes) : null;
   const now = Date.now();
-  if (!V119.shouldLogGmDelegate({ authorId: userId, authorIsGM: !!author?.isGM, executorId: game.user.id, inDungeon: !!scene, lastAt: gmDelegateLast.get(userId) ?? null, now })) return;
-  gmDelegateLast.set(userId, now);
   // v1.1.10 (#12): qué cambió (log del 11/12: xajmar-dm tocaba cada PNJ recién colocado y no se sabía qué).
   const keys = changes ? V1110.changedKeys(changes, { max: 12 }) : [];
+  // v1.1.11 (#10): dnd5e (`lastMovedToken`) y BG3 HUD (`selectedPassives`) en la cuenta Gamemaster: sin efecto, no se anota.
+  if (V1111.harmlessGmChange(keys)) return;
+  if (!V119.shouldLogGmDelegate({ authorId: userId, authorIsGM: !!author?.isGM, executorId: game.user.id, inDungeon: !!scene, lastAt: gmDelegateLast.get(userId) ?? null, now })) return;
+  gmDelegateLast.set(userId, now);
   const hp = changes?.system?.attributes?.hp ? { value: changes.system.attributes.hp.value ?? null, max: changes.system.attributes.hp.max ?? null } : null;
   addEvent({ type: "gm-delegate", user: author?.name ?? userId, kind, actor: actor?.name ?? null, doc: doc ?? null, scene: scene?.name ?? null, activeGM: game.users.activeGM?.name ?? null,
     ...(keys.length ? { keys } : {}), ...(hp ? { hp } : {}),
@@ -316,8 +320,27 @@ const logStore = new LogStore({
   filePicker: () => (globalThis.__MAZMORRA_TEST__ ? null : (foundry.applications?.apps?.FilePicker?.implementation ?? globalThis.FilePicker ?? null)),
   // v1.1.8 (#10): extensiones que Foundry deja subir y aviso único al GM si el registro vuelve al ajuste del mundo.
   allowedExtensions: () => globalThis.CONST?.UPLOADABLE_FILE_EXTENSIONS ?? null,
-  notifyGM: (text) => { try { if (game.user?.isGM) ui.notifications?.warn?.(`${MOD}: ${text}`); } catch (err) { /* nada */ } }
+  notifyGM: (text) => { try { if (game.user?.isGM) ui.notifications?.warn?.(`${MOD}: ${text}`); } catch (err) { /* nada */ } },
+  rawUpload: globalThis.__MAZMORRA_TEST__ ? null : rawUpload // v1.1.11 (#3)
 });
+
+/**
+ * v1.1.11 (#3): sube un archivo de texto directamente a la ruta `upload` de Foundry (como hace FilePicker), para conocer el
+ * estado HTTP cuando FilePicker solo devuelve `false`, y para enviar el último lote al cerrar la pestaña (`keepalive`).
+ * @param {{ dir: string, name: string, text: string, keepalive?: boolean }} o
+ * @returns {Promise<{ ok: boolean, status: number|null, message: string|null }>}
+ */
+async function rawUpload({ dir, name, text, keepalive = false }) {
+  const route = foundry.utils?.getRoute?.("upload") ?? "upload";
+  const fd = new FormData();
+  fd.set("source", "data");
+  fd.set("target", dir);
+  fd.set("upload", new File([text], name, { type: "application/json" }));
+  const res = await fetch(route, { method: "POST", body: fd, keepalive, credentials: "same-origin" });
+  let message = null;
+  try { const j = await res.json(); message = j?.message ?? j?.error ?? null; if (j?.error) return { ok: false, status: res.status, message }; } catch (err) { /* sin JSON */ }
+  return { ok: res.ok, status: res.status, message };
+}
 
 function addEvent(e) {
   const entry = { t: Date.now(), iso: new Date().toISOString(), vis: globalThis.document?.visibilityState ?? null, ...e };
@@ -2444,6 +2467,15 @@ function conditionMods(scene, attacker, target, distFt = null) {
       else { out.disadvantage = true; out.why.push(`${target.name} derribado (a más de 5 ft)`); }
     }
     for (const s of ADV_AGAINST) if (T(s)) { out.advantage = true; out.why.push(`${target.name} ${STATUS_ES[s]}`); }
+    // v1.1.11 (#5): Esquivar / Patient Defense (estado `dodging`): desventaja si el objetivo ve al atacante y puede moverse.
+    if (T("dodging")) {
+      const statuses = [...(target.actor?.statuses ?? [])];
+      const mv = target.actor?.system?.attributes?.movement ?? {};
+      const speedFt = Math.max(0, ...["walk", "fly", "swim", "climb", "burrow"].map((k) => Number(mv[k]) || 0));
+      const dg = V1111.dodgeDisadvantage({ statuses, speedFt, seesAttacker: canSee(scene, target, attacker).seen });
+      if (dg.applies) { out.disadvantage = true; out.why.push(`${target.name} esquivando`); }
+      else if (dg.why) out.why.push(`${target.name}: ${dg.why}`);
+    }
     if (near && AUTO_CRIT_5FT.some(T)) out.autoCrit = true;
     // v1.1.3 (backlog 1.1.3 #4): Armadura adamantina (o efecto sin críticos): tampoco hay crítico automático.
     if (out.autoCrit) { const imm = v113?.critImmunityOf(target.actor); if (imm) { out.autoCrit = false; out.critImmune = imm; } }
@@ -4104,6 +4136,8 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
       if (r.applied && isPC(targetToken)) await onPcDamaged(targetToken.actor, r.before, r.after, r.raw, r.crit).catch((err) => addEvent({ type: "error", where: "onPcDamaged", msg: err.message }));
       // v1.1.4 (#14, #18, #30): concentración del PJ, Curse Magic y efectos condicionados tras el daño real.
       await v114?.afterNpcHit({ scene, attacker: token, target: targetToken, activity, before: r.before, after: r.after, raw: r.raw, melee: pick.mode === "melee", via: "midi" }).catch((err) => addEvent({ type: "error", where: "v114-after-hit", msg: err.message }));
+      // v1.1.11 (#4): Hellish Rebuke tras recibir el daño.
+      if (r.applied && isPC(targetToken)) await v1111?.afterDamaged({ scene, attacker: token, target: targetToken, before: r.before, after: r.after, execId: `${r.workflowId}|${targetToken.id}`, via: "midi" }).catch((err) => addEvent({ type: "error", where: "v1111-damaged", msg: err.message }));
       if (isInvisible(token)) await endInvisibility(token, "causa daño");
       await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis2}: <b>${r.crit ? "¡crítico!" : "impacta"}</b>, ${r.raw} de daño (${targetToken.name}: ${hpOf(targetToken).value}/${hpOf(targetToken).max} PG).</p>`);
       await runRiders({ scene, token, targetToken, activity, damageTaken: Math.max(0, (r.before ?? 0) - (r.after ?? 0)), midi: { used: true, saves: r.saves } });
@@ -4147,12 +4181,28 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
     await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis} (${roll.total} vs CA ${ac}): <b>falla</b>.</p>`);
     return "falla";
   }
+  // v1.1.11 (#4): reacciones al impacto (Shield, Cutting Words, Silvery Barbs) en el plan B.
+  const execIdB = `planB|${token.id}|${targetToken.id}|${Date.now()}`;
+  if (isPC(targetToken) && v1111) {
+    const rh = await v1111.onHit({ scene, attacker: token, target: targetToken, total: roll.total, ac, natural: roll.d20?.total ?? null, execId: execIdB, via: "planB" })
+      .catch((err) => { addEvent({ type: "error", where: "v1111-planB-hit", msg: err.message }); return null; });
+    if (rh && !rh.hit) {
+      await planB?.done();
+      await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis} (${rh.total} vs CA ${rh.ac}): <b>falla</b> (reacción).</p>`);
+      return "falla";
+    }
+  }
   // v1.1.2 (punto 26): Desviar ataques al impactar, antes de tirar el daño (plan B; con Midi lo hacen sus hooks).
   const deflect = isPC(targetToken) && v112 ? await v112.deflectOnHit({ attacker: token, target: targetToken, activity, crit, via: "planB", execId: `planB|${token.id}|${targetToken.id}|${Date.now()}` }).catch((err) => { addEvent({ type: "error", where: "deflect-planB", msg: err.message }); return null; }) : null;
   let dmg;
   try { dmg = await activity.rollDamage({ isCritical: crit, ...(spellPrep?.scaling ? { scaling: spellPrep.scaling } : {}) }, { configure: false }, foundry.utils.deepClone(msgFlags)); }
   finally { await planB?.done(); }
   const damages = (dmg ?? []).map((r) => ({ value: r.total, type: r.options?.type, properties: new Set(r.options?.properties ?? []) }));
+  // v1.1.11 (#4): Uncanny Dodge, Absorb Elements y el resto de Cutting Words (plan B).
+  if (isPC(targetToken) && v1111 && damages.length) {
+    const rd = await v1111.onDamageRoll({ scene, attacker: token, target: targetToken, parts: damages.map((d) => ({ type: d.type, value: d.value })), execId: execIdB, via: "planB" }).catch(() => null);
+    if (rd?.changed) rd.parts.forEach((p, i) => { damages[i].value = p.value; });
+  }
   if (deflect) {
     const res = await v112.deflectApply(deflect, damages.map((d) => ({ type: d.type, value: d.value })));
     res.parts.forEach((p, i) => { damages[i].value = p.value; });
@@ -4174,6 +4224,7 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   if (applied) await v114?.afterNpcHit({ scene, attacker: token, target: targetToken, activity, before, after, raw, melee: pick.mode === "melee", via: "planB" }).catch((err) => addEvent({ type: "error", where: "v114-after-hit", msg: err.message }));
   // v1.1.7 (backlog 1.1.7 #24): sin Midi nadie ofrece la reacción al recibir daño (Hellish Rebuke): la ofrece el módulo.
   if (applied && isPC(targetToken) && (Number(after) || 0) > 0 && before !== null && after !== null && after < before) {
+    await v1111?.afterDamaged({ scene, attacker: token, target: targetToken, before, after, execId: execIdB, via: "planB" }).catch((err) => addEvent({ type: "error", where: "v1111-planB-damaged", msg: err.message }));
     await planBDamageReaction({ scene, attacker: token, target: targetToken }).catch((err) => addEvent({ type: "error", where: "planB-reaction", msg: err.message }));
   }
   if (isInvisible(token)) await endInvisibility(token, "causa daño");
@@ -5289,11 +5340,16 @@ function llmWarmup(why = "arranque") {
     const info = {};
     // v1.1.8 (#3): dos calentamientos seguidos fallidos → caído durante la sesión hasta que responda otro (cada 10 min).
     state.llmWarmFails ??= new Map();
+    state.llmWarming ??= new Map(); // v1.1.11 (#8)
+    state.llmWarmFailAt ??= new Map();
+    state.llmWarming.set(b.name, Date.now());
     llmChat(b, "Responde solo: OK", "OK", llmTimeoutMs(b, 60), info)
-      .then(() => { state.llmWarmFails.set(b.name, 0); llmMarkDown(b, true); return addEvent({ type: "llm-warmup", why, backend: b.name, ok: true, ms: info.ms, tokens: info.usage?.completion_tokens ?? null }); })
+      .finally(() => state.llmWarming.delete(b.name))
+      .then(() => { state.llmWarmFails.set(b.name, 0); state.llmWarmFailAt.delete(b.name); llmMarkDown(b, true); return addEvent({ type: "llm-warmup", why, backend: b.name, ok: true, ms: info.ms, tokens: info.usage?.completion_tokens ?? null }); })
       .catch(async (err) => {
         const n = (state.llmWarmFails.get(b.name) ?? 0) + 1;
         state.llmWarmFails.set(b.name, n);
+        state.llmWarmFailAt.set(b.name, Date.now());
         await addEvent({ type: "llm-warmup", why, backend: b.name, ok: false, error: err.message, fails: n });
         if (V118.llmSlot({ warmupFails: n }).down) { llmMarkDown(b, false); await addEvent({ type: "llm-backend-down", backend: b.name, fails: n, note: "no recibe peticiones hasta que responda un calentamiento (cada 10 min)" }); }
       });
@@ -5401,7 +5457,13 @@ async function planRegion(scene, regionName, tokens) {
   // v1.0.1: los backends en pausa (fallaron hace poco) van al final; si no hay otro, se prueban igualmente.
   // v1.1.8 (#3): los caídos solo se prueban si no hay ninguno disponible (antes se esperaba su plazo de 45 s igualmente).
   const up = backends.filter((b) => !llmPaused(b));
-  const ordered = up.length ? up : backends;
+  // v1.1.11 (#8): los que están calentando o fallaron el último calentamiento van detrás de los sanos.
+  const lo = V1111.llmBackendOrder((up.length ? up : backends).map((b) => ({ name: b.name, paused: false,
+    warmingSinceMs: state.llmWarming?.has(b.name) ? Date.now() - state.llmWarming.get(b.name) : null,
+    lastWarmFailMs: state.llmWarmFailAt?.has(b.name) ? Date.now() - state.llmWarmFailAt.get(b.name) : null })));
+  const byName = new Map(backends.map((b) => [b.name, b]));
+  const ordered = lo.order.map((n) => byName.get(n)).filter(Boolean);
+  if (lo.deferred.length) await addEvent({ type: "llm-order", region: regionName, order: lo.order, deferred: lo.deferred });
   // v1.1.2 (punto 23): intercambio completo con el LLM en el log (sin credenciales; 32 KB por entrada; ajuste llmLog).
   const logLlm = (() => { try { return game.settings.get(MOD, "llmLog") !== false; } catch (err) { return true; } })();
   for (const b of ordered) {
@@ -6062,7 +6124,7 @@ async function planBDamageReaction({ scene, attacker, target }) {
       slotFree: i.type !== "spell" || lv === 0 || Object.entries(free).some(([l, n]) => Number(l) >= lv && Number(n) > 0),
       usesLeft: uses && Number(uses.max) > 0 ? Number(uses.max) - (Number(uses.spent) || 0) : null };
   });
-  const options = V117.planBReactions(items, { reactionFree: reactionFree(combat, target.id), damaged: true, conscious: (Number(hpOf(target).value) || 0) > 0 });
+  const options = V117.planBReactions(items.filter((i) => !V1111.reactionOf({ type: i.type, identifier: i.identifier, name: i.name })), { reactionFree: reactionFree(combat, target.id), damaged: true, conscious: (Number(hpOf(target).value) || 0) > 0 });
   if (!options.length) return;
   const user = ownerOf(actor);
   if (!user?.active) return;
@@ -6940,17 +7002,21 @@ function moduleVersions() {
  * @param {{ days?: number }} [o]
  * @returns {Promise<string>} nombre del archivo
  */
-async function exportLog({ days } = {}) {
+async function exportLog({ days, since: from = null, until = null } = {}) {
   const cfg = logStore.config();
   const n = Math.min(30, Math.max(1, Number(days) || cfg.retentionDays || 14));
-  const since = game.settings.get(MOD, "logClearedAt") || null;
+  const cleared = game.settings.get(MOD, "logClearedAt") || null;
+  const since = Math.max(cleared ?? 0, from ? new Date(from).getTime() : 0) || null;
+  // v1.1.11 (#3): archivos + ajuste del mundo + memoria, sin duplicados; la cabecera dice de dónde sale cada cosa y los huecos.
   let events;
-  try { events = await logStore.collect({ days: n, since }); } catch (err) { events = allEvents(); }
+  let sources = null;
+  try { const r = await logStore.collectAll({ days: n, since, until: until ? new Date(until).getTime() : null }); events = r.events; sources = r.sources; }
+  catch (err) { events = allEvents(); sources = { error: String(err?.message ?? err) }; }
   if (!events.length) events = allEvents();
   const data = {
     module: MOD, version: game.modules.get(MOD)?.version, foundry: game.version,
     system: `${game.system.id} ${game.system.version}`, modules: moduleVersions(), exportedBy: game.user.name, exportedAt: new Date().toISOString(),
-    log: { ...logStore.status(), days: n, since: since ? new Date(since).toISOString() : null },
+    log: { ...logStore.status(), days: n, since: since ? new Date(since).toISOString() : null, sources, gaps: V1111.logGaps(events) },
     report: report(), events
   };
   const json = JSON.stringify(data, null, 2);
@@ -7019,6 +7085,7 @@ let v117 = null; // v1.1.7 (#22)
 let v118 = null; // v1.1.8 (#7, #13, #14)
 let v119 = null; // v1.1.9 (#4, #8, #13, #17)
 let v1110 = null; // v1.1.10 (#6, #16, #19)
+let v1111 = null; // v1.1.11 (#4: reacciones)
 
 /** v0.7.0: empuja un token N casillas alejándolo del atacante (maestría Empujar), sin cruzar muros ni criaturas. */
 async function pushToken(scene, fromTok, tok, cells = 2) {
@@ -7370,6 +7437,9 @@ Hooks.once("init", () => {
     config: true, type: Number, default: 45
   });
   reg("deflectAttacks", { name: "Desviar ataques del monje (ventana del módulo)", hint: "v1.1.2: al impactar con daño contundente, perforante o cortante, antes de tirar el daño. Con Midi y en el plan B. Midi deja de ofrecer la actividad por su cuenta.", config: true, type: Boolean, default: true });
+  // v1.1.11 (#4): reacciones de los jugadores (Shield, Cutting Words, Silvery Barbs, Uncanny Dodge, Absorb Elements, Hellish Rebuke).
+  reg("pcReactions", { name: "Reacciones de los jugadores (ventana del módulo)", hint: "v1.1.11: Escudo, Palabras cortantes, Púas plateadas, Esquiva asombrosa, Absorber elementos y Reprensión infernal se ofrecen cuando toca (también contra los ataques a aliados, si la regla lo permite). Desde la ficha no se pueden usar durante un combate de la mazmorra.", config: true, type: Boolean, default: true });
+  reg("reactionPromptSec", { name: "Reacciones: segundos para contestar", hint: "v1.1.11: el ataque del PNJ espera la respuesta (8–20 s).", config: true, type: Number, default: 15, range: { min: 8, max: 20, step: 1 } });
   reg("deflectRedirectFt", { name: "Desviar ataques: distancia para redirigir (ft)", hint: "Regla de casa (02/12): 5 ft también contra ataques a distancia (la regla 2024 permite 60 ft).", config: true, type: Number, default: 5, range: { min: 5, max: 60, step: 5 } });
   reg("escapePrompt", { name: "Ventana para librarse de Agarrado o Apresado", hint: "v1.1.2: al empezar el turno del PJ (gasta su acción) y repetir salvaciones al terminarlo.", config: true, type: Boolean, default: true });
   // v1.1.8 (#13): retirada (reglas 2024). Se registra sin mostrar para no romper mundos que la tengan guardada.
@@ -7406,6 +7476,14 @@ Hooks.once("init", () => {
     tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), tokensOfActor: (a) => tokensOfActor(a), extendAiDeadline: (id, ms) => (id ? extendAiDeadline(id, ms) : null),
     canSee: (sc, a, b) => canSee(sc, a, b), markDefeated: (t) => markDefeated(t),
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
+  // v1.1.11 (#4): reacciones de los jugadores. Sus hooks de Midi se registran antes que los de Desviar ataques (v112): si
+  // una reacción convierte el impacto en fallo, Desviar ataques ya no se ofrece.
+  v1111 = initV1111({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), hpOf: (t) => hpOf(t),
+    isExecutor: () => state.executor, net: () => ext.net, combatApi: () => combatApi, turnKey: (c) => turnKey(c),
+    tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), canSee: (sc, a, b) => canSee(sc, a, b), markDefeated: (t) => markDefeated(t),
+    extendAiDeadline: (id, ms) => (id ? extendAiDeadline(id, ms) : null),
+    combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
+  v1111.executorHooks();
   v112.executorHooks();
   // v1.1.4: zonas de conjuro, curaciones, atacar fuera de combate, daños acompañantes, maniobras, trucos de hoja,
   // concentración, cargadores, integridad… (backlog 1.1.4).
@@ -7588,6 +7666,7 @@ Hooks.once("ready", () => {
   v115?.clientInit(ext.net); // v1.1.5
   v119?.clientInit(); // v1.1.9 (#4, #8, #13, #17)
   v1110?.clientInit(); // v1.1.10 (#6, #16)
+  v1111?.clientInit(); // v1.1.11 (#4)
   trackTokenMoves(); // v1.1.9 (#16)
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
   if (game.user.isGM) Object.assign(globalThis, { poc: game.modules.get(MOD).api, npc, enc, llm });
@@ -7595,7 +7674,12 @@ Hooks.once("ready", () => {
   noteGmAuthority("arranque"); // v1.1.9 (#11)
   // v1.0.1: el registro se guarda por lotes: al cerrar la pestaña se guarda lo pendiente. Se anota cuándo la pestaña del
   // ejecutor pasa a segundo plano (los ataques de Midi no terminan con la pestaña oculta) y se calientan los LLM locales.
-  globalThis.addEventListener?.("pagehide", () => flushEvents());
+  // v1.1.11 (#3): al cerrar o recargar, se anota el cierre y lo pendiente se envía sin esperar (subida con `keepalive`).
+  globalThis.addEventListener?.("pagehide", () => {
+    clearTimeout(flushTimer); flushTimer = null;
+    if (isExecutor()) logStore.add({ t: Date.now(), iso: new Date().toISOString(), type: "executor-stop", user: game.user?.name ?? null, uptimeMin: Math.round((globalThis.performance?.now?.() ?? 0) / 60000) });
+    logStore.flushOnUnload();
+  });
   if (globalThis.document?.visibilityState === "hidden") state.hiddenSince = Date.now(); // v1.1.4 (#20)
   globalThis.document?.addEventListener?.("visibilitychange", () => {
     if (!state.executor) return;

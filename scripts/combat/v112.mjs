@@ -14,6 +14,7 @@
 
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V112 from "../rules/v112.mjs";
+import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#6)
 import * as P from "./pure.mjs";
 import { ownerUserOf } from "./prompt.mjs";
 
@@ -239,9 +240,18 @@ export function initV112(ctx) {
   const usesLeft = (it) => Math.max(0, (Number(it?.system?.uses?.max) || 0) - (Number(it?.system?.uses?.spent) || 0));
   function activityDamageTypes(activity) {
     const item = activity?.item ?? activity?.parent?.parent ?? null;
-    const types = list(activity?.damage?.parts).flatMap((p) => [...(p?.types ?? [])]);
-    if (activity?.damage?.includeBase !== false) types.push(...[...(item?.system?.damage?.base?.types ?? [])]);
-    return [...new Set(types.filter(Boolean))];
+    const parts = list(activity?.damage?.parts);
+    const types = parts.flatMap((p) => [...(p?.types ?? [])]);
+    let untyped = parts.filter((p) => !(p?.types?.size ?? p?.types?.length)).length;
+    if (activity?.damage?.includeBase !== false && item?.system?.damage?.base) {
+      const bt = [...(item.system.damage.base.types ?? [])];
+      types.push(...bt);
+      if (!bt.length && (item.system.damage.base.number || item.system.damage.base.custom?.formula)) untyped++;
+    }
+    // v1.1.11 (#6): partes sin tipo de un ataque con arma → tipo del arma base (o del nombre); log del 13/12 (Daga umbría).
+    const f = V1111.fillUntypedDamage({ types, untypedParts: untyped, baseItem: item?.system?.type?.baseItem ?? null, name: `${item?.name ?? ""} ${item?.flags?.babele?.originalName ?? ""}`,
+      weaponAttack: item?.type === "weapon" || activity?.attack?.type?.classification === "weapon" });
+    return f.types;
   }
 
   /**
