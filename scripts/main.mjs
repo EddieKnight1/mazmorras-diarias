@@ -86,6 +86,9 @@
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "./dungeon/scope.mjs"; // v1.1.6 (#1)
 import { initDungeon } from "./dungeon/index.mjs";
 import { initAiActions } from "./ai/actions.mjs"; // v1.1.0
+import { initAbilities } from "./ai/abilities.mjs"; // v1.1.12 (#11)
+import { initV1112 } from "./combat/v1112.mjs"; // v1.1.12
+import { makeDifficultyConfigApp } from "./dungeon/ui/difficulty-config.mjs"; // v1.1.12 (#14)
 import { tacticTier, pickTarget, noteFrustration, isFrustrated, fleeDecision, pickFleeCell, healDecision, movementRole, flankCell, bestAreaPlacement, optionValue,
   defenseDecision, oaExitIndex, straightCells, legendaryCost, pickLegendary, useLegendaryResistance, pickBoss } from "./ai/tactics.mjs"; // v1.1.0
 import { pcIsOut } from "./dungeon/state.mjs";
@@ -109,6 +112,7 @@ import * as V118 from "./rules/v118.mjs"; // v1.1.8
 import * as V119 from "./rules/v119.mjs"; // v1.1.9
 import * as V1110 from "./rules/v1110.mjs"; // v1.1.10
 import * as V1111 from "./rules/v1111.mjs"; // v1.1.11
+import * as V1112 from "./rules/v1112.mjs"; // v1.1.12
 import { installGmAuthority } from "./dungeon/gm-authority.mjs"; // v1.1.9 (#11)
 import { initV119 } from "./combat/v119.mjs";
 import { initV1111 } from "./combat/v1111.mjs"; // v1.1.11 (#4)
@@ -121,7 +125,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.11";
+const VERSION = "1.1.12";
 
 const state = {
   startedAt: Date.now(),
@@ -890,10 +894,13 @@ function bestFill(cands, budget) {
  * cuenta una vez (no pesa más la que el muestreo voraz encuentra más a menudo).
  * usedKinds: Map tipo → veces usado en regiones de la misma dificultad. usedSigs: Set de composiciones ya usadas.
  */
-function selectVaried(cands, budget, { usedKinds = new Map(), usedSigs = new Set(), minFill = 0.8, attempts = 400 } = {}) {
+function selectVaried(cands, budget, { usedKinds = new Map(), usedSigs = new Set(), minFill = 0.8, attempts = 400, mix = null, preferNonAttack = false } = {}) {
   const best = bestFill(cands, budget);
   if (!best) return { chosen: [], xp: 0, best: 0, sig: "", repeatedKinds: 0, sigRepeated: false, options: 0 };
   const floor = Math.max(1, Math.floor(best * minFill));
+  // v1.1.12 (#13): con mezcla obligatoria también se guardan las combinaciones algo más vacías (hasta el 60 % del óptimo),
+  // por si ninguna llena llega al mínimo de criaturas y tipos.
+  const floorLow = mix ? Math.max(1, Math.floor(best * Math.min(minFill, 0.6))) : floor;
   const bySig = new Map();
   for (let k = 0; k < attempts; k++) {
     const order = cands.map((c) => ({ c, r: Math.random() + (usedKinds.has(c.kind) ? 1 : 0) * (k % 3 === 0 ? 0 : 1) }))
@@ -906,15 +913,29 @@ function selectVaried(cands, budget, { usedKinds = new Map(), usedSigs = new Set
       chosen.push(c);
       xp += c.xp;
     }
-    if (xp < floor) continue;
+    if (xp < floorLow) continue;
     const counts = {};
     chosen.forEach((c) => { counts[c.kindName ?? c.kind] = (counts[c.kindName ?? c.kind] ?? 0) + 1; });
     const sig = Object.entries(counts).sort().map(([n, q]) => `${q}×${n}`).join(" + ");
     if (bySig.has(sig)) continue;
     const repeatedKinds = new Set(chosen.filter((c) => usedKinds.has(c.kind)).map((c) => c.kind)).size;
-    bySig.set(sig, { chosen, xp, sig, repeatedKinds, sigRepeated: usedSigs.has(sig) });
+    bySig.set(sig, { chosen, xp, sig, repeatedKinds, sigRepeated: usedSigs.has(sig), full: xp >= floor });
   }
   let valid = [...bySig.values()];
+  // v1.1.12 (#13 y #14): primero las que cumplen la mezcla (mínimo de criaturas y de tipos) y llenan el presupuesto; si no
+  // hay, las que la cumplen algo más vacías; si tampoco, sin mezcla (se anota). Contra una CA alta, las que llevan alguna
+  // criatura con salvaciones o conjuros.
+  let mixRelaxed = null;
+  if (mix) {
+    const full = valid.filter((v) => v.full);
+    const mixFull = full.filter((v) => V1112.mixOk(v.chosen, mix));
+    const mixLow = valid.filter((v) => !v.full && V1112.mixOk(v.chosen, mix));
+    if (mixFull.length) valid = mixFull;
+    else if (mixLow.length) { valid = mixLow; mixRelaxed = "mezcla con menos llenado del presupuesto"; }
+    else { valid = full.length ? full : valid; mixRelaxed = `ninguna combinación de la reserva llega a ${mix.minN} criaturas de ${mix.minKinds} tipos`; }
+  } else valid = valid.filter((v) => v.full);
+  let nonAttackPreferred = false;
+  if (preferNonAttack && valid.some((v) => v.chosen.some((c) => c.nonAttack))) { valid = valid.filter((v) => v.chosen.some((c) => c.nonAttack)); nonAttackPreferred = true; }
   if (!valid.length) { // no debería pasar (el óptimo existe); respaldo: voraz de mayor a menor
     const chosen = []; let xp = 0;
     for (const c of [...cands].sort((a, b) => b.xp - a.xp)) if (xp + c.xp <= budget) { chosen.push(c); xp += c.xp; }
@@ -925,7 +946,7 @@ function selectVaried(cands, budget, { usedKinds = new Map(), usedSigs = new Set
   const minRep = Math.min(...valid.map((v) => v.repeatedKinds));
   valid = valid.filter((v) => v.repeatedKinds === minRep);
   const pick = valid[Math.floor(Math.random() * valid.length)];
-  return { ...pick, best, options };
+  return { ...pick, best, options, mixRelaxed, nonAttackPreferred };
 }
 
 /**
@@ -971,15 +992,22 @@ async function startEncounters(sceneOrName, options = {}) {
   const diffOffset = Number.isInteger(options.difficultyOffset) ? options.difficultyOffset : 0;
   // v1.1.0 (punto 27, pendiente de decidir): tope de dificultad en SOLO (por defecto, sin tope: como en la 1.0.2).
   const soloCap = party.size === 1 ? Number(S1("soloMaxDifficulty", 3)) : 3;
+  // v1.1.12 (#13): mínimo de criaturas y de tipos por región (Ajustes de dificultad).
+  const mix = V1112.mixRequirement({ partySize: party.size, minCreatures: Number(S1("mixMinCreatures", 2)), minKinds: Number(S1("mixMinKinds", 2)), minCreaturesBig: Number(S1("mixMinCreaturesBig", 3)) });
+  // v1.1.12 (#14): ajuste por la CA del grupo (interruptor, desactivado por defecto).
+  const acAdj = S1("acAdjust", false) ? V1112.acBudgetFactor({ acs: scene.tokens.filter(isPC).map((t) => Number(t.actor?.system?.attributes?.ac?.value)), level: party.level,
+    pctPerPoint: Number(S1("acAdjustPct", 5)), maxPct: Number(S1("acAdjustMax", 40)) }) : null;
   for (const reg of order) {
     let r = forcedDiff !== null ? { ...reg, diff: forcedDiff, explicit: true, forced: true }
       : diffOffset ? { ...reg, diff: clampDiff(reg.diff + diffOffset), shifted: reg.diff } : reg;
     if (Number.isInteger(soloCap) && soloCap < 3 && r.diff > soloCap) r = { ...r, diff: soloCap, capped: r.diff };
-    const budget = encounterBudget(party.level, party.size, r.diff);
+    const budget0 = encounterBudget(party.level, party.size, r.diff);
+    const budget = acAdj && acAdj.factor > 1 ? { ...budget0, total: Math.round(budget0.total * acAdj.factor), acFactor: acAdj.factor } : budget0;
     const inside = hostiles.filter((t) => !assigned.has(t.id) && tokenInRegion(t, r.region));
     inside.forEach((t) => assigned.add(t.id));
     const cands = inside.map((t) => ({ id: t.id, name: t.name, xp: creatureXp(t), cr: t.actor?.system?.details?.cr ?? null, kind: kindOf(t), kindName: baseActorName(t),
-      legendary: Number(t.actor?.system?.resources?.legact?.max) > 0, fixed: !!t.getFlag(MOD, "bossFixed") }))
+      legendary: Number(t.actor?.system?.resources?.legact?.max) > 0, fixed: !!t.getFlag(MOD, "bossFixed"),
+      nonAttack: acAdj?.preferNonAttack ? !!abilities?.hasNonAttack(t.actor) : false })) // v1.1.12 (#14)
       .filter((c) => crCap === null || c.fixed || (Number(c.cr) || 0) <= crCap);
     const used = byDiff.get(r.diff) ?? { kinds: new Map(), sigs: new Set() };
     // v1.1.0 (punto 15): en una región de jefe, primero el jefe (el fijo de la región o el mejor que cabe) y después las
@@ -988,10 +1016,11 @@ async function startEncounters(sceneOrName, options = {}) {
     if (r.boss && cands.length) bossPick = cands.find((c) => c.fixed) ?? pickBoss(cands, budget.total);
     const sel = bossPick
       ? (() => {
-        const rest = selectVaried(cands.filter((c) => c.id !== bossPick.id && !c.fixed), Math.max(0, budget.total - bossPick.xp), { usedKinds: used.kinds, usedSigs: used.sigs, minFill });
+        const rest = selectVaried(cands.filter((c) => c.id !== bossPick.id && !c.fixed), Math.max(0, budget.total - bossPick.xp), { usedKinds: used.kinds, usedSigs: used.sigs, minFill,
+          mix: { minN: Math.max(1, mix.minN - 1), minKinds: Math.max(1, mix.minKinds - 1) }, preferNonAttack: !!acAdj?.preferNonAttack });
         return { ...rest, chosen: [bossPick, ...rest.chosen], xp: rest.xp + bossPick.xp, sig: [`jefe: ${bossPick.kindName}`, rest.sig].filter(Boolean).join(" + "), best: Math.max(rest.best ?? 0, bossPick.xp) };
       })()
-      : selectVaried(cands, budget.total, { usedKinds: used.kinds, usedSigs: used.sigs, minFill });
+      : selectVaried(cands, budget.total, { usedKinds: used.kinds, usedSigs: used.sigs, minFill, mix, preferNonAttack: !!acAdj?.preferNonAttack });
     if (bossPick) bossIds.add(bossPick.id);
     if (maxCreatures > 0 && sel.chosen.length > maxCreatures) {
       const keepIds = new Set([...sel.chosen].sort((a, b) => (b.id === bossPick?.id) - (a.id === bossPick?.id) || b.xp - a.xp).slice(0, maxCreatures).map((c) => c.id));
@@ -1007,6 +1036,7 @@ async function startEncounters(sceneOrName, options = {}) {
       region: r.region.name, dificultad: `${r.diff} ${diffLabel(r.diff)}${r.forced ? " (sala)" : r.shifted !== undefined ? ` (mapa ${r.shifted}, sala ${diffOffset > 0 ? "+" : ""}${diffOffset})` : r.explicit ? "" : " (por defecto)"}${r.capped !== undefined ? ` (SOLO: tope, era ${r.capped})` : ""}`, reserva: cands.length,
       presupuesto: budget.total, xp: sel.xp, optimo: sel.best, uso: budget.total ? `${Math.round((sel.xp / budget.total) * 100)} %` : "—",
       composicion: sel.sig || "—", opciones: sel.options ?? 0, crConjunto: crLabel(xpToCr(sel.xp)),
+      ...(sel.mixRelaxed ? { mezcla: sel.mixRelaxed } : {}), ...(budget.acFactor ? { ajusteCA: `×${budget.acFactor} (CA ${acAdj.partyAc} contra ${acAdj.refAc})${sel.nonAttackPreferred ? ", con salvaciones o conjuros" : ""}` } : {}),
       aviso: !cands.length ? "región sin reserva" : !sel.chosen.length ? "nada cabe en el presupuesto: vacía"
         : sel.sigRepeated ? "composición repetida (reserva demasiado parecida)" : sel.repeatedKinds ? `${sel.repeatedKinds} tipo(s) repetido(s) con otra región de la misma dificultad` : null
     });
@@ -1036,7 +1066,9 @@ async function startEncounters(sceneOrName, options = {}) {
   } finally {
     state.setupInProgress = false;
   }
-  await addEvent({ type: "encounter-start", ...summary });
+  await addEvent({ type: "encounter-start", ...summary, ...(acAdj ? { ac: acAdj } : {}), mix });
+  // v1.1.12 (#13): regiones que no pudieron cumplir la mezcla.
+  for (const r of report.filter((x) => x.mezcla)) await addEvent({ type: "encounter-mix-relaxed", scene: scene.name, region: r.region, why: r.mezcla, composicion: r.composicion, reserva: r.reserva });
   schedule(scene, { kind: "encounter-start" });
   // Plan del LLM: una petición por región, sin bloquear (si llega tarde, la IA usa el motor básico hasta entonces).
   if (llmActive()) {
@@ -1046,6 +1078,14 @@ async function startEncounters(sceneOrName, options = {}) {
     }
   }
   return summary;
+}
+
+/** v1.1.12 (#11): auditoría de las habilidades de todas las criaturas del compendio (o solo las de la lista SRD con `srd`). */
+async function auditCreatures({ srd = true } = {}) {
+  if (!abilities) throw new Error("motor de habilidades sin iniciar");
+  const { pack, entries } = await loadCatalog();
+  const list = srd ? entries.map((e) => ({ id: e.id, name: e.name, uuid: e.uuid, cr: e.cr, original: e.original })) : null;
+  return abilities.auditPack(pack, { entries: list });
 }
 
 /**
@@ -1425,6 +1465,8 @@ async function populateScene(sceneOrName, options = {}) {
   const K = C();
   // v1.0.1: letras únicas en toda la escena (antes por región: dos "Jefe de los bandidos B" en el mismo combate).
   const sceneNum = new Map();
+  const excludedAll = new Map(); // v1.1.12 (#11): criaturas descartadas por habilidades que el módulo no sabe jugar
+  const relaxedRegions = [];
   for (const r of [...regions].sort(() => Math.random() - 0.5)) {
     // v1.1.0 (punto 15): jefe fijo de la región (flag boss.actorUuid en la región; macro "Mazmorras GM · jefe de la región").
     if (r.boss) {
@@ -1454,7 +1496,15 @@ async function populateScene(sceneOrName, options = {}) {
     const target = Math.round(strongest * 1.25);
     const lo = Math.max(10, Math.floor(weakest / 4));
     const hi = Math.max(lo, Math.floor(strongest / 2));
-    const window = catalog.filter((c) => c.xp >= lo && c.xp <= hi);
+    let window = catalog.filter((c) => c.xp >= lo && c.xp <= hi);
+    // v1.1.12 (#11, decisión del usuario 16/12): solo criaturas cuyas habilidades de combate sabe jugar el módulo. Las
+    // demás se anotan con el motivo (encounter-creatures-excluded) para hacerlas en otra versión.
+    if (abilities && S1("abilityStrict", true)) {
+      const f = await abilities.filterPlayable(catalogCache.pack, window);
+      for (const x of f.excluded) excludedAll.set(x.name, x);
+      if (f.playable.length) window = f.playable;
+      else if (window.length) relaxedRegions.push({ region: r.region.name, why: "ninguna criatura de la ventana de VD se puede jugar entera: se usan igualmente", excluidas: f.excluded.length });
+    }
     // Historial: fuera los tipos recientes; si no queda nada, los menos recientes.
     const notRecent = (arr) => {
       if (!recent.size) return arr;
@@ -1604,6 +1654,11 @@ async function populateScene(sceneOrName, options = {}) {
   const variedad = { repeticionMax: `${repeatPct} %`, cupo: repeatCap, repetidos: repeats, repetidosForzados: forcedRepeats, tiposExtraCobertura: extraKinds,
     historial: depth ? `${history.length} mazmorra(s), ${recent.size} tipos evitados` : "desactivado", tiposDelHistorial: historyHits, reason: options.reason ?? null };
   await addEvent({ type: "encounter-populate", scene: scene.name, style: style ?? "por región", difficultyOffset: offset, levels: [lmin, lmax], variedad, regions: report });
+  // v1.1.12 (#11): qué criaturas se descartaron y por qué (motivo por habilidad, para la siguiente versión).
+  if (excludedAll.size || relaxedRegions.length) {
+    await addEvent({ type: "encounter-creatures-excluded", scene: scene.name, count: excludedAll.size,
+      creatures: [...excludedAll.values()].sort((a, b) => a.cr - b.cr).map((x) => ({ criatura: x.name, original: x.original, VD: crLabel(x.cr), motivos: x.motivos })), relaxed: relaxedRegions });
+  }
   console.log(`${MOD} | variedad:`, variedad);
   console.log(`${MOD} | "${scene.name}" poblada (${style ? MAP_STYLES[style].label : "tipo por región"}, niveles ${lmin}–${lmax}${offset ? `, dificultad ${offset > 0 ? "+" : ""}${offset}` : ""}): ${creates.length} criaturas ocultas.`);
   console.table(report);
@@ -2017,8 +2072,14 @@ async function autoInit(combat, combatants, adv, why) {
     }
   }
   state.surprised?.clear?.();
+  // v1.1.12 (#8, log del 14/12 12:41–12:42): con el ejecutor congelado, el jugador tiró su iniciativa (3) y después llegó la
+  // tirada automática (10) y la pisó. Justo antes de tirar se vuelve a mirar: el que ya tiene iniciativa no se toca.
+  const fresh = list.filter((c) => V1112.shouldAutoRollInitiative(combat.combatants.get(c.id)?.initiative));
+  const skipped = list.filter((c) => !fresh.includes(c)).map((c) => `${c.name} (${combat.combatants.get(c.id)?.initiative})`);
+  if (skipped.length) await addEvent({ type: "initiative-duplicate", combat: combat.id, why, kept: skipped, note: "ya tenía iniciativa: no se vuelve a tirar" });
+  if (!fresh.length) { for (const a of cached) delete a._cachedInitiativeRoll; return; }
   try {
-    await rollInit(combat, list.map((c) => c.id), why);
+    await rollInit(combat, fresh.map((c) => c.id), why);
   } finally {
     for (const a of cached) delete a._cachedInitiativeRoll;
   }
@@ -3786,7 +3847,11 @@ function parseMultiattack(actor) {
   const norm = (x) => String(x ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().trim();
   const resolveRef = (ref) => {
     ref = ref.replace(/^\./, "").trim();
-    return actor.items.get(ref) ?? actor.items.find((i) => norm(i.name) === norm(ref) || i.system?.identifier === ref.toLowerCase());
+    // v1.1.12 (#11): también por el nombre original (Babele) y el identificador en forma de slug: «[[/item Paralyzing
+    // Tentacles]]» con la ficha en español («Tentáculos Paralizantes», paralyzing-tentacles). Antes quedaba «?…» y el
+    // Chuul nunca paralizaba.
+    return actor.items.get(ref) ?? actor.items.find((i) => norm(i.name) === norm(ref) || i.system?.identifier === ref.toLowerCase()
+      || V1112.refMatches(ref, { name: i.name, originalName: i.flags?.babele?.originalName ?? "", identifier: i.system?.identifier ?? "" }));
   };
   const parse = (raw) => {
     // [[/item ref]]{label} → «id»
@@ -3815,11 +3880,13 @@ function parseMultiattack(actor) {
     }
     // v1.1.1 (punto 27, log F): "… y usa «X»" (Antenas del Monstruo oxidante) es un paso más del multiataque.
     const uses = V111.multiattackUses(main).filter((id) => actor.items.get(id));
-    return { groups, uses, replace, text: main.trim().slice(0, 200) };
+    // v1.1.12 (#11): «usa «Encantar» o «Beso drenador»»: grupos de alternativas (se elige al atacar, según el objetivo).
+    const useGroups = V1112.multiattackUseGroups(main).map((g) => g.filter((id) => actor.items.get(id))).filter((g) => g.length);
+    return { groups, uses, useGroups, replace, text: main.trim().slice(0, 200) };
   };
   for (const src of multiattackSources(actor, feat)) {
     const r = parse(src.html);
-    if (r.groups.length) return { featId: feat.id, groups: r.groups, uses: r.uses ?? [], replace: r.replace ?? [], text: r.text, lang: src.lang };
+    if (r.groups.length) return { featId: feat.id, groups: r.groups, uses: r.uses ?? [], useGroups: r.useGroups ?? [], replace: r.replace ?? [], text: r.text, lang: src.lang };
   }
   return null;
 }
@@ -3844,7 +3911,16 @@ function resolvePlan(actor, attacks, step) {
       for (let i = 0; i < g.count; i++) plan.push(swap ? { ...pick, meleeSwap: swap } : pick);
     }
     // v1.1.1 (punto 27): pasos "usa X" en el orden del texto (después de los ataques).
-    if (plan.length) for (const id of multi.uses ?? []) { const u = usePick(actor, id); if (u) plan.push(u); }
+    // v1.1.12 (#11): con alternativas («A o B») se apunta un paso «alt» que elige al atacar.
+    if (plan.length) {
+      const groupsU = multi.useGroups?.length ? multi.useGroups : (multi.uses ?? []).map((id) => [id]);
+      for (const g of groupsU) {
+        const picks = g.map((id) => usePick(actor, id)).filter(Boolean);
+        if (picks.length === 1) plan.push(picks[0]);
+        else if (picks.length > 1) plan.push({ kind: "alt", options: picks, name: picks.map((x) => x.name).join(" o "), label: picks.map((x) => x.label ?? x.name).join(" o "),
+          mode: picks[0].mode ?? "melee", reachFt: Math.max(...picks.map((x) => x.reachFt ?? 5)), rangeFt: Math.max(...picks.map((x) => x.rangeFt ?? 5)), longFt: Math.max(...picks.map((x) => x.longFt ?? 5)), avg: 0, noDisadvantage: true });
+      }
+    }
     return plan.length ? plan : null;
   };
   const bestMelee = attacks.find((a) => a.mode === "melee" && a.kind === "attack" && !a.spellLevel) ?? null;
@@ -3885,7 +3961,8 @@ function resolvePlan(actor, attacks, step) {
   }
   if (direct.length) return withAlt({ plan: [single(direct[0])], source: "llm:ataque" });
   const item = actor.items.get(wanted);
-  const co = item ? aiActions?.castOptions(actor).find((o) => o.itemId === item.id) : null;
+  const co = item ? (aiActions?.castOptions(actor).find((o) => o.itemId === item.id) ?? aiActions?.castOptionForFeature?.(actor, item) ?? null) : null; // v1.1.12 (#11)
+  if (co && !co.unavailable && !co.area && co.kind !== "heal" && co.itemId !== item.id) return withAlt({ plan: [{ ...co, label: `${item.name} (${co.name})` }], source: "llm:rasgo→conjuro" });
   const why = !wanted ? "paso sin acción" : !item ? "acción desconocida"
     : co?.unavailable ? `${item.name}: ${co.unavailable}` : co && (co.area || co.kind === "heal") ? `${item.name}: área o curación, solo si hay grupo o herido`
     : item.type === "spell" ? `conjuro no soportado (${item.name})` : `rasgo no soportado (${item.name})`;
@@ -3901,6 +3978,9 @@ function usePick(actor, itemId) {
   if (!item) return null;
   const co = aiActions?.castOptions(actor).find((o) => o.itemId === itemId && !o.unavailable && !o.area);
   if (co) return co;
+  // v1.1.12 (#11): rasgo que lanza un conjuro (Encantar → Dominar persona): el conjuro que guarda la ficha, por sus datos.
+  const viaCast = aiActions?.castOptionForFeature?.(actor, item);
+  if (viaCast && !viaCast.area) return { ...viaCast, label: `${item.name} (${viaCast.name})` };
   const act = listOf(item.system?.activities)[0] ?? null;
   const rg = Number(act?.range?.value ?? item.system?.range?.value) || 5;
   return { kind: "use", item, itemId, activity: act, name: item.name, label: item.name, mode: "melee", reachFt: Math.max(5, rg), rangeFt: Math.max(5, rg), longFt: Math.max(5, rg), avg: 0, noDisadvantage: true };
@@ -4044,6 +4124,17 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   if (aiActions && (pick.kind === "save" || pick.kind === "damage")) return aiActions.cast(scene, token, [targetToken], pick, { reason: "objetivo" });
   // v1.1.1 (punto 27): paso "usa X" del multiataque (rasgo de utilidad).
   if (pick.kind === "use") return useTrait(scene, token, targetToken, pick);
+  // v1.1.12 (#11): «usa A o B»: la primera que sirva contra este objetivo (requisitos, ya lo tiene, sin usos).
+  if (pick.kind === "alt") {
+    const tried = [];
+    for (const opt of pick.options ?? []) {
+      const r = await doAttack(scene, token, targetToken, opt, { disadvantage, why });
+      tried.push(`${opt.name}: ${r}`);
+      if (!["requisito", "sin-objetivo-util", "sin-espacio"].includes(r)) { await addEvent({ type: "ai-alt", npc: token.name, target: targetToken.name, tried }); return r; }
+    }
+    await addEvent({ type: "ai-alt", npc: token.name, target: targetToken.name, tried, note: "ninguna alternativa sirve contra este objetivo" });
+    return "sin-objetivo-util";
+  }
   // v1.1.0 (punto 1): conjuro de ataque con espacio: se gasta el espacio (al nivel que convenga) antes de tirar.
   let spellPrep = null;
   if (aiActions && pick.kind === "attack" && pick.spellLevel > 0) {
@@ -7076,6 +7167,8 @@ const ext = { instanceSceneOf: null };
 let combatApi = null;
 // v1.1.0: conjuros y rasgos de los hostiles (scripts/ai/). Se crea en "init".
 let aiActions = null;
+let abilities = null; // v1.1.12 (#11)
+let v1112 = null; // v1.1.12
 let v111 = null; // v1.1.1
 let v112 = null; // v1.1.2
 let v113 = null; // v1.1.3
@@ -7452,6 +7545,7 @@ Hooks.once("init", () => {
   combatApi = initCombat(combatCtx);
   ext.combatRequest = (userId, data) => (data?.op === "detach" && v113 ? v113.handleRequest(userId, data)
     : v114?.OPS?.has(data?.op) ? v114.handleRequest(userId, data) : combatApi.handleRequest(userId, data)); // v1.1.3, v1.1.4
+  abilities = initAbilities({ MOD, addEvent: (e) => addEvent(e) }); // v1.1.12 (#11)
   aiActions = initAiActions({
     MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), hpOf: (t) => hpOf(t), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t),
     markDefeated: (t) => markDefeated(t), onPcDamaged: (...a) => onPcDamaged(...a), combatApi: () => combatApi, markPcDead: (a, why) => markPcDead(a, why), // v1.1.2
@@ -7484,6 +7578,9 @@ Hooks.once("init", () => {
     extendAiDeadline: (id, ms) => (id ? extendAiDeadline(id, ms) : null),
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   v1111.executorHooks();
+  // v1.1.12 (#7, #8): guardia de visibilidad de los PJ y segunda tirada de iniciativa.
+  v1112 = initV1112({ MOD, addEvent: (e) => addEvent(e), isPC: (t) => isPC(t), isExecutor: () => state.executor, net: () => ext.net });
+  v1112.executorHooks();
   v112.executorHooks();
   // v1.1.4: zonas de conjuro, curaciones, atacar fuera de combate, daños acompañantes, maniobras, trucos de hoja,
   // concentración, cargadores, integridad… (backlog 1.1.4).
@@ -7523,29 +7620,42 @@ Hooks.once("init", () => {
     hint: "Activado: las tiradas, tarjetas y avisos de una mazmorra diaria los ven solo sus jugadores, sus espectadores y los GM (también los dados 3D). Lo que el jugador ya hace privado no se toca. Desactívalo si Midi-QOL deja de aplicar algo.",
     config: true, type: Boolean, default: true
   });
+  // v1.1.12 (#11, #13, #14): ajustes nuevos de dificultad (se editan en la ventana «Ajustes de dificultad»).
+  reg("mixMinCreatures", { config: false, type: Number, default: 2 });
+  reg("mixMinCreaturesBig", { config: false, type: Number, default: 3 });
+  reg("mixMinKinds", { config: false, type: Number, default: 2 });
+  reg("abilityStrict", { config: false, type: Boolean, default: true });
+  reg("acAdjust", { config: false, type: Boolean, default: false });
+  reg("acAdjustPct", { config: false, type: Number, default: 5 });
+  reg("acAdjustMax", { config: false, type: Number, default: 40 });
+  game.settings.registerMenu(MOD, "difficultyMenu", {
+    name: "Ajustes de dificultad", label: "Configurar", icon: "fas fa-dungeon", restricted: true,
+    hint: "Escala y presupuesto de los encuentros, composición de las regiones (mínimo de criaturas y de tipos), criaturas jugables al 100 % y el ajuste a la CA del grupo.",
+    type: makeDifficultyConfigApp({ MOD, onAudit: () => auditCreatures() })
+  });
   game.settings.registerMenu(MOD, "llmMenu", {
     name: "Backends LLM", label: "Configurar", icon: "fas fa-robot", restricted: true, type: LlmConfigApp,
     hint: "Nombre, tipo (openai_compat / gemini), URL, modelo y API key. Se guardan solo en este navegador: configúralos en el de GM-Servidor."
   });
   reg("encounterDefaultDifficulty", {
     name: "Dificultad por defecto de las regiones", hint: "Para regiones sin dificultad en el nombre (Encuentro-<ID>-<0..3>).",
-    config: true, type: Number, default: 2, choices: { 0: "0 – Baja", 1: "1 – Moderada", 2: "2 – Difícil (Alta 2024)", 3: "3 – Muy difícil (Alta × factor)" }
+    config: false, type: Number, default: 2, choices: { 0: "0 – Baja", 1: "1 – Moderada", 2: "2 – Difícil (Alta 2024)", 3: "3 – Muy difícil (Alta × factor)" }
   });
   reg("veryHardFactor", {
     name: "Factor de Muy difícil", hint: "Multiplica el presupuesto Alto (1,25 – 2).",
-    config: true, type: Number, default: 1.5, range: { min: 1.25, max: 2, step: 0.05 }
+    config: false, type: Number, default: 1.5, range: { min: 1.25, max: 2, step: 0.05 }
   });
   reg("encounterRegionPrefix", { name: "Prefijo de las regiones de encuentro", config: true, type: String, default: "Encuentro-" });
-  reg("soloMaxDifficulty", { name: "Dificultad máxima de las regiones en SOLO", hint: "Con un solo PJ, ninguna región pasa de esta dificultad (jefe incluido). Por defecto, sin tope (como en la 1.0.2).", config: true, type: Number, default: 3,
+  reg("soloMaxDifficulty", { name: "Dificultad máxima de las regiones en SOLO", hint: "Con un solo PJ, ninguna región pasa de esta dificultad (jefe incluido). Por defecto, sin tope (como en la 1.0.2).", config: false, type: Number, default: 3,
     choices: { 3: "Sin tope", 2: "Difícil", 1: "Moderada" } });
   // v1.1.1
   reg("npcUtility", { name: "Acciones de utilidad de los hostiles", hint: "Invisibilidad (con Inteligencia 6 o más, sin objetivo a su alcance o con la mitad de los PG o menos) y Retirarse como acción adicional (los tiradores pegados a un PJ). Por las actividades de la ficha.", config: true, type: Boolean, default: true });
-  reg("partyBudgetFactors", { name: "Factor de presupuesto por tamaño del grupo", hint: "Opcional. Factores para 1, 2, 3, 4 y 5 PJ separados por comas (p. ej. 1,1,1,0.9,0.85). Vacío o 1 = sin cambios.", config: true, type: String, default: "1,1,1,1,1" });
-  reg("maxCreaturesPerEncounter", { name: "Máximo de criaturas por encuentro", hint: "Opcional. 0 = sin tope. Si la selección pasa de este número, se quedan las de más XP.", config: true, type: Number, default: 0, range: { min: 0, max: 20, step: 1 } });
+  reg("partyBudgetFactors", { name: "Factor de presupuesto por tamaño del grupo", hint: "Opcional. Factores para 1, 2, 3, 4 y 5 PJ separados por comas (p. ej. 1,1,1,0.9,0.85). Vacío o 1 = sin cambios.", config: false, type: String, default: "1,1,1,1,1" });
+  reg("maxCreaturesPerEncounter", { name: "Máximo de criaturas por encuentro", hint: "Opcional. 0 = sin tope. Si la selección pasa de este número, se quedan las de más XP.", config: false, type: Number, default: 0, range: { min: 0, max: 20, step: 1 } });
   reg("bossRegionPrefix", { name: "Prefijo de las regiones de jefe", hint: "Jefe-<ID>-<tipo 1–5>: encuentro Muy difícil con un jefe (el fijo de la región o el mejor que cabe, con acciones legendarias si las hay) y escoltas. El jefe no huye.", config: true, type: String, default: "Jefe-" });
   reg("encounterMinFill", {
     name: "Llenado mínimo del presupuesto", hint: "La selección aleatoria debe alcanzar al menos esta fracción de la mejor combinación posible (más bajo = más variedad).",
-    config: true, type: Number, default: 0.8, range: { min: 0.5, max: 1, step: 0.05 }
+    config: false, type: Number, default: 0.8, range: { min: 0.5, max: 1, step: 0.05 }
   });
   reg("autoStartEncounters", { name: "Iniciar los encuentros al activar la escena", config: true, type: Boolean, default: true });
   reg("poolMaxPerRegion", { name: "Máximo de criaturas por región al poblar", config: true, type: Number, default: 14 });
@@ -7655,7 +7765,10 @@ Hooks.once("ready", () => {
     // v1.1.10: comprobaciones para las macros de validación (claude/macros-validacion-1.1.10.md).
     diag1110: () => diag1110(),
     sheetCheck: (name) => { const a = game.actors.getName(name) ?? game.actors.get(name); return a ? v1110?.sheetCheck(a, { run: "macro" }) : Promise.resolve(`no existe el actor ${name}`); },
-    stallCheck: () => checkStalledNpcTurns("macro")
+    stallCheck: () => checkStalledNpcTurns("macro"),
+    // v1.1.12 (#11): auditoría de las habilidades de las criaturas (todo el compendio o una criatura del mundo/escena).
+    auditCreatures: (o = {}) => auditCreatures(o),
+    auditCreature: (name) => { const a = game.actors.getName(name) ?? findTokenAnywhere(name)?.actor ?? null; return a ? abilities?.auditOf(a) : `no existe ${name}`; }
   };
   // v0.7.0: hooks del cliente del combate (economía de acciones, crítico del daño extra, maestrías con Midi).
   combatApi?.clientInit(ext.net);
@@ -7667,6 +7780,7 @@ Hooks.once("ready", () => {
   v119?.clientInit(); // v1.1.9 (#4, #8, #13, #17)
   v1110?.clientInit(); // v1.1.10 (#6, #16)
   v1111?.clientInit(); // v1.1.11 (#4)
+  v1112?.clientInit(); // v1.1.12 (#8)
   trackTokenMoves(); // v1.1.9 (#16)
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
   if (game.user.isGM) Object.assign(globalThis, { poc: game.modules.get(MOD).api, npc, enc, llm });

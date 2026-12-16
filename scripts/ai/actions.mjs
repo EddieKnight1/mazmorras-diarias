@@ -14,6 +14,7 @@ import { classifyTrait, traitCanUse } from "../rules/v112.mjs"; // v1.1.2 (punto
 import * as V114 from "../rules/v114.mjs"; // v1.1.4
 import * as V117 from "../rules/v117.mjs"; // v1.1.7
 import * as V119 from "../rules/v119.mjs"; // v1.1.9 (#16)
+import * as V1112 from "../rules/v1112.mjs"; // v1.1.12 (#11: habilidades por datos)
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -52,6 +53,29 @@ export function initAiActions(ctx) {
     filtered.add(k);
     ctx.addEvent({ type: fam.family === "unsupported" ? "ai-trait-unsupported" : "ai-trait-filter", npc: actor?.name, trait: `${item?.name}${a?.name ? ` / ${a.name}` : ""}`,
       family: fam.family, source: fam.source, why: fam.why }).catch?.(() => {});
+  }
+
+  /** v1.1.12 (#11): descripción original (inglés, Babele) de un objeto. */
+  function originalText(item) {
+    const bp = item?.flags?.babele?.originalPayload ?? {};
+    return typeof bp.description === "string" ? bp.description : bp.system?.description?.value ?? "";
+  }
+  /** v1.1.12 (#11): nivel al que lanza el rasgo de origen («cast» con spell.level) un conjuro guardado en la ficha. */
+  function castSourceLevel(actor, item) {
+    const m = String(item?.flags?.dnd5e?.cachedFor ?? "").match(/Item\.([^.]+)\.Activity\.([^.]+)/);
+    if (!m) return null;
+    const src = actor?.items?.get?.(m[1]);
+    const a = src ? (src.system?.activities?.get?.(m[2]) ?? list(src.system?.activities).find((x) => x.id === m[2])) : null;
+    return Number(a?.spell?.level) || null;
+  }
+  /**
+   * v1.1.12 (#11): opción de conjuro de un rasgo con actividad «lanzar» (Encantar de la Súcubo): el conjuro que el rasgo
+   * guarda en la ficha (flag cachedFor). null si no lo hay o no se puede usar.
+   */
+  function castOptionForFeature(actor, item) {
+    if (!item || !list(item.system?.activities).some((a) => a.type === "cast")) return null;
+    const key = `Item.${item.id}.Activity.`;
+    return castOptions(actor).find((o) => String(o.item?.flags?.dnd5e?.cachedFor ?? "").includes(key) && !o.unavailable) ?? null;
   }
 
   /** Espacios libres por nivel { 1: n, … } (y el de pacto como su nivel). */
@@ -172,6 +196,11 @@ export function initAiActions(ctx) {
           noDisadvantage: kind !== "attack", forcePlanB: true, activation: a.activation?.type ?? "action", // v1.1.4 (#9, #15)
           family: fam.family, familyWhy: fam.why, conditions: fam.params?.conditions ?? [] // v1.1.2 (punto 21)
         };
+        // v1.1.12 (#11): requisitos del objetivo («Grappled by», «Charmed by»: Tentáculos del Chuul, Beso drenador) y nivel
+        // del conjuro de un rasgo «lanzar» (Encantar → Dominar persona de nivel 8).
+        base.requires = V1112.targetRequirements(originalText(item), item.system?.description?.value ?? "");
+        const srcLevel = castSourceLevel(actor, item);
+        if (srcLevel) base.spellLevel = Math.max(level, srcLevel);
         base.avg = avgAt(a);
         base.value = optionValue({ avg: base.avg, kind: kind === "attack" ? "attack" : "save", slotLevel: cost?.type === "slot" ? level : 0, slotsLeft: cost?.type === "slot" ? (cost.slots?.[level] ?? 0) : 0 });
         out.push(base);
@@ -307,6 +336,13 @@ export function initAiActions(ctx) {
     let targets = [...targetsIn];
     const actor = token.actor;
     const combatApi = ctx.combatApi();
+    // v1.1.12 (#11): requisitos del objetivo (agarrado o encantado por la criatura). Sin objetivo que los cumpla, no se usa.
+    if (pick.requires?.length) {
+      const ok = targets.filter((t) => V1112.meetsRequirements(pick.requires, t.actor?.statuses ?? []));
+      if (ok.length < targets.length) await ctx.addEvent({ type: "ai-cast-filter", npc: token.name, spell: pick.label, removed: targets.filter((t) => !ok.includes(t)).map((t) => t.name), why: `requisito: ${pick.requires.join(", ")}` });
+      if (!ok.length) return "requisito";
+      targets = ok;
+    }
     const prep = prepareCast(actor, pick, { targetHp: targets.length === 1 ? ctx.hpOf(targets[0]).value : null });
     if (!prep) { await ctx.addEvent({ type: "ai-cast-skip", npc: token.name, spell: pick.label, why: "sin espacio" }); return "sin-espacio"; }
     const a = pick.activity;
@@ -425,6 +461,11 @@ export function initAiActions(ctx) {
     const combatApi = ctx.combatApi();
     // v1.1.7 (#20): sin CD o sin estados el rasgo no se puede resolver: se registra y el turno sigue con otra acción.
     info = { ...info, conditions: V117.conditionList(info?.conditions) };
+    // v1.1.12 (#11): la CD de los datos de la actividad manda sobre la del texto (la traducción la pierde: «CD ,»).
+    const sa = list(item?.system?.activities).find((x) => x.type === "save");
+    const dcData = Number(sa?.save?.dc?.value) || null;
+    if (dcData) info.dc = dcData;
+    if (!info.conditions.length && sa) info.conditions = statusesOf(sa);
     if (!info.dc || !info.conditions.length) {
       await ctx.addEvent({ type: "ai-use", npc: token.name, trait: item.name, family: "save-condition", target: t.name, skipped: true, why: !info.dc ? "sin CD en el texto" : "sin estados en el texto" });
       return null;
@@ -450,7 +491,8 @@ export function initAiActions(ctx) {
         if (a.activation?.type !== "reaction") continue;
         const changes = list(a.effects).flatMap((ref) => list((ref?.effect ?? item.effects?.get?.(ref?._id ?? ref?.id))?.changes));
         const text = `${item.flags?.babele?.originalPayload?.system?.description?.value ?? ""} ${item.system?.description?.value ?? ""}`;
-        const r = acReactionBonus({ changes, text });
+        // v1.1.12 (#11): la Parada del compendio 2024 trae el bono en la fórmula de la actividad, no en el texto.
+        const r = V1112.reactionAcBonus({ activity: a, changes, text, prof: Number(actor?.system?.attributes?.prof) || 2 });
         if (!r) continue;
         const cost = costOf(actor, item, a);
         if (cost?.unavailable) continue;
@@ -467,5 +509,6 @@ export function initAiActions(ctx) {
   }
 
   return { castOptions, prepareCast, payCost, beginConcentration, cast, freeSlots, areaOf, rangeOf, costOf, defenseOptions, hasBonusDisengage,
-    familyOf, drainOptions, drainHeal, textConditionTrait, useConditionTrait, traitCanUse }; // v1.1.2
+    familyOf, drainOptions, drainHeal, textConditionTrait, useConditionTrait, traitCanUse, // v1.1.2
+    castOptionForFeature, originalText }; // v1.1.12
 }

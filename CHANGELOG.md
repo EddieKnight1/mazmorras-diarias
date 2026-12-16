@@ -2,6 +2,51 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.12] - 2026-12-16
+
+Backlog 1.1.12 (`claude/backlog-1.1.12.md`): log del 12–16/12 (`mazmorras-diarias-2026-12-16T07-32-50-571Z.json`), ficha de
+Darian del 16/12, comentarios de Xajmar (14/12) y decisiones del usuario del 16/12 (todas las habilidades de los monstruos
+antes de la región BOSS; loot común de 25 po como mucho, ajustable; revertir visibilidades sin explicación; regiones de
+varias criaturas y tipos; ajuste opcional por la CA del grupo en una sección «Ajustes de dificultad»). Reglas puras en
+`rules/v1112.mjs` (`tests/v1112.test.mjs`, con los 380 monstruos del SRD 5.2 en `tests/fixtures/`).
+
+### Added
+- **Motor de habilidades por datos (11):** auditoría de cada criatura por sus actividades (ataque, salvación con la CD de los
+  datos, daño, curación, «lanzar» con el conjuro que guarda la ficha, Parada, al morir, invisibilidad, esconderse…) con
+  veredicto *ok* / *sin efecto en combate* / *no soportada (motivo)*. Al poblar una mazmorra, las criaturas con alguna
+  habilidad de combate que el módulo no sabe jugar no se ponen y se anotan (`encounter-creatures-excluded`, con el motivo
+  por habilidad); se busca otra. Ajuste «Solo criaturas jugables al 100 %» (activado). Macro «Mazmorras GM · Auditar
+  criaturas», `api.auditCreatures()`, `api.auditCreature(nombre)`, `npm run audit` (SRD 5.2: 307 de 380 jugables, 80,8 %).
+- **Multiataque «usa A o B» (11):** Súcubo: *Encantar* (lanza *Dominar persona* de nivel 8) o, si el objetivo ya está
+  encantado, *Beso drenador*. Requisitos del objetivo por el texto original («Grappled by», «Charmed by»): los Tentáculos
+  del Chuul solo contra el agarrado (`ai-alt`, `ai-cast-filter`).
+- **Loot por precio (12):** la categoría de un objeto es la mayor entre la de su rareza y la de su precio. Topes editables
+  en «Mazmorra: recompensas» (por defecto: Bagatela 10, Común 25, Poco común 500, Raro 5000, Muy raro 50 000 po) y tabla de
+  solo lectura con la probabilidad de cada categoría por nivel (por tirada y del objeto garantizado). Las tablas de
+  categoría se rehacen solas al arrancar el ejecutor si cambia la clasificación.
+- **Regiones mezcladas (13):** mínimo de criaturas (2; 3 con 4 PJ o más) y de tipos (2) por región, manteniendo el
+  presupuesto; si la reserva no lo permite, `encounter-mix-relaxed`.
+- **Ajustes de dificultad (14):** nueva ventana con la escala y el presupuesto, la composición de las regiones, las criaturas
+  jugables al 100 % (con el botón de auditoría) y el interruptor «Ajustar a la CA del grupo» (desactivado; +5 % del
+  presupuesto por punto de CA media sobre 13 + nivel/4, tope +40 %, y preferencia por criaturas con salvaciones o
+  conjuros). Los ajustes de dificultad que estaban sueltos pasan a esta ventana.
+- **Guardia de visibilidad (7):** dentro de la mazmorra, un cambio de opacidad u ocultación de un token de PJ que no haga
+  el módulo, o el estado Invisible sin conjuro, objeto ni criatura de origen, se revierte (`integrity-visibility`).
+
+### Fixed
+- **CD de los rasgos de los PNJ (1, GRAVE):** la CD sale de los datos de la actividad, no del texto traducido («CD ,»).
+- **`[[/item X]]` en inglés con la ficha en español (11):** el multiataque del Chuul encontraba «?Paralyzing Tentacles».
+- **Parada (11):** el bono de la reacción sale de la fórmula de la actividad (el texto del compendio 2024 no trae el número).
+- ***Shield of Faith* gratis (2):** con los usos agotados solo se lanza si se va a gastar un espacio que el PJ tiene.
+- **Reacciones con el atacante sin token (3):** el atacante se busca por su UUID, su actor o la escena; sin él, las del
+  objetivo se ofrecen igual (Aren murió el 15/12 sin ver *Shield*).
+- **Concentración con Midi (4):** con el daño de Midi, el módulo no pregunta nunca (antes, dos salvaciones si el ejecutor iba
+  lento).
+- ***Hellish Rebuke* (5):** la salvación del PNJ es pública y el jugador recibe el resultado.
+- **Iniciativa (8):** la tirada automática no pisa la del jugador, y el jugador no puede volver a tirar.
+- **Registro (9):** «HTTP 403 User []» se reconoce como sesión perdida de GM-Auto (`log-session-lost` y aviso al GM).
+- **Loot por criatura (12):** una sola tirada; el objeto del tipo de tesoro se busca dentro de la categoría que salió.
+
 ## [1.1.11] - 2026-12-13
 
 Backlog 1.1.11 (`claude/backlog-1.1.11.md`): registros del 10–13/12 (ZIP con los 1552 archivos de la carpeta del registro),

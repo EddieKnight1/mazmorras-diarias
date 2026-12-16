@@ -25,7 +25,7 @@ import { completionStatus, countsAsVisible, defeatedHostiles } from "./completio
 import { cleanSheet } from "./arrival.mjs"; // v1.1.7 (#12)
 import { snapshotActor, planRestore, applyRestore } from "./restore.mjs";
 import { SETTING_REWARDS, mergeConfig, planRewards, shareOf, creatureXp, deliverToActor, coinsText, RIGHT_LABEL, splitEven, toCoins } from "./rewards.mjs";
-import { ensureLootTables, drawLoot, fallbackLoot } from "./loot.mjs";
+import { ensureLootTables, drawLoot, fallbackLoot, drawLootOfType } from "./loot.mjs";
 import { guaranteedDraw, priceGp, fmtGp, RARITY_ES } from "../rules/v111.mjs"; // v1.1.1
 import { treasureTypesOf, crTier, creatureLootPlan, mergeCreatureLoot, itemMatchesTreasure, normalizeLoot, SCENE_LOOT_DEFAULT, REGION_LOOT_DEFAULT, resolveLootVotes, allVoted, VOTES, VOTE_ES } from "./loot-plan.mjs"; // v1.1.0
 import RESTORE_RULES from "../rules/restore-rules.js";
@@ -342,7 +342,7 @@ export class Executor {
         // evento propio (`dg-spectate-view`, `dg-spectate-vision-empty`) para verlas con el nivel *info*.
         const step = String(data?.step ?? "");
         // v1.1.11 (#4, #7, #14): también las de reacciones fuera de su momento, Empujar/Agarrar y la confirmación de objetivos.
-        if (/^(spectate-|pc-reaction-denied$|pc-shove$|pc-target-confirm$)/.test(step)) this.event({ ...Object.fromEntries(Object.entries(data ?? {}).filter(([k]) => k !== "step").slice(0, 12)), type: step, user: this.userName(userId) });
+        if (/^(spectate-|pc-reaction-denied$|pc-shove$|pc-target-confirm$|initiative-duplicate$)/.test(step)) this.event({ ...Object.fromEntries(Object.entries(data ?? {}).filter(([k]) => k !== "step").slice(0, 12)), type: step, user: this.userName(userId) });
         return { ok: true };
       }
       case "dg.flee": return this.reqFlee(userId, data);
@@ -997,15 +997,12 @@ export class Executor {
     const fixed = (lt, source) => { for (const it of lt.items) for (let q = 0; q < it.qty; q++) items.push({ uuid: it.uuid, name: it.name ?? null, source }); };
     const draws = async (n, source, type = null) => {
       for (let i = 0; i < n; i++) {
-        let got = null;
-        for (let k = 0; k < (type ? 6 : 1) && !got; k++) {
-          const r = await drawLoot(this.core, cfg, plan.level).catch((err) => ({ none: `error: ${err.message}` }));
-          drawLog.push({ source, type, result: r?.uuid ? r.name : null, none: r?.uuid ? null : r?.none ?? "Nada" });
-          if (!r?.uuid) { if (!type) break; continue; }
-          if (type) { const doc = await globalThis.fromUuid?.(r.uuid).catch(() => null); if (doc && !itemMatchesTreasure(doc, type)) continue; }
-          got = r;
-        }
-        if (got) items.push({ uuid: got.uuid, name: got.name, source, category: got.category ?? null, categoryTable: got.categoryTable ?? null });
+        // v1.1.12 (#12): una sola tirada; con tipo de tesoro, el objeto se busca dentro de la categoría que salió.
+        const r = type
+          ? await drawLootOfType(this.core, cfg, plan.level, type).catch((err) => ({ none: `error: ${err.message}` }))
+          : await drawLoot(this.core, cfg, plan.level).catch((err) => ({ none: `error: ${err.message}` }));
+        drawLog.push({ source, type, category: r?.category ?? null, result: r?.uuid ? r.name : null, none: r?.uuid ? null : r?.none ?? "Nada", ...(r?.matched ? { matched: r.matched, first: r.first ?? null } : {}) });
+        if (r?.uuid) items.push({ uuid: r.uuid, name: r.name, source, category: r.category ?? null, categoryTable: r.categoryTable ?? null });
       }
     };
     fixed(sceneLoot, "escena");

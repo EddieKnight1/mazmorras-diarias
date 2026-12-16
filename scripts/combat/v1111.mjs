@@ -22,6 +22,7 @@
 
 import { inDungeon } from "../dungeon/scope.mjs";
 import * as V1111 from "../rules/v1111.mjs";
+import * as V1112 from "../rules/v1112.mjs"; // v1.1.12
 import * as P from "./pure.mjs";
 import { ownerUserOf } from "./prompt.mjs";
 
@@ -123,8 +124,11 @@ export function initV1111(ctx) {
         if (!rule || rule.trigger !== trigger) continue;
         if (options.some((o) => o.rule.id === rule.id)) continue;
         const res = resourceFor(actor, item, rule);
-        const distFt = isTarget && rule.id !== "hellish-rebuke" ? 0 : ctx.tokenDistFt(scene, tok, attacker);
-        const seesAttacker = ctx.canSee ? !!ctx.canSee(scene, tok, attacker)?.seen : true;
+        // v1.1.12 (#3): sin token del atacante no se puede medir: al objetivo se le ofrece igual (distancia 0); a los demás
+        // y Reprensión infernal (necesita al atacante), no.
+        const distFt = isTarget && rule.id !== "hellish-rebuke" ? 0 : attacker?.noToken ? null : ctx.tokenDistFt(scene, tok, attacker);
+        const seesAttacker = attacker?.noToken ? isTarget : ctx.canSee ? !!ctx.canSee(scene, tok, attacker)?.seen : true;
+        if (attacker?.noToken && rule.id === "hellish-rebuke") { why.push(`${actor.name}: ${LABEL[rule.id]} (atacante sin token)`); continue; }
         const av = V1111.reactionAvailable({ rule, isTarget, reactionFree: free, incapacitated: incap, distFt, seesAttacker, trigger, damage, damageTypes, resourceOk: res.ok });
         if (av.offer) options.push({ rule, item, res });
         else why.push(`${actor.name}: ${LABEL[rule.id]} (${av.why})`);
@@ -146,6 +150,25 @@ export function initV1111(ctx) {
       buttons: [...r.options.map((o) => ({ id: o.rule.id, label: LABEL[o.rule.id] ?? o.item.name })), { id: "no", label: "Nada" }], data: { actorUuid: r.actor.uuid } });
   }
 
+  /** v1.1.12 (#5): aviso directo a un jugador (por el socket del módulo). */
+  function notifyUser(userId, text) {
+    if (!userId) return;
+    try { ctx.net?.()?.push?.("dg.notice", { userIds: [userId], level: "info", text }); } catch (err) { /* sin red */ }
+  }
+
+  /**
+   * v1.1.12 (#3, log del 15/12 16:20): el atacante de un workflow de Midi puede llegar sin token (Hipogrifo, Manto oscuro):
+   * se busca por el UUID del token, el token del actor en la escena o el combatiente. Sin nada, null.
+   */
+  function attackerOf(wf, scene) {
+    const t = wf?.token?.document ?? wf?.token ?? null;
+    if (t) return t;
+    try { const u = wf?.tokenUuid ? globalThis.fromUuidSync?.(wf.tokenUuid) : null; if (u) return u.document ?? u; } catch (err) { /* sigue */ }
+    const actor = wf?.actor;
+    if (!actor || !scene) return null;
+    return scene.tokens.find((x) => x.actor === actor || (actor.isToken && x.id === actor.token?.id) || (!actor.isToken && x.actorId === actor.id && !x.actorLink)) ?? null;
+  }
+
   async function rollAs(actor, formula, flavor) {
     const roll = await new Roll(formula, actor.getRollData?.() ?? {}).evaluate();
     await roll.toMessage({ speaker: ChatMessage.getSpeaker({ actor }), flavor }).catch(() => {});
@@ -159,6 +182,7 @@ export function initV1111(ctx) {
    * @returns {Promise<{ hit: boolean, total: number, ac: number, used: string[] }>}
    */
   async function onHit({ scene, attacker, target, total, ac, natural = null, execId, via = "midi" }) {
+    attacker ??= { id: null, name: "el atacante", actor: null, noToken: true }; // v1.1.12 (#3): sin token del atacante, las reacciones del objetivo siguen ofreciéndose
     let state = { hit: true, total: Number(total) || 0, ac: Number(ac) || 10, used: [] };
     if (!isExec() || !inDungeon(scene) || !ctx.isPC(target) || S("pcReactions", true) === false) return state;
     const combat = ctx.combatOfToken(target);
@@ -259,6 +283,7 @@ export function initV1111(ctx) {
    * @returns {Promise<{ parts: { type: string|null, value: number }[], changed: boolean, used: string[] }>}
    */
   async function onDamageRoll({ scene, attacker, target, parts, execId, via = "midi" }) {
+    attacker ??= { id: null, name: "el atacante", actor: null, noToken: true }; // v1.1.12 (#3): sin token del atacante, las reacciones del objetivo siguen ofreciéndose
     const pend = pendingDamage.get(execId) ?? null;
     pendingDamage.delete(execId);
     let mods = { halveAll: false, resistTypes: [], subtract: pend?.subtract ?? 0 };
@@ -310,6 +335,7 @@ export function initV1111(ctx) {
 
   /** Hellish Rebuke tras recibir daño (Midi y plan B). */
   async function afterDamaged({ scene, attacker, target, before, after, execId = null, via = "midi" }) {
+    attacker ??= { id: null, name: "el atacante", actor: null, noToken: true }; // v1.1.12 (#3): sin token del atacante, las reacciones del objetivo siguen ofreciéndose
     if (!isExec() || !inDungeon(scene) || !ctx.isPC(target) || S("pcReactions", true) === false) return null;
     const damage = Math.max(0, (Number(before) || 0) - (Number(after) || 0));
     if (damage <= 0 || (Number(after) || 0) <= 0) return null;
@@ -327,7 +353,8 @@ export function initV1111(ctx) {
     await spendReaction(r.token, LABEL[opt.rule.id]);
     // Hellish Rebuke: salvación de Destreza del atacante contra la CD de conjuros; 2d10 de fuego (+1d10 por nivel), mitad si salva.
     const dc = Number(r.actor.system?.attributes?.spell?.dc) || (8 + (Number(r.actor.system?.attributes?.prof) || 2) + (Number(r.actor.system?.abilities?.[r.actor.system?.attributes?.spellcasting ?? "cha"]?.mod) || 0));
-    const sv = await attacker.actor.rollSavingThrow({ ability: "dex", target: dc }, { configure: false }, { create: true }).then((x) => (Array.isArray(x) ? x[0] : x)).catch(() => null);
+    // v1.1.12 (#5): la salvación del PNJ, visible para todos (antes la tiraba el GM y el jugador no la veía).
+    const sv = await attacker.actor.rollSavingThrow({ ability: "dex", target: dc }, { configure: false }, { create: true, rollMode: globalThis.CONST?.DICE_ROLL_MODES?.PUBLIC ?? "publicroll" }).then((x) => (Array.isArray(x) ? x[0] : x)).catch(() => null);
     const saved = (sv?.total ?? -1) >= dc;
     const roll = await rollAs(r.actor, V1111.hellishRebukeFormula(res.level ?? 1), `${opt.item.name}: fuego contra ${attacker.name}`);
     const dmg = saved ? Math.floor(roll.total / 2) : roll.total;
@@ -337,6 +364,8 @@ export function initV1111(ctx) {
     await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, feature: opt.rule.id, item: opt.item.name, used: true, trigger: "dañado", attacker: attacker.name, dc, save: sv?.total ?? null, saved, damage: dmg,
       hp: `${hp0} → ${ctx.hpOf(attacker).value}`, resource: res.kind === "slot" ? `espacio ${res.key}` : res.item?.name ?? null, via, execId });
     await ctx.say(scene, `<p><i>${esc(r.actor.name)} usa ${esc(LABEL[opt.rule.id])} contra ${esc(attacker.name)} (DES ${sv?.total ?? "?"} contra CD ${dc}): ${saved ? "salva a medias" : "falla"}, <b>${dmg}</b> de fuego.</i></p>`);
+    // v1.1.12 (#5): el resultado, también como aviso al jugador que reaccionó.
+    notifyUser(r.user?.id, `${LABEL[opt.rule.id]}: ${attacker.name} ${saved ? "supera" : "falla"} la salvación de Destreza (${sv?.total ?? "?"} contra CD ${dc}) y recibe ${dmg} de fuego${saved ? " (la mitad)" : ""}.`);
     return { used: opt.rule.id, damage: dmg };
   }
 
@@ -347,9 +376,9 @@ export function initV1111(ctx) {
     Hooks.on("midi-qol.AttackRollComplete", async (wf) => {
       try {
         if (!isExec() || !wf || wf.activity?.type !== "attack" || wf.actor?.type === "character") return;
-        const attacker = wf.token?.document ?? wf.token;
         for (const tDoc of docsOf(wf.hitTargets)) {
           if (!tDoc?.actor || !ctx.isPC(tDoc) || !inDungeon(tDoc.parent)) continue;
+          const attacker = attackerOf(wf, tDoc.parent); // v1.1.12 (#3)
           const natural = (() => { try { return wf.attackRoll?.d20?.total ?? wf.attackRoll?.dice?.[0]?.total ?? null; } catch (err) { return null; } })();
           const ac = Number(tDoc.actor.system?.attributes?.ac?.value) || 10;
           const res = await onHit({ scene: tDoc.parent, attacker, target: tDoc, total: wf.attackTotal ?? wf.attackRoll?.total, ac, natural, execId: `${wf.id}|${tDoc.id}`, via: "midi" });
@@ -366,9 +395,9 @@ export function initV1111(ctx) {
     Hooks.on("midi-qol.DamageRollComplete", async (wf) => {
       try {
         if (!isExec() || !wf || wf.actor?.type === "character") return;
-        const attacker = wf.token?.document ?? wf.token;
         const tDoc = docsOf(wf.hitTargets).find((t) => t?.actor && ctx.isPC(t) && inDungeon(t.parent));
         if (!tDoc) return;
+        const attacker = attackerOf(wf, tDoc.parent); // v1.1.12 (#3)
         const rolls = list(wf.damageRolls);
         const parts = rolls.map((r) => ({ type: r.options?.type ?? null, value: Number(r.total) || 0 }));
         const res = await onDamageRoll({ scene: tDoc.parent, attacker, target: tDoc, parts, execId: `${wf.id}|${tDoc.id}`, via: "midi" });
@@ -429,8 +458,14 @@ export function initV1111(ctx) {
         if (item.type === "spell") {
           const tok0 = actor.getActiveTokens?.(false, true)?.[0] ?? null;
           if (tok0 && inDungeon(tok0.parent)) {
-            const fc = V1111.freeCastBlocked({ level: Number(item.system?.level) || 0, usesMax: hasOwnUses(item) ? Number(item.system.uses.max) : 0, usesLeft: usesLeft(item),
-              consumesItemUses: list(activity?.consumption?.targets).some((t) => t?.type === "itemUses" && (!t.target || t.target === item.id)), consumesSlot: !!activity?.consumption?.spellSlot });
+            // v1.1.12 (#2, Darian 14/12): con los usos agotados solo se lanza si se va a gastar un espacio que el PJ tiene.
+            const lv = Number(item.system?.level) || 0;
+            const method = item.system?.method ?? item.system?.preparation?.mode ?? "spell";
+            const sp = actor.system?.spells ?? {};
+            const slotAvailable = Array.from({ length: 10 - Math.max(1, lv) }, (_, i) => Math.max(1, lv) + i).some((n) => Number(sp[`spell${n}`]?.value) > 0)
+              || (Number(sp.pact?.value) > 0 && Number(sp.pact?.level) >= lv);
+            const fc = V1112.freeCastBlocked2({ level: lv, usesMax: hasOwnUses(item) ? Number(item.system.uses.max) : 0, usesLeft: usesLeft(item),
+              consumesSlot: !!activity?.consumption?.spellSlot && ["spell", "prepared", "always", "pact"].includes(method), slotAvailable, atWill: ["atwill", "ritual"].includes(method) });
             if (fc.blocked) {
               ui.notifications?.warn?.(`${item.name}: ${fc.why} (se recupera con el descanso). No se lanza.`);
               ctx.net?.()?.request?.("dg.trace", { step: "pc-reaction-denied", pc: actor.name, item: item.name, feature: "free-cast", why: fc.why }).catch?.(() => {});

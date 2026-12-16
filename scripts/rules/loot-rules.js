@@ -27,7 +27,13 @@ export default {
   denominations: ["pp", "gp", "sp", "cp"],
 
   // Bagatela: sin rareza y valor > 0 y < este límite (po). Sin rareza y valor ≥ límite: Común.
+  // v1.1.12: ya no se usa para clasificar (lo sustituye priceCaps); se deja por compatibilidad con ajustes guardados.
   trinketMaxGp: 25,
+
+  // v1.1.12 (backlog #12, decisión del usuario 16/12): precio máximo (po) de cada categoría. La categoría de un objeto es la
+  // MAYOR entre la de su rareza y la de su precio: lo común (lo que más toca) vale como mucho 25 po. Editable en la ventana
+  // "Mazmorra: recompensas"; al cambiarlo, las tablas de categoría se regeneran solas al arrancar el ejecutor.
+  priceCaps: { trinket: 10, common: 25, uncommon: 500, rare: 5000, veryRare: 50000 },
 
   // Compendio de objetos. Si no existe, se busca un compendio de objetos con uno de estos títulos.
   pack: "dnd5e.equipment24",

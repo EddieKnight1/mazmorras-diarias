@@ -99,6 +99,9 @@ export const MACROS = [
     command: `const d = ${API}.dungeon; d.show("Plantillas", (await d.templates()).map((x) => ({ plantilla: x.name, valida: x.valid ? "sí" : "NO", regiones: (x.regions ?? []).join(" · "), problemas: x.problems.join("; "), avisos: (x.warnings ?? []).join("; ") })));` },
   { name: "Mazmorras GM · Listar partidas", who: "gm", img: "icons/svg/statue.svg",
     command: `const d = ${API}.dungeon; d.show("Partidas", d.list());` },
+  // v1.1.12 (#11): auditoría de las habilidades de las criaturas (cuáles juega el módulo al 100 % y por qué no las demás).
+  { name: "Mazmorras GM · Auditar criaturas", who: "gm", img: "icons/svg/book.svg",
+    command: `const r = await ${API}.auditCreatures(); ${API}.dungeon.show(\`Criaturas jugables: \${r.playable}/\${r.creatures} (\${r.playablePct} %)\`, r.unplayable.length ? r.unplayable : [{ resultado: "todas jugables" }]);` },
   { name: "Mazmorras GM · Estado del fin", who: "gm", img: "icons/svg/target.svg",
     command: `const d = ${API}.dungeon; d.show("Estado del fin", await d.status());` },
   { name: "Mazmorras prueba · Plazo de llegada 10 s", who: "gm", test: true, img: "icons/svg/clockwork.svg",

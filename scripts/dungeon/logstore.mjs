@@ -16,6 +16,7 @@
 
 import * as V117 from "../rules/v117.mjs";
 import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#11)
+import * as V1112 from "../rules/v1112.mjs"; // v1.1.12 (#9)
 import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#3)
 
 const SUMMARY_CAP = 300;
@@ -142,6 +143,15 @@ export class LogStore {
       }
       const f = V1111.uploadFailure({ result: res, http, bytes: text.length, path: `${p.dayDir}/${p.name}`, online: globalThis.navigator?.onLine ?? null });
       this.lastFailure = { ...f, at: new Date().toISOString() };
+      // v1.1.12 (#9, log del 15/12 20:41): «HTTP 403: User [] does not have permission» = GM-Auto ha perdido la sesión del
+      // servidor. Se anota una vez y se avisa al GM: hay que recargar la pestaña.
+      if (V1112.lostSession({ status: http?.status ?? f.status, message: `${http?.message ?? ""} ${f.why ?? ""}` }) && !this.sessionLostNoted) {
+        this.sessionLostNoted = true;
+        const e = { t: Date.now(), iso: new Date().toISOString(), type: "log-session-lost", status: 403, note: "GM-Auto ha perdido la sesión del servidor (User []): recarga la pestaña de GM-Auto" };
+        this.recent.push(e);
+        this.pending.push(e);
+        try { this.d.notifyGM?.("Registro: GM-Auto ha perdido la sesión del servidor (HTTP 403, «User []»). Recarga la pestaña de GM-Auto para que el registro vuelva a los archivos."); } catch (err) { /* nada */ }
+      }
       throw new Error(f.why);
     }
     this.stats.chunks++;

@@ -959,15 +959,14 @@ export function initV114(ctx) {
     // dnd5e) pide la salvación de concentración, el módulo no la pide: solo anota el resultado. Si en unos segundos no hay
     // rastro de la de Midi, la pide el módulo (feedback del 05/12: salían dos salvaciones por golpe).
     const midiActive = !!game.modules.get("midi-qol")?.active;
+    // v1.1.12 (#4, decisión del usuario 16/12): con Midi activo y el daño de un flujo de Midi, la salvación es SIEMPRE de
+    // Midi; el módulo no pregunta (log del 14/12: con el ejecutor congelado, la tirada de Midi llegó tarde y el módulo
+    // abrió otra ventana: dos salvaciones por el mismo daño). Solo anota el resultado.
     if (via === "midi" && midiActive) {
-      const graceMs = 4000;
-      const seen = await waitConcentrationMessage(actor.id, graceMs);
-      const who = V117.concentrationAsker({ midiActive, viaMidi: true, midiSaveSeen: seen, waitedMs: seen ? 0 : graceMs, graceMs });
-      if (who.who === "midi") {
-        await ctx.addEvent({ type: "concentration-delegated", pc: target.name, spell, dc, via: "midi", why: who.why });
-        watchConcentrationOutcome({ actor, target, spell, dc, scene });
-        return;
-      }
+      const seen = await waitConcentrationMessage(actor.id, 1500);
+      await ctx.addEvent({ type: "concentration-delegated", pc: target.name, spell, dc, via: "midi", why: seen ? "Midi ya tiró la salvación" : "el daño es de Midi: la salvación es suya (no se pregunta)" });
+      watchConcentrationOutcome({ actor, target, spell, dc, scene });
+      return;
     }
     const timeoutMs = (Number(S("pcSaveTimeoutSec", 30)) || 30) * 1000;
     concGuard.set(actor.id, Date.now() + timeoutMs + 10000);

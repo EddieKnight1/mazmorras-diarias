@@ -7,6 +7,7 @@
 //   - El objeto se crea con el flag `fromRun` = id de la partida; si ya existe uno, no se vuelve a crear.
 
 import RULES from "../rules/loot-rules.js";
+import { lootCategory, normalizePriceCaps } from "../rules/v1112.mjs";
 
 export const SETTING_REWARDS = "dgRewards";
 export const TOTAL_WEIGHT = 100000; // 100 % = 100.000 (precisión 0,001 %)
@@ -32,6 +33,8 @@ export function mergeConfig(saved = {}, rules = RULES) {
   cfg.coins.base = Math.max(0, num(s.coins?.base, cfg.coins.base));
   cfg.coins.extra = Math.max(0, num(s.coins?.extra, cfg.coins.extra));
   cfg.trinketMaxGp = Math.max(0, num(s.trinketMaxGp, cfg.trinketMaxGp));
+  // v1.1.12 (#12): topes de precio por categoría.
+  cfg.priceCaps = normalizePriceCaps({ ...(cfg.priceCaps ?? {}), ...(s.priceCaps && typeof s.priceCaps === "object" ? s.priceCaps : {}) });
   if (typeof s.pack === "string" && s.pack.trim()) cfg.pack = s.pack.trim();
   if (Array.isArray(s.anchors)) {
     cfg.anchors = cfg.anchors.map((a, i) => {
@@ -102,17 +105,22 @@ export function priceGp(price) {
   return (v * (COIN_CP[d] ?? 100)) / 100;
 }
 
-/** Categoría de un objeto del compendio, o null si se excluye (tipo no válido, o sin rareza y valor 0). */
+/**
+ * Categoría de un objeto del compendio, o null si se excluye (tipo no válido, rareza desconocida, o sin rareza y valor 0).
+ * v1.1.12 (#12): la MAYOR entre la de su rareza y la de su precio (topes `priceCaps`). Antes, todo objeto sin rareza de
+ * 25 po o más era «Común»: Handy Haversack (4000 po), Armadura de placas (1500), venenos de 2000 po…
+ */
 export function classifyItem(entry, cfg) {
   if (!cfg.itemTypes.includes(entry?.type)) return null;
   const rarity = String(entry.system?.rarity ?? "").trim();
-  const byRarity = cfg.categories.find((c) => c.rarity && c.rarity === rarity);
-  if (byRarity) return byRarity.id;
-  if (rarity && rarity !== "mundane") return null; // rareza desconocida: fuera
+  const known = cfg.categories.some((c) => c.rarity && c.rarity === rarity);
+  if (rarity && rarity !== "mundane" && !known) return null; // rareza desconocida: fuera
   const gp = priceGp(entry.system?.price);
-  if (gp <= 0) return null;
-  return gp < cfg.trinketMaxGp ? "trinket" : "common";
+  return lootCategory({ rarity: known ? rarity : "", gp }, cfg.priceCaps ?? normalizePriceCaps({}));
 }
+
+/** v1.1.12 (#12): clave de la clasificación (las tablas de categoría la guardan; si cambia, se regeneran). */
+export const classKey = (cfg) => `v2:${JSON.stringify(normalizePriceCaps(cfg?.priceCaps ?? {}))}`;
 
 /* ---------- reparto ---------- */
 

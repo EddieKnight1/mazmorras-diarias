@@ -8,7 +8,8 @@
 // La tirada la hace el módulo con los rangos de las filas (sin mensajes de chat): así las tablas editadas a mano por
 // el GM se respetan tal como estén.
 
-import { TOTAL_WEIGHT, classifyItem, weightsForLevel } from "./rewards.mjs";
+import { TOTAL_WEIGHT, classifyItem, weightsForLevel, classKey } from "./rewards.mjs";
+import { itemMatchesTreasure } from "./loot-plan.mjs";
 
 const pad = (n) => String(n).padStart(2, "0");
 export const levelTableName = (lv) => `Loot nivel ${pad(lv)}`;
@@ -102,6 +103,12 @@ export async function ensureLootTables(core, cfg, { regenerate = false } = {}) {
     return report;
   }
   report.pack = `${pack.collection} (${pack.title})`;
+  // v1.1.12 (#12): tablas de categoría hechas con otra clasificación (antes de los topes de precio, o con otros topes):
+  // se regeneran todas las del módulo.
+  const key = classKey(cfg);
+  const stale = cfg.categories.map((c) => categoryTable(g, MOD, c.id)).filter(Boolean).filter((t) => lootFlag(MOD, t)?.classKey !== key);
+  if (!regenerate && stale.length) { regenerate = true; report.reason = `clasificación por precio cambiada (${stale.length} tablas de categoría con la anterior)`; }
+  report.classKey = key;
   if (regenerate) {
     const old = moduleTables(g, MOD).map((t) => t.id);
     if (old.length) await globalThis.RollTable.implementation.deleteDocuments(old);
@@ -129,8 +136,8 @@ export async function ensureLootTables(core, cfg, { regenerate = false } = {}) {
     if (!items.length) continue;
     const t = await RT.create({
       name: categoryTableName(c.label), folder: catFolder.id, formula: `1d${items.length}`, replacement: true, displayRoll: false,
-      description: `Objetos de ${pack.title} de categoría ${c.label}. Generada por la mazmorra diaria (v0.6.1).`,
-      flags: { [MOD]: { loot: { kind: "category", cat: c.id } } },
+      description: `Objetos de ${pack.title} de categoría ${c.label}. Generada por la mazmorra diaria (v1.1.12, por rareza y precio).`,
+      flags: { [MOD]: { loot: { kind: "category", cat: c.id, classKey: key } } },
       results: items.map((it, i) => docResult(it.uuid, it.name, it.img, [i + 1, i + 1], 1))
     });
     report.created.push(t.name);
@@ -247,4 +254,29 @@ export async function fallbackLoot(core, level, { rnd = Math.random, fromUuid = 
     return { uuid: u, name: r.name ?? r.text ?? doc.name, category: null, fallback: true };
   }
   return { none: "ninguna categoría con objetos" };
+}
+
+
+/**
+ * v1.1.12 (#12): objeto de un tipo de tesoro (armamento, instrumentos…) DENTRO de la categoría que salió en la tabla del
+ * nivel. Antes se repetía la tirada hasta 6 veces hasta encontrar un objeto del tipo, y eso favorecía las armaduras caras.
+ * Una tirada en la tabla del nivel; si el objeto no es del tipo, se elige al azar uno que sí lo sea en esa misma tabla de
+ * categoría; si no hay ninguno, «Nada».
+ * Devuelve { …drawLoot, uuid, name, matched: "directo"|"misma categoría" } o { none, … }.
+ */
+export async function drawLootOfType(core, cfg, level, type, { rnd = Math.random, fromUuid = globalThis.fromUuid } = {}) {
+  const r = await drawLoot(core, cfg, level, { rnd, fromUuid });
+  if (!r?.uuid) return r;
+  const doc = await fromUuid(r.uuid).catch(() => null);
+  if (doc && itemMatchesTreasure(doc, type)) return { ...r, matched: "directo" };
+  const g = core.game(), MOD = core.MOD;
+  const table = r.category ? categoryTable(g, MOD, r.category) : null;
+  if (!table) return { ...r, uuid: null, none: `«${r.name}» no es ${type} y no hay tabla de categoría` };
+  const rows = [...table.results].map((x) => ({ uuid: resultUuid(x), name: x.name ?? x.text })).filter((x) => x.uuid);
+  const order = rows.map((x) => ({ x, k: rnd() })).sort((a, b) => a.k - b.k).map((o) => o.x);
+  for (const row of order.slice(0, 60)) {
+    const d = await fromUuid(row.uuid).catch(() => null);
+    if (d && itemMatchesTreasure(d, type)) return { ...r, uuid: row.uuid, name: row.name ?? d.name, matched: "misma categoría", first: r.name };
+  }
+  return { ...r, uuid: null, none: `sin objetos de tipo ${type} en «${table.name}»`, first: r.name };
 }
