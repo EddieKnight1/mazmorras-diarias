@@ -59,17 +59,16 @@ await t("estado escrito pero sin efecto en los datos → falta; con el efecto �
   assert.equal(V.sentenceVerdict(s, {}).status, "missing");
   assert.equal(V.sentenceVerdict(s, { statuses: ["prone"] }).by, "effects");
 });
-await t("casos que se escaparon: Zombi, Trasgo, Mago, Medusa, Jabalí y Hidra quedan fuera y dicen por qué", () => {
+await t("casos que se escaparon: Trasgo, Mago, Jabalí y Deva quedan fuera y dicen por qué; el Zombi ya entra (1.1.15, P1)", () => {
   const why = (name) => V.auditCreature(get(name)).missing.join(" | ");
-  assert.match(why("Zombie"), /Fortaleza de no muerto/);
+  assert.equal(why("Zombie"), "");
   assert.match(why("Goblin Warrior"), /Esconderse/);
   assert.match(why("Mage"), /Counterspell/);
-  assert.match(why("Medusa"), /dos alternativas/);
-  assert.match(why("Boar"), /Bloodied Fury/);
-  assert.match(why("Deva"), /Resistencia mágica/);
-  assert.match(why("Hydra"), /Multiple Heads/);
+  assert.match(why("Boar"), /Gore/);
+  assert.match(why("Deva"), /Lesser Restoration/);
+  assert.match(why("Hydra"), /Reactive Heads/);
 });
-await t("Midi-QOL no cuenta: con Midi activo, Parada y Resistencia legendaria son «falta»", () => {
+await t("una versión de Midi que no se puede apartar: Parada y Resistencia legendaria son «falta»", () => {
   assert.equal(V.auditCreature(get("Knight")).playable, true);
   const k = V.auditCreature(get("Knight"), { midi: true });
   assert.equal(k.playable, false);
@@ -110,11 +109,11 @@ await t("ventana: se amplía con completas cercanas que quepan; asegura una bara
 await t("al crear el combate: la incompleta se oculta y no entra; la completa sí", async () => {
   const s = F.mkScene({ global: true });
   const pc = F.mkToken(s, F.mkActor({ name: "Héroe", type: "character", owner: true, hp: 50, max: 50 }), { c: 5, r: 5, disposition: 1 });
-  const zombie = F.mkToken(s, L.liveCreature(get("Zombie")), { c: 9, r: 5 }), skeleton = F.mkToken(s, L.liveCreature(get("Skeleton")), { c: 9, r: 8 });
+  const zombie = F.mkToken(s, L.liveCreature(get("Rust Monster")), { c: 9, r: 5 }), skeleton = F.mkToken(s, L.liveCreature(get("Skeleton")), { c: 9, r: 8 });
   assert.deepEqual(await M.blockIncomplete(s, [pc.id, zombie.id, skeleton.id], "prueba"), [pc.id, skeleton.id]);
   assert.deepEqual([zombie.hidden, zombie.flags["mazmorras-diarias"].ignore, skeleton.hidden], [true, true, false]);
   const ev = M.allEvents().filter((e) => e.type === "creature-blocked").at(-1);
-  assert.match(ev.motivos.join(), /Fortaleza de no muerto/);
+  assert.match(ev.motivos.join(), /Antennae/); // descartada por el usuario: nunca estará completa
   game.scenes.delete(s.id);
 });
 
@@ -207,7 +206,7 @@ await t("Vuelo rasante en juego: la Avispa gigante se aleja del PJ y no se le pr
 
 // Alternativas de la misma acción que el motor básico no llega a elegir (sin plan del LLM). Backlog 1.1.14 #2, «uso real». Solo puede
 // menguar: si aparece otra, una criatura «completa» tiene algo que no usa.
-const UNUSED = new Set(["Constrictor Snake / Bite", "Giant Owl / Spellcasting", "Dragon Turtle / Tail", "Hobgoblin Warrior / Longsword", "Gnoll Warrior / Rend", "Ogre / Javelin", "Bandit Captain / Scimitar",
+const UNUSED = new Set(["Constrictor Snake / Bite", "Dragon Turtle / Tail", "Hobgoblin Warrior / Longsword", "Gnoll Warrior / Rend", "Ogre / Javelin", "Bandit Captain / Scimitar",
   "Bandit / Scimitar", "Guard Captain / Javelin", "Knight / Greatsword", "Scout / Shortsword", "Tough / Mace", "Warrior Veteran / Greatsword"]);
 await t("JUGANDO turnos: las criaturas completas usan cada ataque, salvación y conjuro, sin errores (salvo las alternativas anotadas)", async () => {
   const TYPES = new Set(["ai-attack", "ai-cast", "ai-riders", "ai-use", "ai-heal", "ai-utility", "ai-drain"]);
@@ -219,6 +218,14 @@ await t("JUGANDO turnos: las criaturas completas usan cada ataque, salvación y 
     if (!V.auditCreature(a).playable) continue;
     creatures++;
     const want = new Set(a.items.filter((i) => !i.flags?.dnd5e?.cachedFor && i.system.activities?.some((x) => ["attack", "save", "heal", "damage", "cast"].includes(x.type) && ["action", "bonus"].includes(x.activation?.type))).map((i) => i.name));
+    // v1.1.15: un rasgo que solo lanza conjuros se comprueba conjuro a conjuro (los que el módulo dice que usa).
+    for (const i of a.items) {
+      if (!want.has(i.name) || !i.system.activities.every((x) => x.type === "cast")) continue;
+      want.delete(i.name);
+      for (const s of a.items) if (s.type === "spell" && String(s.flags?.dnd5e?.cachedFor ?? "").includes(i._id) && V.spellVerdict(s.system.identifier, s.name).status === "used") want.add(s.name);
+    }
+    // v1.1.15: un rasgo entero sin efecto, aprobado por el usuario (Heart Sight del Duende), no se espera ver en juego.
+    for (const n of [...want]) if (V.auditCreature(a).elements.filter((e) => e.item === n).every((e) => e.status === "none")) want.delete(n);
     total += want.size;
     for (const distFt of [5, 15, 40, 90, 150]) {
       if (!want.size) break;

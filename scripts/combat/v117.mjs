@@ -92,7 +92,7 @@ export function initV117(ctx) {
     const dec = V117.zoneTrigger({ event, inside: true, wasInside, turnKey: hitKey, hitKeys: auraHits });
     if (!dec.save) return null;
     auraHits.add(hitKey);
-    const res = await tok.actor.rollSavingThrow({ ability: aura.save, target: aura.dc }, { configure: false }, { create: true }).catch(() => null);
+    const res = await tok.actor.rollSavingThrow({ ability: aura.save, target: aura.dc, dgMagic: true }, { configure: false }, { create: true }).catch(() => null);
     const total = (Array.isArray(res) ? res[0] : res)?.total ?? null;
     const ok = total !== null && total >= aura.dc;
     const roll = await new Roll(aura.dice).evaluate();

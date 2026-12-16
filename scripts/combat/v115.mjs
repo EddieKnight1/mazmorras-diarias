@@ -355,8 +355,6 @@ export function initV115(ctx) {
       const opt = app?.options ?? {};
       const rolls = toList(cfg.rolls);
       const reasons = [];
-      const midi = !!game.modules.get("midi-qol")?.active;
-      if (!midi) reasons.push("Midi-QOL no está activo");
       if (modes.length > 1) reasons.push(`el arma tiene ${modes.length} modos (${modes.join(", ")})`);
       if (stored?.attackMode && /offhand|thrown/i.test(String(stored.attackMode))) reasons.push(`modo guardado: ${stored.attackMode}`);
       if (toList(opt.ammunitionOptions ?? cfg.ammunitionOptions).length > 1) reasons.push("elegir munición");

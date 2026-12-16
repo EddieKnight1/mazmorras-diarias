@@ -220,6 +220,9 @@ export function expiryReason(info = {}, ev = {}) {
       if (ev.attackerId !== self) return null;
       if (sd.includes("1Attack")) return "ha atacado (1Attack)";
       if (sd.includes("1Hit") && ev.hit) return "ha impactado (1Hit)";
+      // v1.1.15: «1Hit:mwak», «1Attack:rsak»… (antes los caducaba Midi).
+      if (ev.actionType && sd.includes(`1Attack:${ev.actionType}`)) return `ha atacado (1Attack:${ev.actionType})`;
+      if (ev.hit && ev.actionType && sd.includes(`1Hit:${ev.actionType}`)) return `ha impactado (1Hit:${ev.actionType})`;
       return null;
     case "damaged":
       return ev.targetId === self && sd.includes("isDamaged") ? "ha recibido daño (isDamaged)" : null;
@@ -240,7 +243,9 @@ export function expiryReason(info = {}, ev = {}) {
       const u = k?.until;
       if (u && (u.event === "turnStart" || u.event === "turnEnd") && (u.event === ev.type)) {
         const ofId = u.of === "self" ? self : src;
-        if (who === ofId && round > start) return `${isStart ? "inicio" : "fin"} del turno de ${u.of === "self" ? "su portador" : "quien la puso"}`;
+        // v1.1.15: «hasta el final de su próximo turno» / «de este turno»: el primer fin de turno, aunque sea en la misma ronda.
+        if (u.first && who === ofId && (u.first === "this" || u.madeIn !== who || round > start)) return "fin del turno de su portador";
+        if (!u.first && who === ofId && round > start) return `${isStart ? "inicio" : "fin"} del turno de ${u.of === "self" ? "su portador" : "quien la puso"}`;
       }
       // Duración en rondas con expiry (dnd5e).
       const dr = Number(info.durationRounds) || 0;

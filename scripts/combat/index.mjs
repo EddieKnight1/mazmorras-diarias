@@ -27,9 +27,12 @@ import * as V114 from "../rules/v114.mjs"; // v1.1.4
 import * as V115 from "../rules/v115.mjs"; // v1.1.5
 import * as P116 from "../rules/v116.mjs"; // v1.1.6
 import { registerLateMidiGuard } from "./v117.mjs"; // v1.1.7 (#5)
+import { initEngineClient, setTargets } from "./engine.mjs"; // v1.1.15
+import { cardData, midiSaveEdge } from "../rules/v1115.mjs";
 import * as V117 from "../rules/v117.mjs"; // v1.1.7
 import * as V119 from "../rules/v119.mjs"; // v1.1.9
 import * as Refunds from "./refunds.mjs"; // v1.1.9 (#1)
+import { penaltyOfText } from "../rules/creature-rules.mjs"; // v1.1.15
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -70,10 +73,9 @@ export function initCombat(ctx) {
 
   /* ======================= Ajustes ======================= */
   const reg = (key, data) => game.settings.register(MOD, key, { scope: "world", config: true, ...data });
-  reg("midiMode", {
-    name: "Integración con Midi-QOL", hint: "Automático: si Midi-QOL está activo, resuelve los ataques de la IA (con las reacciones de los jugadores) y los de los jugadores; el módulo deja de aplicar ese daño. Sin Midi: plan B del módulo (como en la 0.6.2).",
-    type: String, default: "auto", choices: { auto: "Automático (usar Midi-QOL si está activo)", off: "No usar Midi-QOL (plan B)" }
-  });
+  // v1.1.15: retirado. Se registra oculto para no romper mundos que lo tengan guardado. Quién resuelve lo decide engine.mjs.
+  reg("midiMode", { name: "Integración con Midi-QOL (retirado en la 1.1.15)", type: String, default: "auto", config: false });
+  reg("autoPcDamage", { name: "Daño de los PJ automático al impactar", hint: "v1.1.15: cuando el ejecutor confirma el impacto (contando Parada y las demás reacciones), el navegador del jugador tira el daño solo. También el de los conjuros de salvación. Desactivado: lo pulsa el jugador en la tarjeta.", type: Boolean, default: true });
   reg("economyMode", {
     name: "Economía de acciones de los PJ en combate", hint: "Una acción (con los ataques de Ataque adicional), una acción adicional y una reacción. Avisar: pregunta antes de pasarse y lo anota en el chat. Bloquear: no deja. Fuera de su turno solo reacciones.",
     type: String, default: "soft", choices: { soft: "Avisar y preguntar", strict: "Bloquear", off: "Sin control" }
@@ -90,9 +92,9 @@ export function initCombat(ctx) {
   reg("pcSavesInBrowser", { name: "Salvaciones de los PJ en el navegador del jugador", hint: "Contra los efectos y conjuros de los hostiles, se le pide la tirada al jugador. Si no responde en el plazo, se tira sola.", type: Boolean, default: true });
   reg("pcSaveTimeoutSec", { name: "Plazo para tirar una salvación (s)", type: Number, default: 30, range: { min: 5, max: 120, step: 5 } });
   reg("keepConcentration", { name: "Mantener la concentración al volver a usar un conjuro", hint: "Si el PJ ya se concentra en ese conjuro, sus otras actividades (daño de Hex, mover la marca de Marca del cazador…) no empiezan una concentración nueva y no se pierden sus efectos. Vale para cualquier conjuro con varias actividades.", type: Boolean, default: true });
-  reg("npcRiders", { name: "Efectos secundarios de los ataques de los hostiles (plan B)", hint: "Sin Midi-QOL: efectos de la actividad y salvaciones del mismo ataque. Con o sin Midi: drenajes que solo están en el texto (scripts/rules/rider-rules.js).", type: Boolean, default: true });
-  reg("pcSaveEffects", { name: "Efectos de los conjuros de salvación de los PJ (plan B)", hint: "Sin Midi-QOL: el ejecutor tira la salvación de los hostiles marcados y aplica los efectos de la actividad (p. ej. Expulsar muertos vivientes, Inmovilizar persona).", type: Boolean, default: true });
-  reg("pcHealAllies", { name: "Curar a aliados (plan B)", hint: "Sin Midi-QOL: la curación de un PJ a otro PJ marcado (poción administrada, Curar heridas…) la aplica el ejecutor. La propia la aplica cada uno con la tarjeta.", type: Boolean, default: true });
+  reg("npcRiders", { name: "Efectos secundarios de los ataques de los hostiles", hint: "Efectos de la actividad y salvaciones del mismo ataque. Con o sin Midi: drenajes que solo están en el texto (scripts/rules/rider-rules.js).", type: Boolean, default: true });
+  reg("pcSaveEffects", { name: "Efectos de los conjuros de salvación de los PJ", hint: "El ejecutor tira la salvación de los hostiles marcados y aplica los efectos de la actividad (p. ej. Expulsar muertos vivientes, Inmovilizar persona).", type: Boolean, default: true });
+  reg("pcHealAllies", { name: "Aplicar las curaciones de los PJ", hint: "La curación de un PJ (a otro PJ marcado o, sin objetivo, a sí mismo) la aplica el ejecutor.", type: Boolean, default: true });
   reg("movementMode", {
     name: "Movimiento de los PJ en su turno", hint: "Cuenta lo que recorre cada PJ en su turno (camino real) contra su velocidad; Correr (macro «Mazmorra: correr» o una actividad llamada Correr/Dash) la duplica y levantarse de Derribado cuesta la mitad. El teletransporte no cuenta. Avisar: deja moverse y lo anota en el chat. Bloquear: no deja pasarse.",
     type: String, default: "soft", choices: { soft: "Avisar (lo anota en el chat)", strict: "Bloquear", off: "Sin control" }
@@ -174,6 +176,13 @@ export function initCombat(ctx) {
       data.transfer = false;
       data.disabled = false;
       data.flags = { ...(data.flags ?? {}), [MOD]: { ...(data.flags?.[MOD] ?? {}), applied: why || true, at: Date.now(), ...save, ...(extraFlags ?? {}) } };
+      // v1.1.15 (T4): «resta 1d6 a su daño y desventaja con Fuerza» (Aliento debilitador), «ensordecido: desventaja al atacar». Lo aplica
+      // el módulo con esta marca; el compendio trae en su lugar −1d6 a las PRUEBAS de Fuerza, que el texto no dice.
+      const penalty = penaltyOfText(`${item?.flags?.babele?.originalPayload?.description ?? ""} ${descriptionOf(item)}`);
+      if (penalty) {
+        data.flags[MOD].penalty = penalty;
+        if (penalty.damageDie) { if (data.changes) data.changes = []; if (data.system?.changes) data.system.changes = []; }
+      }
       // Petrificado no caduca solo (el de la Gorgona trae «1 turno» en los datos).
       if (extraFlags?.followUpFinal && [...(data.statuses ?? [])].includes("petrified")) data.duration = { ...(data.duration ?? {}), value: null, expiry: null };
       // v1.1.1 (punto 30.1): inmunidad del objetivo (el hook de creación también lo bloquea; aquí se dice en el resultado).
@@ -354,6 +363,9 @@ export function initCombat(ctx) {
       const speedFt = Math.max(0, ...["walk", "fly", "swim", "climb", "burrow"].map((k) => Number(mv[k]) || 0));
       if (V1111.dodgeDexSaveAdvantage({ statuses: [...(tActor.statuses ?? [])], speedFt })) edge = { condition: "efectos que piden Destreza (esquivando)" };
     }
+    // v1.1.15: ventaja o desventaja de los efectos con claves de Midi, y caducidad de los que duran «hasta su próxima salvación».
+    const flags = useMidi(MOD) ? { advantage: false, disadvantage: false } : midiSaveEdge(tActor.flags?.["midi-qol"], ability);
+    if (tToken?.parent) setTimeout(() => { v?.fire?.(tToken.parent, { type: "save", tokenId: tToken.id })?.catch?.(() => {}); }, 0);
     const user = S("pcSavesInBrowser", true) ? ownerUserOf(tActor, game.users) : null;
     let asked = null;
     if (user) {
@@ -362,12 +374,12 @@ export function initCombat(ctx) {
       const abil = CONFIG.DND5E?.abilities?.[ability]?.label ?? ability;
       asked = await prompts.ask({ userId: user.id, kind: "save", title: `Salvación de ${abil}`, timeoutMs,
         html: `<p><b>${esc(source?.name ?? "Un enemigo")}</b> → <b>${esc(tActor.name)}</b>: ${esc(what)}.</p><p>Tira una salvación de <b>${esc(abil)}</b>${dc ? ` (CD ${dc})` : ""}${edge ? ` <b>con ventaja</b> (un rasgo tuyo: contra ${esc(edge.condition)})` : ""}.</p><p><i>Si no tiras a tiempo, se tira sola.</i></p>`,
-        buttons: [{ id: "roll", label: "Tirar la salvación" }], data: { actorUuid: tActor.uuid, ability, dc, advantage: !!edge } });
+        buttons: [{ id: "roll", label: "Tirar la salvación" }], data: { actorUuid: tActor.uuid, ability, dc, advantage: !!edge || flags.advantage, disadvantage: flags.disadvantage } });
       const t = Number(asked?.payload?.total);
       await ctx.addEvent({ type: "pc-save-ask", pc: tActor.name, user: user.name, ability, dc, what, answered: !!asked.answered, total: Number.isFinite(t) ? t : null, ms: asked.ms, timedOut: !!asked.timedOut, lateMs: asked.lateMs ?? null });
       if (asked.answered && Number.isFinite(t)) return { total: t, by: "jugador", ms: asked.ms };
     }
-    const res = await tActor.rollSavingThrow({ ability, target: dc ?? undefined, ...(edge ? { advantage: true } : {}) }, { configure: false }, { create: true });
+    const res = await tActor.rollSavingThrow({ ability, target: dc ?? undefined, ...(edge || flags.advantage ? { advantage: true } : {}), ...(flags.disadvantage ? { disadvantage: true } : {}) }, { configure: false }, { create: true });
     const roll = Array.isArray(res) ? res[0] : res;
     return { total: roll?.total ?? null, by: asked?.timedOut ? "plazo" : "ejecutor", ms: asked?.ms ?? 0, advantage: !!edge };
   }
@@ -1022,7 +1034,7 @@ export function initCombat(ctx) {
 
   /** Memoria del cliente: último ataque de mis PJ a cada objetivo (para el crítico del daño extra). */
   function rememberAttack(msg) {
-    const d = msg.flags?.dnd5e ?? {};
+    const d = cardData(msg); // v1.1.15: dnd5e 5.3 y 6.x
     if (V113.rollKindOf(msg).type !== "attack") return; // v1.1.3 (#11): dnd5e 5.3.3 y 6.x
     const actor = msg.speakerActor ?? game.actors.get(msg.speaker?.actor);
     if (!actor?.isOwner) return;
@@ -1494,8 +1506,13 @@ export function initCombat(ctx) {
     } catch (err) { console.warn(`${MOD} | modo de ataque (tirada)`, err); }
   }
 
+  // v1.1.15: motor propio en el navegador del jugador. El daño espera a la ventana de Atacante salvaje, si está abierta.
+  const savageAsking = new Map(); // actorId → promesa
+  const engineClient = initEngineClient({ MOD, own: () => !useMidi(MOD), isWaiting: (id) => savageAsking.get(id) ?? null, send: (data) => netRef?.request?.("dg.combat", data, 45000).catch(() => {}) });
+
   function clientInit(net) {
     netRef = net; // v1.1.2 (punto 3)
+    engineClient.clientInit(net);
     // v1.0.0: registrados aquí (en "ready"), después de los de Midi-QOL: se ejecutan los últimos.
     Hooks.on("dnd5e.preRollAttack", (config, dialog) => onPreRollMode(config, dialog));
     // v1.0.2: daño de un ataque de la IA en curso: sin diálogo.
@@ -1535,7 +1552,7 @@ export function initCombat(ctx) {
         const act = it ? list(it.system?.activities)[0] : null;
         const done = (res) => net.request("dg.combat", { op: "oa-result", id: ask.id, item: it?.name ?? null, ...res }, 15000).catch(() => {});
         if (!act || !tok) { done({ error: "reacción no disponible" }); return { used: false }; }
-        try { game.user.updateTokenTargets?.([tok.id]); } catch (err) { /* nada */ }
+        setTargets([tok.id]);
         ui.notifications.info(`${it.name} contra ${tok.name} (reacción).`);
         (async () => {
           try {
@@ -1544,8 +1561,8 @@ export function initCombat(ctx) {
               const wf = await globalThis.MidiQOL.completeActivityUse(act, { midiOptions: { targetUuids: [tok.uuid] } }, { configure: false }, {});
               done({ hit: act.type === "attack" ? (wf?.hitTargets?.size ?? 0) > 0 : null, total: wf?.attackTotal ?? null });
             } else {
-              await act.use({}, { configure: false }, {});
-              done({ hit: null, total: null });
+              if (act.type === "attack") done(await engineClient.attackWith(act));
+              else { await act.use({}, { configure: false }, {}); done({ hit: null, total: null }); }
             }
           } catch (err) { done({ error: err.message }); }
           finally { oaUses.delete(act.uuid); }
@@ -1556,7 +1573,7 @@ export function initCombat(ctx) {
         if (!/^(atacar|conjuro)/.test(String(button ?? ""))) return { attack: false };
         const tok = await fromUuid(ask.data?.targetUuid).catch(() => null);
         const actor = await fromUuid(ask.data?.pcUuid).catch(() => null);
-        try { game.user.updateTokenTargets?.([tok?.id].filter(Boolean)); } catch (err) { /* nada */ }
+        setTargets([tok?.id]);
         const itemId = String(button).split(":")[1] ?? null;
         // v1.1.4 (#24): War Caster: el conjuro elegido contra esa criatura sola, como reacción.
         if (String(button).startsWith("conjuro")) {
@@ -1578,13 +1595,7 @@ export function initCombat(ctx) {
                   const wf = await globalThis.MidiQOL.completeActivityUse(wact, { midiOptions: { targetUuids: [tok.uuid] } }, { configure: false }, {});
                   doneB({ hit: (wf?.hitTargets?.size ?? 0) > 0, total: wf?.attackTotal ?? null });
                 } else {
-                  await wact.use({}, { configure: false }, {});
-                  const rolls = await wact.rollAttack({}, { configure: false }, {});
-                  const rr = rolls?.[0];
-                  const ac = Number(tok.actor?.system?.attributes?.ac?.value) || 10;
-                  const hit = !!rr && !rr.isFumble && (!!rr.isCritical || rr.total >= ac);
-                  if (hit) await wact.rollDamage({ isCritical: !!rr.isCritical }, { configure: false }, {});
-                  doneB({ hit, total: rr?.total ?? null });
+                  doneB(await engineClient.attackWith(wact));
                 }
               } catch (err) { doneB({ error: err.message }); }
               finally { if (wact) oaUses.delete(wact.uuid); }
@@ -1603,15 +1614,8 @@ export function initCombat(ctx) {
                 const wf = await globalThis.MidiQOL.completeActivityUse(sact, { midiOptions: { targetUuids: [tok.uuid] } }, { configure: false }, {});
                 done2({ hit: sact.type === "attack" ? (wf?.hitTargets?.size ?? 0) > 0 : null, total: wf?.attackTotal ?? null });
               } else {
-                await sact.use({}, { configure: false }, {});
-                if (sact.type === "attack") {
-                  const rolls = await sact.rollAttack({}, { configure: false }, {});
-                  const r = rolls?.[0];
-                  const ac = Number(tok.actor?.system?.attributes?.ac?.value) || 10;
-                  const hit = !!r && !r.isFumble && (!!r.isCritical || r.total >= ac);
-                  if (hit) await sact.rollDamage({ isCritical: !!r.isCritical }, { configure: false }, {});
-                  done2({ hit, total: r?.total ?? null });
-                } else done2({ hit: null, total: null });
+                if (sact.type === "attack") done2(await engineClient.attackWith(sact));
+                else { await sact.use({}, { configure: false }, {}); done2({ hit: null, total: null }); }
               }
             } catch (err) { done2({ error: err.message }); }
             finally { oaUses.delete(sact.uuid); }
@@ -1634,13 +1638,7 @@ export function initCombat(ctx) {
               const total = wf?.attackTotal ?? wf?.attackRoll?.total ?? null;
               done({ hit: (wf?.hitTargets?.size ?? 0) > 0, total });
             } else {
-              await act.use({}, { configure: false }, {});
-              const rolls = await act.rollAttack({}, { configure: false }, {});
-              const r = rolls?.[0];
-              const ac = Number(tok.actor?.system?.attributes?.ac?.value) || 10;
-              const hit = !!r && !r.isFumble && (!!r.isCritical || r.total >= ac);
-              if (hit) await act.rollDamage({ isCritical: !!r.isCritical }, { configure: false }, {});
-              done({ hit, total: r?.total ?? null });
+              done(await engineClient.attackWith(act));
             }
           } catch (err) { done({ error: err.message }); }
           finally { oaUses.delete(act.uuid); }
@@ -1650,7 +1648,7 @@ export function initCombat(ctx) {
       prompts.onKind("save", async (ask) => {
         const actor = await fromUuid(ask.data?.actorUuid).catch(() => null);
         if (!actor?.isOwner) return null;
-        const res = await actor.rollSavingThrow({ ability: ask.data.ability, target: ask.data.dc ?? undefined, ...(ask.data.advantage ? { advantage: true } : {}) }, {}, { create: true });
+        const res = await actor.rollSavingThrow({ ability: ask.data.ability, target: ask.data.dc ?? undefined, ...(ask.data.advantage ? { advantage: true } : {}), ...(ask.data.disadvantage ? { disadvantage: true } : {}) }, {}, { create: true });
         const roll = Array.isArray(res) ? res[0] : res;
         return roll ? { total: roll.total, d20: roll.d20?.total ?? null } : null;
       });
@@ -1740,7 +1738,10 @@ export function initCombat(ctx) {
         if (!hit || !tgt) return;
         // v1.1.2 (punto 5): Atacante salvaje no va en esta ventana (su actividad no automatiza nada): lo pregunta savageOffer.
         const savage = savageFeat(actor);
-        if (savage && !useMidi(MOD) && isWeaponAttack(act, item)) savageOffer(actor, act, ec.turnKey, savage, tgt.name).catch(() => {});
+        if (savage && !useMidi(MOD) && isWeaponAttack(act, item)) {
+          const asking = savageOffer(actor, act, ec.turnKey, savage, tgt.name).catch(() => {}).finally(() => { if (savageAsking.get(actor.id) === asking) savageAsking.delete(actor.id); });
+          savageAsking.set(actor.id, asking);
+        }
         const feats = list(actor.items).filter((i) => i.type === "feat" && list(i.system?.activities).length && i !== savage
           && ONHIT_RE.test(`${i.flags?.babele?.originalPayload?.description ?? ""} ${i.system?.description?.value ?? ""}`.replace(/<[^>]+>/g, " ")));
         for (const f of feats) {
@@ -1969,14 +1970,13 @@ export function initCombat(ctx) {
     midiReport() {
       const st = midiStatus(MOD);
       const head = [
-        { ajuste: "Midi-QOL", recomendado: "activo", actual: st.installed ? `${st.active ? "activo" : "instalado, inactivo"} ${st.version ?? ""}` : "no instalado", estado: st.active ? "ok" : "revisar", motivo: "" },
-        { ajuste: "Integración del módulo", recomendado: "Automático", actual: st.mode, estado: st.use ? "ok" : "revisar", motivo: st.use ? "Midi resuelve los ataques" : "plan B del módulo" },
-        { ajuste: "API completeActivityUse", recomendado: "sí", actual: st.api?.completeActivityUse ? "sí" : "no", estado: st.api?.completeActivityUse ? "ok" : "revisar", motivo: "Ataques de la IA con reacciones" },
+        { ajuste: "Midi-QOL", recomendado: "da igual", actual: st.installed ? `${st.active ? "activo" : "instalado, inactivo"} ${st.version ?? ""}` : "no instalado", estado: "ok", motivo: "Dentro de la mazmorra no se usa" },
+        { ajuste: "Quién resuelve en la mazmorra", recomendado: "el módulo", actual: st.use ? "Midi-QOL" : "el módulo", estado: st.use ? "revisar" : "ok", motivo: st.use ? "esta versión de Midi no se puede apartar: las criaturas que dependen del motor propio no entran" : st.active ? "Midi-QOL apartado en la mazmorra; fuera sigue igual" : "Midi-QOL no hace falta" },
         { ajuste: "DAE", recomendado: "activo (14.6+)", actual: st.dae ? `${st.dae.active ? "activo" : "inactivo"} ${st.dae.version}` : "no instalado", estado: st.dae?.active ? "ok" : "revisar", motivo: "Midi-QOL lo necesita" },
         { ajuste: "Times-up", recomendado: "desactivado", actual: st.timesUp ? `activo ${st.timesUp}` : "no", estado: st.timesUp ? "revisar" : "ok", motivo: "No es compatible con Foundry 14 (lo sustituye DAE)" },
         { ajuste: "Sistema dnd5e", recomendado: "el que pida Midi (14.7 → dnd5e 6.1)", actual: st.system ?? "?", estado: "desconocido", motivo: "La 0.7.0 se verificó en Node; falta la prueba en Foundry con esta versión" }
       ];
-      return [...head, ...(st.active ? P.midiSettingsRows(midiConfig()) : [])];
+      return [...head, ...(st.use ? P.midiSettingsRows(midiConfig()) : [])]; // v1.1.15: los ajustes de Midi solo importan si resuelve Midi
     },
     usesAudit, usesFix, artAudit, ensureArt,
     // v1.1.7 (#21): el daño directo está bloqueado; la macro antigua solo avisa.

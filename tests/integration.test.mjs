@@ -214,16 +214,17 @@ await t("H5 con Midi activo, el módulo no aplica el daño de los jugadores", as
   assert.equal(npcA.system.attributes.hp.value, 30);
   delete globalThis.MidiQOL; game.modules.delete("midi-qol");
 });
-await t("H6 curación a un aliado la aplica el ejecutor; la propia no", async () => {
+// v1.1.15: con el motor propio también la propia (antes la aplicaba Midi o el jugador desde la tarjeta).
+await t("H6 curación: la aplica el ejecutor, a un aliado y a uno mismo", async () => {
   const { s, pcA } = pcFight();
   const ally = F.mkActor({ name: "Aliado", type: "character", owner: false, hp: 5, max: 20 });
-  const self = pcA; self.system.attributes.hp.value = 5;
+  const self = pcA; self.system.attributes.hp.value = 5; self.system.attributes.hp.max = 20;
   const msg = { id: F.nid("m"), author: F.players[0], speaker: { scene: s.id, actor: pcA.id }, speakerActor: pcA,
     flags: { dnd5e: { roll: { type: "damage" }, activity: { uuid: "Item.pot.Activity.p", type: "heal" }, targets: [{ uuid: ally.uuid, name: ally.name }, { uuid: self.uuid, name: self.name }] } },
     rolls: [{ total: 7, options: { type: "healing" }, formula: "2d4+2" }] };
   await M.onPcRollMessage(msg);
   assert.equal(ally.system.attributes.hp.value, 12);
-  assert.equal(self.system.attributes.hp.value, 5);
+  assert.equal(self.system.attributes.hp.value, 12);
 });
 
 // ---------- salvación sin daño (Expulsar muertos vivientes) ----------

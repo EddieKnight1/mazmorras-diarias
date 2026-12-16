@@ -8,6 +8,7 @@
 // Los conjuros y rasgos de los hostiles los resuelve siempre el módulo (plan B), también con Midi-QOL activo: las
 // salvaciones de los PJ se piden a los jugadores en su navegador (30 s) y el daño y los efectos los aplica el ejecutor.
 
+import { saveMultiplier } from "../rules/creature-rules.mjs"; // v1.1.15
 import { optionValue, castLevel, saveDamage, acReactionBonus } from "./tactics.mjs";
 import { isDeathTrait, effectSleeps, immunityBlocks, conditionImmunities } from "../rules/v111.mjs"; // v1.1.1
 import { classifyTrait, traitCanUse } from "../rules/v112.mjs"; // v1.1.2 (punto 21)
@@ -15,6 +16,7 @@ import * as V114 from "../rules/v114.mjs"; // v1.1.4
 import * as V117 from "../rules/v117.mjs"; // v1.1.7
 import * as V119 from "../rules/v119.mjs"; // v1.1.9 (#16)
 import * as V1112 from "../rules/v1112.mjs"; // v1.1.12 (#11: habilidades por datos)
+import { raysOf } from "../rules/v1115.mjs"; // v1.1.15
 import * as V1113 from "../rules/v1113.mjs"; // v1.1.13 (CD única, recarga, uso de habilidades)
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -199,7 +201,7 @@ export function initAiActions(ctx) {
           rangeFt: rg.self ? 0 : rg.rangeFt || 5, longFt: rg.self ? 0 : rg.rangeFt || 5, self: !!rg.self,
           onSave: a.damage?.onSave ?? "half", recharge: !!V1113.rechargeOf(item.system?.uses, a.uses), // v1.1.13: en los usos del objeto (compendio 2024) o de la actividad
           noDisadvantage: kind !== "attack", forcePlanB: true, activation, // v1.1.4 (#9, #15)
-          isSpell: item.type === "spell", sourceItemId: src?.item?.id ?? null, usesSlot: cost?.type === "slot", limited: !!cost && cost.type !== "slot", // v1.1.13
+          isSpell: item.type === "spell", sourceItemId: src?.item?.id ?? null, sourceActivityId: src?.activity?.id ?? null, sourceSpellUuid: src?.activity?.spell?.uuid ?? null, usesSlot: cost?.type === "slot", limited: !!cost && cost.type !== "slot", // v1.1.13
           family: fam.family, familyWhy: fam.why, conditions: fam.params?.conditions ?? [] // v1.1.2 (punto 21)
         };
         base.statuses = statusesOf(a).length ? statusesOf(a) : [...base.conditions]; // v1.1.13
@@ -215,7 +217,8 @@ export function initAiActions(ctx) {
         const srcLevel = castSourceLevel(actor, item);
         if (srcLevel) base.spellLevel = Math.max(level, srcLevel);
         base.avg = avgAt(a);
-        base.value = optionValue({ avg: base.avg, kind: kind === "attack" ? "attack" : "save", slotLevel: cost?.type === "slot" ? level : 0, slotsLeft: cost?.type === "slot" ? (cost.slots?.[level] ?? 0) : 0 });
+        base.rays = kind === "attack" ? raysOf({ identifier: item.system?.identifier, level: base.spellLevel }) : 1; // v1.1.15
+        base.value = optionValue({ avg: base.avg * base.rays, kind: kind === "attack" ? "attack" : "save", slotLevel: cost?.type === "slot" ? level : 0, slotsLeft: cost?.type === "slot" ? (cost.slots?.[level] ?? 0) : 0 });
         out.push(base);
       }
     }
@@ -319,11 +322,11 @@ export function initAiActions(ctx) {
   const statusesOf = (a) => list(a?.effects).flatMap((ref) => [...((ref?.effect ?? a?.item?.effects?.get?.(ref?._id ?? ref?.id))?.statuses ?? [])]);
 
   /** Tirada de salvación de un hostil (o aliado no PJ) contra el conjuro de otro hostil (raro, p. ej. área con aliados). */
-  async function npcSaveRoll(actor, ability, dc, conditions = []) {
+  async function npcSaveRoll(actor, ability, dc, conditions = [], activity = null) {
     // v1.1.1 (punto 30.2): ventaja por un rasgo leído de la descripción (p. ej. contra hechizado).
     const v = ctx.v111?.();
     const edge = v && conditions.length ? v.V.saveAdvantageFor(v.saveRulesOf(actor), conditions) : null;
-    const res = await actor.rollSavingThrow({ ability, target: dc ?? undefined, ...(edge ? { advantage: true } : {}) }, { configure: false }, { create: true });
+    const res = await actor.rollSavingThrow({ ability, target: dc ?? undefined, dgMagic: !!ctx.creature?.()?.isMagical(activity), ...(edge ? { advantage: true } : {}) }, { configure: false }, { create: true });
     const roll = Array.isArray(res) ? res[0] : res;
     return { total: roll?.total ?? null, by: "ejecutor" };
   }
@@ -413,7 +416,7 @@ export function initAiActions(ctx) {
     const saves = pick.kind === "save"
       ? await Promise.all(targets.map((t) => (ctx.isPC(t) && combatApi?.rollPcSave
         ? combatApi.rollPcSave(t.actor, t, { ability, dc, what: pick.name, source: token, conditions: applied })
-        : npcSaveRoll(t.actor, ability, dc, applied)).catch((err) => ({ total: null, by: `error: ${err.message}` }))))
+        : npcSaveRoll(t.actor, ability, dc, applied, a)).catch((err) => ({ total: null, by: `error: ${err.message}` }))))
       : targets.map(() => null);
     for (let i = 0; i < targets.length; i++) {
       const t = targets[i];
@@ -422,7 +425,7 @@ export function initAiActions(ctx) {
       const success = !!sv && dc !== null && sv.total !== null && sv.total >= dc;
       let dmg = 0;
       if (hasDamage) {
-        dmg = pick.kind === "save" ? saveDamage(total, success, pick.onSave) : total;
+        dmg = pick.kind === "save" ? (ctx.creature?.()?.evades(t) ? Math.floor(total * saveMultiplier({ success, onSave: pick.onSave, ability, evasion: true })) : saveDamage(total, success, pick.onSave)) : total;
         if (dmg > 0) {
           const before = ctx.hpOf(t).value;
           const parts = (rolls ?? []).map((r) => ({ value: Number(r.total) || 0, type: r.options?.type, properties: new Set(r.options?.properties ?? []) }));

@@ -9,8 +9,9 @@ básico:
 - Cierra los combates, reparte la XP y entrega el loot de las tablas por nivel
 - Restaura a los personajes al salir
 
-Con **Midi-QOL** activo, los ataques de la IA y de los jugadores los resuelve Midi: reacciones (Escudo, Silvery Barbs...),
-críticos, daño y efectos. Sin Midi, el módulo usa su propio plan B.
+Las tiradas de la mazmorra (impacto, críticos, reacciones, salvaciones, daño, curaciones y efectos) las resuelve **el módulo**,
+con Midi-QOL instalado o sin él. **Midi-QOL** no hace falta y no hay que desactivarlo: dentro de la mazmorra el módulo lo aparta y
+fuera sigue funcionando como siempre (desde la 1.1.15).
 
 ## Requisitos
 
@@ -18,7 +19,7 @@ críticos, daño y efectos. Sin Midi, el módulo usa su propio plan B.
 |---|---|
 | Foundry VTT | 14 (probado en 14.371) |
 | Sistema dnd5e | 5.3 o posterior (probado en 6.1.2) |
-| Midi-QOL (opcional) | La que pida tu versión de dnd5e: 14.7.x con dnd5e 6.1; 14.6.x con dnd5e 6.0. Necesita DAE. |
+| Midi-QOL (no hace falta) | Si lo usas fuera de la mazmorra: comprobado con el código de la 14.7.1. |
 
 ## Instalación
 
@@ -37,9 +38,6 @@ Las actualizaciones aparecen en Foundry como cualquier otro módulo.
 1. **Cuenta ejecutora.**
    - Crea un usuario GM dedicado (por ejemplo *GM-Servidor*) y elígelo en *Configurar ajustes → Mazmorras diarias → Cuenta GM ejecutora*.
    - Ese navegador tiene que estar abierto mientras se juega: es quien mueve a las criaturas y lleva las partidas.
-   - Con Midi-QOL, deja **su pestaña visible** (o en una ventana propia sin minimizar). Con la pestaña en segundo plano,
-     los ataques de Midi no terminan; el módulo los resuelve entonces con su plan B, sin reacciones de los jugadores
-     (ajuste *Ataques de la IA con la pestaña del ejecutor oculta*).
    - Desde la 1.1.9, con varios GM conectados, lo que Midi-QOL, DAE (socketlib) y dnd5e mandan «al GM» también lo hace
      la cuenta ejecutora (ajuste *Tareas de GM de Midi-QOL, DAE y dnd5e en la cuenta ejecutora*, activado). Con
      *Automático* o si la cuenta ejecutora no está conectada, elige Foundry. Si Midi-QOL tiene un *Preferred GM*, ponlo en
@@ -56,29 +54,16 @@ Las actualizaciones aparecen en Foundry como cualquier otro módulo.
    Compruébalas con la macro *Mazmorras GM · Validar plantillas*. Usa cuadrícula **cuadrada**: sin cuadrícula o con
    hexágonos, la IA funciona con una cuadrícula virtual, pero las distancias pueden no coincidir.
 4. **Personajes.** Cada jugador necesita un personaje asignado (*Configuración de usuario → Personaje*).
-5. **Midi-QOL**, si lo usas: ejecuta *Mazmorras GM · Midi-QOL: comprobar* y ajusta Midi según la tabla siguiente.
 
-### Ajustes de Midi-QOL recomendados
+### Midi-QOL dentro de la mazmorra
 
-| Pestaña de Midi | Ajuste | Valor |
-|---|---|---|
-| Workflow | Auto check if attack hits target | Check (all see result) |
-| Workflow | Auto roll damage | Attack Hits |
-| Workflow | Auto apply damage to target | Yes |
-| Workflow | Auto check saves | Save – all see result |
-| Workflow | Auto apply item effects | Apply effects |
-| Reactions | Check PLAYER reactions | On |
-| Reactions | Check NPC/GM reactions | **Off** (GM-Servidor está desatendido) |
-| Reactions | Enforce Reactions / Bonus Actions | Off (la economía de acciones la lleva el módulo) |
-| Rules | Targets you can see | **Do not check** |
-| Rules | Unseen/Invisible attackers, Hidden attackers | **Do not apply** (lo hace el módulo) |
-| Rules | Check weapon range | Fail beyond long range |
-| Mechanics | Mark defeated in combat tracker (GM) | Como quieras: el módulo evita que se agrupen criaturas iguales |
-
-Ataques de las criaturas con armas arrojadizas (Daga, Lanza, Jabalina…): Midi abre siempre el diálogo de tirada para
-elegir el modo si nadie se lo indica. Desde la 1.0.2 el módulo indica el modo (hace falta **Midi-QOL 14.0.12 o
-posterior**), y si aun así se abre un diálogo de un ataque de la IA, lo pulsa solo. Si al agotarse el plazo queda alguno
-abierto, lo cierra: no hace falta pulsar nada en la pestaña de GM-Servidor.
+- No hay que ajustar nada. La macro *Mazmorras GM · Midi-QOL: comprobar* dice quién resuelve (debe poner «el módulo»).
+- **Daño automático:** cuando el módulo confirma que aciertas, tu navegador tira el daño solo; también el de los conjuros de
+  salvación. Se apaga con *Daño de los PJ automático al impactar*.
+- **No funciona dentro de la mazmorra** lo que un objeto haga con macros de Midi (*On Use*) o con sus bonos opcionales. La ventaja y la
+  desventaja de los efectos con claves de Midi sí se aplican, salvo que lleven una condición escrita.
+- Si una versión futura de Midi-QOL no se puede apartar, sale un aviso al GM: Midi resuelve esas tiradas (nunca los dos) y las
+  criaturas que dependen del motor propio no entran en combate.
 
 Armas con daño extra contra un tipo de criatura (por ejemplo, la *espada matadragones*): si el daño extra está como una
 parte más del daño, sin condición, se suma contra cualquier objetivo. Ponle una condición (daño condicional de Midi o una
@@ -160,7 +145,7 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
 - **Desviar ataques (1.1.2):** cuando un hostil te impacta con daño contundente, perforante o cortante y tienes la
   reacción, sale una ventana **antes de tirar el daño** (20 s): *Desviar* tira 1d10 + Des + nivel de monje y lo resta.
   Si el daño queda en 0, te quedan puntos de concentración y hay criaturas a 5 ft, puedes redirigirlo (1 punto) a una de
-  ellas: la lista sale marcada con tu objetivo solo si está a 5 ft. Funciona con Midi y en el modo alternativo.
+  ellas: la lista sale marcada con tu objetivo solo si está a 5 ft. Funciona igual con Midi-QOL instalado o sin él.
 - **Reacciones (1.1.11):** el módulo te ofrece la reacción cuando toca, con una ventana de 15 s (el ataque espera):
   *Escudo* cuando te aciertan (+5 CA, también contra ese ataque); *Palabras cortantes* y *Púas plateadas* cuando un
   enemigo que ves a 60 ft acierta a cualquiera del grupo (también a ti), si te queda un uso de *Inspiración bárdica* o
@@ -180,10 +165,7 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   Dentro de la mazmorra el tiempo avanza 6 s por ronda de combate y 1 h por descanso corto: un *Hex* de nivel 1 se agota
   en un descanso corto; uno de nivel 3, no. Mover la marca solo se puede cuando su objetivo cae a 0 PG (con tu acción
   adicional); mover la marca no vuelve a preguntar la característica.
-- **Modo alternativo (1.1.2):** si al iniciar la sala el ejecutor no puede usar Midi-QOL (no está activo, está
-  desactivado en el módulo o la pestaña de GM-Auto está oculta), cada jugador recibe un aviso con los límites y decide si
-  entra. Quien no entra (o no responde en 45 s) sale de la sala sin gastar la partida. Si el creador no entra (o no
-  responde), la sala no empieza y se le dice por qué; puede crearla de nuevo (1.1.4).
+- **Modo alternativo:** retirado en la 1.1.15. El módulo resuelve siempre igual y ya no pregunta antes de entrar.
 - **Esconderse (Sigilo, 1.1.3; reglas de la 1.1.5):** tira **Sigilo** desde la ficha. Con 15 o más y si ningún hostil
   te ve, quedas *Escondido* con tu tirada como CD (tu siguiente ataque tiene ventaja y la IA no te elige). Si te ven o
   sacas menos de 15, te llega un mensaje privado con el motivo. Para esconderte tienes que salir de su vista (detrás de
@@ -261,7 +243,7 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   empezar el combate; si no, tirada normal. Nunca hay desventaja.
 - **Ficha limpia al entrar (1.1.7):** al llegar a INICIO se quitan los estados y los efectos temporales que traigas de
   fuera (veneno, cansancio, conjuros…). Lo quitado no vuelve al salir.
-- **Concentración (1.1.7):** si Midi tira la salvación, el módulo no la vuelve a pedir.
+- **Concentración:** la salvación la pide siempre el módulo, una por golpe (1.1.15).
 - **Zonas (1.1.7):** *Espíritus guardianes* (salvación de Sabiduría al entrar o al terminar el turno dentro, mitad de
   velocidad) y *Spike Growth* (2d4 por cada 5 ft que se mueve dentro).
 - **Plan B (1.1.7):** con la pestaña del ejecutor oculta, el módulo te ofrece tus reacciones al recibir daño
@@ -344,8 +326,8 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
   modo del momento) y dice en la cabecera (`log.sources`, `log.gaps`) de dónde sale cada cosa y los huecos. Funciona
   desde cualquier GM aunque GM-Auto esté cerrado. Al cerrar GM-Auto se sube el último lote (`executor-stop`).
 - **Nuevo en la 1.1.14: solo criaturas completas.** Una criatura entra en combate solo si el módulo sabe jugar todo lo que tiene
-  (rasgos, reacciones, recargas, acciones legendarias, textos). No se puede desactivar. Con Midi-QOL activo hay algunas menos, porque
-  Midi no deja actuar a ciertas reacciones. La macro *Mazmorras GM · Auditar criaturas* dice cuáles entran y qué le falta a cada una.
+  (rasgos, reacciones, recargas, acciones legendarias, textos). No se puede desactivar. Desde la 1.1.15 da igual tener Midi-QOL
+  activo. La macro *Mazmorras GM · Auditar criaturas* dice cuáles entran y qué le falta a cada una.
 - **Nuevo en la 1.1.13: recargas y áreas de las criaturas.** El módulo tira la recarga («5–6») de los alientos al empezar su turno
   (`ai-recharge`), salvo que actives la de dnd5e (*Ajustes del sistema → Combate → Recarga automática*). Si una criatura tiene un
   área lista y no la usa, el registro dice por qué (`ai-area-skip`).
@@ -390,10 +372,12 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
   - *los hostiles abren puertas* (solo los inteligentes, todos o ninguno);
   - servidores del LLM (*Backends LLM → Configurar*), con plazo propio y *sin razonar* por servidor;
   - tiempo máximo del turno;
-  - *ataques de la IA con la pestaña del ejecutor oculta* (plan B del módulo o Midi-QOL igualmente);
   - *los hostiles huyen con pocos PG* (25 %), *se curan y curan a sus aliados* (50 % / 35 %), *usan áreas contra
     grupos*, *concentración automática*, *reacciones* y *acciones legendarias*;
   - *dificultad máxima de las regiones en SOLO* (por defecto, sin tope);
   - *acciones de utilidad de los hostiles* (Invisibilidad y Retirada como acción adicional; activado);
   - *prefijo de las regiones de jefe* (`Jefe-`).
+- **Factor de XP (1.1.15):** en *Mazmorra diaria: recompensas y loot → Configurar*, una tabla con las 8 dificultades de región y 7 tramos de
+  nivel medio del grupo (1–3, 4–6, 7–9, 10–12, 13–15, 16–18 y 19–20). La XP de cada región se multiplica por su factor: 1 = como
+  siempre, 0,5 = la mitad, 2 = el doble, 0 = nada. Cuenta la dificultad jugada (la del mapa más la de la sala).
 - **Recompensas y loot:** *Mazmorra diaria: recompensas y loot → Configurar*; *plazo del reparto de objetos* (300 s). Las tablas de loot se crean con la macro *Mazmorras GM · Tablas de loot*.

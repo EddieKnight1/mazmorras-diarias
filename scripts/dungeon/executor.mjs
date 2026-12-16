@@ -24,9 +24,10 @@ import { ensureFleeItem } from "./flee-item.mjs";
 import { completionStatus, countsAsVisible, defeatedHostiles } from "./completion.mjs";
 import { cleanSheet } from "./arrival.mjs"; // v1.1.7 (#12)
 import { snapshotActor, planRestore, applyRestore } from "./restore.mjs";
-import { SETTING_REWARDS, mergeConfig, planRewards, shareOf, creatureXp, deliverToActor, coinsText, RIGHT_LABEL, splitEven, toCoins } from "./rewards.mjs";
+import { SETTING_REWARDS, mergeConfig, planRewards, shareOf, creatureXp, regionStepOf, deliverToActor, coinsText, RIGHT_LABEL, splitEven, toCoins } from "./rewards.mjs";
 import { ensureLootTables, drawLoot, fallbackLoot, drawLootOfType } from "./loot.mjs";
-import { guaranteedDraw, priceGp, fmtGp, RARITY_ES } from "../rules/v111.mjs"; // v1.1.1
+import { guaranteedDraw, priceGp, fmtGp, RARITY_ES, STEP_LABELS } from "../rules/v111.mjs"; // v1.1.1
+import { xpByDifficulty } from "../rules/v1115.mjs"; // v1.1.15
 import { treasureTypesOf, crTier, creatureLootPlan, mergeCreatureLoot, itemMatchesTreasure, normalizeLoot, SCENE_LOOT_DEFAULT, REGION_LOOT_DEFAULT, resolveLootVotes, allVoted, VOTES, VOTE_ES } from "./loot-plan.mjs"; // v1.1.0
 import RESTORE_RULES from "../rules/restore-rules.js";
 import { altModeCancelText } from "../rules/v114.mjs"; // v1.1.4 (#20)
@@ -342,7 +343,7 @@ export class Executor {
         // evento propio (`dg-spectate-view`, `dg-spectate-vision-empty`) para verlas con el nivel *info*.
         const step = String(data?.step ?? "");
         // v1.1.11 (#4, #7, #14): también las de reacciones fuera de su momento, Empujar/Agarrar y la confirmación de objetivos.
-        if (/^(spectate-|pc-reaction-denied$|pc-shove$|pc-target-confirm$|initiative-duplicate$)/.test(step)) this.event({ ...Object.fromEntries(Object.entries(data ?? {}).filter(([k]) => k !== "step").slice(0, 12)), type: step, user: this.userName(userId) });
+        if (/^(spectate-|pc-reaction-denied$|pc-shove$|pc-target-confirm$|initiative-duplicate$|engine$)/.test(step)) this.event({ ...Object.fromEntries(Object.entries(data ?? {}).filter(([k]) => k !== "step").slice(0, 12)), type: step, user: this.userName(userId) });
         return { ok: true };
       }
       case "dg.flee": return this.reqFlee(userId, data);
@@ -961,17 +962,22 @@ export class Executor {
     const cfg = this.rewardsConfig();
     const scene = run.sceneId ? this.g.scenes.get(run.sceneId) : null;
     const defeated = scene ? defeatedHostiles(this.core, scene) : [];
-    const creatures = defeated.map((t) => ({ name: t.name, xp: creatureXp(this.core, t) }));
-    const xpTotal = scene ? creatures.reduce((s, c) => s + c.xp, 0) : Number(run.xp) || 0;
+    const creatures = defeated.map((t) => ({ name: t.name, xp: creatureXp(this.core, t), ...regionStepOf(this.core, scene, t) }));
+    // v1.1.15: factor de XP por dificultad de la región y nivel medio del grupo (ventana de recompensas).
+    const byDiff = xpByDifficulty(creatures, cfg.xpFactors, run.partyLevel);
+    const xpBase = scene ? byDiff.base : Number(run.xp) || 0;
+    const xpTotal = scene ? byDiff.total : xpBase;
     const dead = new Set(run.members.filter((m) => m.status === MEMBER.ARRIVED && this.g.actors.get(m.actorId)?.statuses?.has?.("dead")).map((m) => m.userId));
     const plan = planRewards({ members: run.members, creatorId: run.creatorId, level: Number(run.partyLevel) || 1, dead, xpTotal, cfg });
     plan.xp.creatures = creatures;
+    plan.xp.base = xpBase;
+    plan.xp.regions = byDiff.regions.map((g) => ({ ...g, label: g.step === null ? null : STEP_LABELS[g.step] }));
     plan.xp.combats = Number(run.xp) || 0;
     plan.xp.source = scene ? "criaturas derrotadas" : "combates (sin escena)";
     // v1.1.7 (#9): red de seguridad. Si las criaturas derrotadas suman menos que los combates (sin contar huidos, que
     // tampoco suman en combat-end), algo no se ha contado: queda en el registro para el GM.
-    if (scene && xpTotal < (Number(run.xp) || 0)) {
-      this.event({ type: "dg-rewards-mismatch", run: run.id, xpCreatures: xpTotal, xpCombats: Number(run.xp) || 0, creatures: creatures.map((c) => `${c.name} ${c.xp}`) });
+    if (scene && xpBase < (Number(run.xp) || 0)) {
+      this.event({ type: "dg-rewards-mismatch", run: run.id, xpCreatures: xpBase, xpCombats: Number(run.xp) || 0, creatures: creatures.map((c) => `${c.name} ${c.xp}`) });
     }
     await this.addLoot(plan, run, scene, defeated, cfg, { roll });
     plan.at = Date.now();
@@ -1151,7 +1157,7 @@ export class Executor {
       const p = this.store.run(run.id).rewards;
       this.event({ type: "rewards-plan", run: run.id, level: p.level, entered: p.entered,
         rights: Object.fromEntries(Object.entries(p.rights).map(([u, r]) => [this.userName(u), r])),
-        xp: { total: p.xp.total, perPc: p.xp.perPc, to: p.xp.to.map((u) => this.userName(u)), source: p.xp.source, combats: p.xp.combats, creatures: p.xp.creatures.map((c) => `${c.name} ${c.xp}`) },
+        xp: { total: p.xp.total, base: p.xp.base ?? p.xp.total, factors: (p.xp.regions ?? []).map((g) => `${g.region ?? "sin región"} [${g.label ?? "—"}]: ${g.base} × ${g.factor} = ${g.total}`), perPc: p.xp.perPc, to: p.xp.to.map((u) => this.userName(u)), source: p.xp.source, combats: p.xp.combats, creatures: p.xp.creatures.map((c) => `${c.name} ${c.xp}`) },
         coins: { purseGp: p.coins.purseGp, totalCp: p.coins.totalCp, shares: Object.fromEntries(Object.entries(p.coins.shares).map(([u, x]) => [this.userName(u), `${x.cp} pc = ${coinsText(x.coins)}`])) },
         item: { ...p.item, to: p.item.to ? this.userName(p.item.to) : null },
         // v1.1.1 (punto 12): detalle del loot

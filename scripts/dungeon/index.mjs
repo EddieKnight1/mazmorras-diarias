@@ -123,7 +123,7 @@ export function initDungeon(baseCore) {
   game.settings.register(MOD, SETTING_REWARDS, { scope: "world", config: false, type: Object, default: {} });
   game.settings.registerMenu(MOD, "dgRewardsMenu", {
     name: "Mazmorra diaria: recompensas y loot", label: "Configurar", icon: "fas fa-coins", restricted: true, type: RewardsConfigApp,
-    hint: "Derechos por tipo de PJ, fórmula de dinero, límite de bagatela, compendio, probabilidades de rareza por tramo y botón \"Regenerar tablas\"."
+    hint: "Derechos por tipo de PJ, factor de XP por dificultad y nivel, fórmula de dinero, límite de bagatela, compendio, probabilidades de rareza por tramo y botón \"Regenerar tablas\"."
   });
 
   /* ---------- hooks (todas las cuentas) ---------- */

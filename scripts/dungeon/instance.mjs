@@ -4,7 +4,7 @@
 export const START_REGION = "INICIO";
 
 /** Flags del módulo que no deben pasar de la plantilla a la instancia. */
-const DROP_SCENE_FLAGS = ["encounters", "xpPool", "watch", "testScene", "instance", "template", "runId"];
+const DROP_SCENE_FLAGS = ["encounters", "xpPool", "xpShown", "watch", "testScene", "instance", "template", "runId"];
 
 /** "Encuentros/Plantillas diarias" de una carpeta (nombres de sus antepasados). */
 export function folderPath(folder) {

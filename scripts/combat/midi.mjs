@@ -1,5 +1,8 @@
 // Integración con Midi-QOL (v0.7.0).
 //
+// v1.1.15: dentro de la mazmorra resuelve el motor propio (engine.mjs) y Midi se desvía por actor. Lo que sigue solo se usa
+// si una versión de Midi no se puede desviar (useMidi() = true): ahí resuelve Midi y el módulo no aplica nada dos veces.
+//
 // Con Midi-QOL activo (ajuste "midiMode" = auto):
 //   - Ataques de la IA: MidiQOL.completeActivityUse con el objetivo fijado (targetUuids), sin diálogos y con la ventaja o
 //     desventaja que decide el módulo. Midi comprueba el impacto, PIDE LAS REACCIONES AL JUGADOR (Escudo, Silvery
@@ -13,6 +16,8 @@
 
 import * as V113 from "../rules/v113.mjs"; // v1.1.3
 import * as V119 from "../rules/v119.mjs"; // v1.1.9 (#16)
+import { engineOwner } from "../rules/v1115.mjs"; // v1.1.15
+import { engineState } from "./engine.mjs";
 
 export const MIDI_ID = "midi-qol";
 
@@ -25,7 +30,10 @@ export function midiStatus(MOD) {
   const dae = game.modules.get("dae");
   const timesUp = game.modules.get("times-up");
   return {
-    installed: !!m, active, version: m?.version ?? null, mode, use: active && mode !== "off",
+    installed: !!m, active, version: m?.version ?? null, mode,
+    // v1.1.15: el motor propio resuelve siempre. Midi solo si está activo y no se ha podido desviar (versión desconocida).
+    use: engineOwner({ midiActive: active, diverted: engineState().diverted }) === "midi",
+    diverted: engineState().diverted,
     api: active ? { completeActivityUse: typeof globalThis.MidiQOL?.completeActivityUse === "function", Workflow: !!globalThis.MidiQOL?.Workflow } : null,
     dae: dae ? { active: !!dae.active, version: dae.version } : null,
     timesUp: timesUp?.active ? timesUp.version : null,

@@ -3,6 +3,8 @@
 
 import RULES from "../../rules/loot-rules.js";
 import { SETTING_REWARDS, mergeConfig, weightTable, TOTAL_WEIGHT, pctForLevel } from "../rewards.mjs";
+import { STEP_LABELS } from "../../rules/v111.mjs";
+import { XP_BANDS, normalizeXpFactors } from "../../rules/v1115.mjs";
 import { categoryOdds, normalizePriceCaps, PRICE_CAPS_DEFAULT } from "../../rules/v1112.mjs";
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -52,6 +54,12 @@ export class RewardsConfigApp extends foundry.applications.api.ApplicationV2 {
           ${rightsRow("alive", "Vivo (también a 0 PG sin estar muerto)")}${rightsRow("dead", "Muerto")}${rightsRow("out", "Huido o expulsado")}
         </tbody></table>
         <p class="dg-hint">Derrota, huida de todos o aborto: sin recompensas. El objeto va al creador si tiene derecho; si no, al siguiente por orden de entrada.</p>
+      </section>
+      <section><h3>Factor de XP</h3>
+        <p class="dg-hint">La XP de las criaturas de cada región se multiplica por el factor de su dificultad y del nivel medio del grupo.
+          1 = la XP normal; 0,5 = la mitad; 2 = el doble; 0 = nada. Cuenta la dificultad con la que se ha jugado la región: la del mapa más la de la sala.</p>
+        <table class="dg-table"><thead><tr><th>Dificultad de la región</th>${XP_BANDS.map(([a, b]) => `<th>Nivel ${a}–${b}</th>`).join("")}</tr></thead><tbody>${
+          normalizeXpFactors(c.xpFactors).map((row, s) => `<tr><td>${esc(STEP_LABELS[s])}</td>${row.map((v, b) => `<td><input type="number" min="0" max="100" step="0.05" data-xpf="${s}.${b}" value="${v}" style="width:4.5em"></td>`).join("")}</tr>`).join("")}</tbody></table>
       </section>
       <section><h3>Dinero</h3>
         <div class="form-group"><label>Base (po)</label><input type="number" min="0" step="1" data-f="base" value="${c.coins.base}">
@@ -103,6 +111,9 @@ export class RewardsConfigApp extends foundry.applications.api.ApplicationV2 {
     const v = (sel, d) => { const x = Number(root.querySelector(sel)?.value); return Number.isFinite(x) && x >= 0 ? x : d; };
     c.coins.base = v('[data-f="base"]', c.coins.base);
     c.coins.extra = v('[data-f="extra"]', c.coins.extra);
+    const xpf = normalizeXpFactors(c.xpFactors);
+    for (const inp of root.querySelectorAll("[data-xpf]")) { const [s, b] = inp.dataset.xpf.split("."); xpf[s][b] = inp.value; }
+    c.xpFactors = normalizeXpFactors(xpf);
     const caps = { ...(c.priceCaps ?? {}) };
     for (const inp of root.querySelectorAll("[data-cap]")) { const x = Number(inp.value); if (Number.isFinite(x) && x > 0) caps[inp.dataset.cap] = x; }
     c.priceCaps = caps;
@@ -143,7 +154,7 @@ export class RewardsConfigApp extends foundry.applications.api.ApplicationV2 {
 
   #toSave() {
     const c = this.cfg;
-    return { rights: c.rights, coins: { base: c.coins.base, extra: c.coins.extra }, trinketMaxGp: c.trinketMaxGp, priceCaps: normalizePriceCaps(c.priceCaps ?? {}), pack: c.pack,
+    return { rights: c.rights, xpFactors: normalizeXpFactors(c.xpFactors), coins: { base: c.coins.base, extra: c.coins.extra }, trinketMaxGp: c.trinketMaxGp, priceCaps: normalizePriceCaps(c.priceCaps ?? {}), pack: c.pack,
       anchors: c.anchors.map((a) => ({ level: a.level, pct: a.pct })) };
   }
 

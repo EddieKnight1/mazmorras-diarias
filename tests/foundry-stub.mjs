@@ -166,19 +166,32 @@ export function mkActor({ name, type = "npc", hp = 10, max = 10, ac = 12, owner 
     applied: [],
     getFlag(m, k) { return this.flags?.[m]?.[k]; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; }, async unsetFlag(m, k) { delete this.flags?.[m]?.[k]; },
     testUserPermission(u) { return owner ? u.id === "u1" || u.isGM : u.isGM; },
-    async applyDamage(parts, opts = {}) {
-      this.applied.push({ parts, opts });
+    // Como dnd5e 6.1.2 (module/documents/actor/actor.mjs): calcula, avisa con sus tres hooks y escribe lo que digan en `updates`.
+    async applyDamage(input, opts = {}) {
+      this.applied.push({ parts: input, opts });
+      const parts = input.map((p) => ({ ...p }));
+      if (globalThis.Hooks.call("dnd5e.preCalculateDamage", this, parts, opts) === false) return this;
       const mult = opts.multiplier ?? 1;
-      let heal = 0, dmg = 0, temp = 0;
-      for (const p of parts) { if (p.type === "healing") heal += p.value; else if (p.type === "temphp") temp += p.value; else dmg += Math.floor(p.value * mult); }
+      let amount = 0, temp = 0;
+      for (const p of parts) { if (p.type === "temphp") temp += p.value; else { p.value = p.type === "healing" ? -Math.floor(p.value * (p.dgAbsorbed ? mult : 1)) : Math.floor(p.value * mult); amount += p.value; } }
+      if (globalThis.Hooks.call("dnd5e.calculateDamage", this, parts, opts) === false) return this;
       const hp = this.system.attributes.hp;
-      hp.value = Math.max(0, Math.min(hp.max, hp.value - dmg + heal)); hp.temp += temp;
+      const updates = { "system.attributes.hp.value": Math.max(0, Math.min(hp.max, hp.value - amount)) };
+      if (globalThis.Hooks.call("dnd5e.preApplyDamage", this, amount, updates, opts) === false) return this;
+      hp.value = updates["system.attributes.hp.value"]; hp.temp += temp;
+      return this;
     },
     async update(u) { for (const [k, v] of Object.entries(u)) { const ks = k.split("."); let o = this; for (const x of ks.slice(0, -1)) o = o[x] ??= {}; o[ks.at(-1)] = v; } },
     async toggleStatusEffect(s, { active }) { if (active) this.statuses.add(s); else this.statuses.delete(s); },
     async createEmbeddedDocuments(type, list) { const out = list.map((d) => ({ id: nid("e"), ...d, statuses: new Set(d.statuses ?? []) })); for (const e of out) this.effects.set(e.id, e); return out; },
     async deleteEmbeddedDocuments(type, ids) { for (const id of ids) this.effects.delete(id); },
-    async rollSavingThrow() { return [{ total: globalThis.__saveTotal ?? 5 }]; }
+    async rollSavingThrow(cfg = {}) {
+      const config = { ...cfg, subject: this, rolls: [{ parts: [] }] };
+      globalThis.Hooks.call("dnd5e.preRollSavingThrow", config, {}, {});
+      const extra = config.rolls[0].parts.reduce((s, p) => s + (parseInt(p) || 0), 0), adv = !!config.advantage && !config.disadvantage, dis = !!config.disadvantage && !config.advantage;
+      (globalThis.__saves ??= []).push({ actor: this.name, ability: config.ability, advantage: adv, disadvantage: dis, auto: extra > 0 });
+      return [{ total: (globalThis.__saveTotal ?? 5) + extra, hasAdvantage: adv, hasDisadvantage: dis }];
+    }
   });
   game.actors.set(a.id, a);
   uuids.set(`Actor.${a.id}`, a);

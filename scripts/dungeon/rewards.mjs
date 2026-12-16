@@ -6,6 +6,8 @@
 //   - XP y monedas van en UN solo actor.update junto con el flag `lastReward` = { run, xp, coins }.
 //   - El objeto se crea con el flag `fromRun` = id de la partida; si ya existe uno, no se vuelve a crear.
 
+import { normalizeXpFactors } from "../rules/v1115.mjs";
+import { stepOfCode } from "../rules/v111.mjs";
 import RULES from "../rules/loot-rules.js";
 import { lootCategory, normalizePriceCaps } from "../rules/v1112.mjs";
 
@@ -44,6 +46,7 @@ export function mergeConfig(saved = {}, rules = RULES) {
       return { ...a, pct };
     });
   }
+  cfg.xpFactors = normalizeXpFactors(s.xpFactors); // v1.1.15: XP por dificultad de región y nivel del grupo (1 = como siempre)
   // v1.1.0 (punto 16): loot por criatura (tramos de VD); se fusiona con los valores por defecto en loot-plan.mjs.
   cfg.creatureLoot = s.creatureLoot && typeof s.creatureLoot === "object" ? clone(s.creatureLoot) : null;
   return cfg;
@@ -204,6 +207,17 @@ export function creatureXp(core, token) {
   const v = Number(a?.system?.details?.xp?.value);
   if (Number.isFinite(v) && v > 0) return v;
   return Number(core.crToXp?.(a?.system?.details?.cr ?? 0)) || 0;
+}
+
+/**
+ * v1.1.15: región y escalón de dificultad (E0–E7) con los que se jugó una criatura: los guardados al sortear los encuentros (ya
+ * con la dificultad de la sala y el tope de SOLO). Escenas sorteadas antes de la 1.1.15: los del nombre de la región.
+ */
+export function regionStepOf(core, scene, token) {
+  const name = token?.getFlag?.(core.MOD, "encounter") ?? null;
+  if (!name) return { region: null, step: null };
+  const code = scene?.getFlag?.(core.MOD, "encounters")?.regions?.find((r) => r.region === name)?.diff ?? core.encounterRegions?.(scene)?.find((r) => r.region.name === name)?.diff;
+  return { region: name, step: Number.isInteger(code) ? stepOfCode(code) : null };
 }
 
 /* ---------- entrega al actor (Foundry) ---------- */

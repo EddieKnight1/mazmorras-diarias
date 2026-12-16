@@ -195,8 +195,12 @@ await t("A10 sitio del área: dos enemigos juntos; el táctico evita a su aliado
   const caster = { x: 0, y: 0 };
   const r1 = T.bestAreaPlacement({ enemies, allies: [], caster, rangeFt: 150, shape: "sphere", sizeFt: 20, int: 14 });
   assert.deepEqual(r1.enemies.sort(), ["e1", "e2"]);
-  assert.equal(T.bestAreaPlacement({ enemies, allies, caster, rangeFt: 150, shape: "sphere", sizeFt: 20, int: 14 }), null);
-  const r3 = T.bestAreaPlacement({ enemies, allies, caster, rangeFt: 150, shape: "sphere", sizeFt: 20, int: 6 });
+  // v1.1.15: el centro también puede ir detrás de los enemigos: el táctico los alcanza sin tocar a su aliado (antes desistía).
+  const r2 = T.bestAreaPlacement({ enemies, allies, caster, rangeFt: 150, shape: "sphere", sizeFt: 20, int: 14 });
+  assert.deepEqual([r2.enemies.length, r2.allies.length], [2, 0]);
+  const between = [{ id: "a1", x: 55, y: 27 }]; // aliado justo entre los dos: no hay hueco
+  assert.equal(T.bestAreaPlacement({ enemies, allies: between, caster, rangeFt: 150, shape: "sphere", sizeFt: 20, int: 14 }), null);
+  const r3 = T.bestAreaPlacement({ enemies, allies: between, caster, rangeFt: 150, shape: "sphere", sizeFt: 20, int: 6 });
   assert.equal(r3.allies.length, 1); assert.equal(r3.enemies.length, 2);
   assert.equal(T.bestAreaPlacement({ enemies, caster, rangeFt: 30, shape: "sphere", sizeFt: 20, int: 14 }), null, "fuera de alcance");
   const cone = T.bestAreaPlacement({ enemies: [{ id: "e1", x: 10, y: 0 }, { id: "e2", x: 14, y: 4 }], caster, rangeFt: 0, shape: "cone", sizeFt: 15, int: 14 });

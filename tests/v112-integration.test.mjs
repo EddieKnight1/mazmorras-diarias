@@ -87,9 +87,10 @@ await t("23 ajuste del registro del LLM registrado y activo por defecto", async 
   assert.equal(game.settings.get(MOD, "deflectRedirectFt"), 5);
 });
 
-await t("20 modo alternativo: sin Midi el ejecutor lo detecta (motivo para preguntar a los jugadores)", async () => {
+// v1.1.15: sin Midi ya no hay «modo alternativo»: resuelve el motor propio, igual que con Midi.
+await t("20 sin Midi no hay modo alternativo: no se avisa ni se pregunta a los jugadores antes de entrar", async () => {
   const reasons = M.core.altModeReasons();
-  assert.ok(reasons.length >= 1, JSON.stringify(reasons));
+  assert.deepEqual(reasons, []);
 });
 
 console.log(`\n${n - fail}/${n} pruebas de integración de la v1.1.2`);

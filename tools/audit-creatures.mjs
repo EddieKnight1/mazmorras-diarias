@@ -1,7 +1,8 @@
 // Auditoría de las criaturas del SRD 5.2 (dnd5e.actors24) con las reglas puras del módulo.
 // v1.1.14: auditoría TOTAL (scripts/rules/v1114.mjs): cada objeto y cada frase de la ficha.
-// Uso: node tools/audit-creatures.mjs [ruta del JSON] [--midi] [--detalle | --md]
-//   --midi     como con Midi-QOL activo (lo que el módulo solo hace sin él cuenta como falta)
+// Uso: node tools/audit-creatures.mjs [ruta del JSON] [--midi | --sin-apartar] [--detalle | --md]
+//   --midi         con Midi-QOL activo. Desde la 1.1.15 el motor propio lo aparta en la mazmorra: mismo resultado que sin él
+//   --sin-apartar  con una versión de Midi que no se puede apartar (lo que depende del motor propio cuenta como falta)
 //   --detalle  qué le falta a cada criatura
 //   --md       informe en Markdown: motivos y criaturas
 import fs from "node:fs";
@@ -13,7 +14,7 @@ const has = (f) => process.argv.includes(f);
 const file = process.argv.find((a) => a.endsWith(".json")) ?? path.join(here, "../tests/fixtures/actors24-srd52.json");
 // Sin VD = invocadas por un conjuro o un objeto: no se colocan en una mazmorra.
 const actors = JSON.parse(fs.readFileSync(file, "utf8")).filter((a) => a.system?.details?.cr != null);
-const audits = actors.map((a) => auditCreature(a, { midi: has("--midi") })).sort((a, b) => a.cr - b.cr || a.name.localeCompare(b.name));
+const audits = actors.map((a) => auditCreature(a, { midi: has("--sin-apartar") })).sort((a, b) => a.cr - b.cr || a.name.localeCompare(b.name));
 const s = creatureSummary(audits);
 const cr = (v) => ({ 0.125: "1/8", 0.25: "1/4", 0.5: "1/2" })[v] ?? String(v);
 /** Lo que falta, con la frase cuando no hay regla para ella. */

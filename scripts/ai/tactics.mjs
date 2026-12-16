@@ -241,6 +241,15 @@ export function bestAreaPlacement({ enemies = [], allies = [], caster, rangeFt =
       pts.push({ x: caster.x + dx * Math.cos(r) - dy * Math.sin(r), y: caster.y + dx * Math.sin(r) + dy * Math.cos(r) });
     }
   }
+  // v1.1.15: un área con alcance se puede centrar detrás del objetivo para no pillarse a sí mismo ni a un aliado pegado (Dragón
+  // azul anciano con un PJ a 5 ft: nunca lanzaba Añicos).
+  if (!selfOrigin && allies.length) {
+    const off = (shape === "cube" ? 0.45 : 0.9) * sizeFt;
+    for (const e of enemies) {
+      const base = Math.atan2(e.y - caster.y, e.x - caster.x);
+      for (const deg of [0, 45, -45, 90, -90]) { const r = base + (deg * Math.PI) / 180; pts.push({ x: e.x + off * Math.cos(r), y: e.y + off * Math.sin(r) }); }
+    }
+  }
   let best = null;
   for (const p of pts) {
     let center = p;

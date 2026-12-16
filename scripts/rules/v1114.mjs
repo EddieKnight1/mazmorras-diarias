@@ -16,19 +16,23 @@
 // El texto se lee en inglés (el original de Babele o el compendio). Un texto traducido sin original no se puede evaluar: falta.
 
 import { auditActor, linkedSpellOf } from "./v1112.mjs";
+import { refMatches } from "./v1112.mjs";
+import { readMultiattack, markReferences, fixMultiattackText, castMatches } from "./v1115.mjs"; // v1.1.15
+import { advantageCondition, attackVariants, originalText } from "./creature-rules.mjs"; // v1.1.15
 import RIDERS from "./rider-rules.js";
 
 const asArray = (v) => (Array.isArray(v) ? v : v == null ? [] : typeof v[Symbol.iterator] === "function" && typeof v !== "string" ? [...v] : typeof v === "object" ? Object.values(v) : [v]);
 const lc = (v) => String(v ?? "").toLowerCase();
 
-export const AUDIT_VERSION = 3;
+export const AUDIT_VERSION = 8;
 
 /* ======================= Registro de ejecutores ======================= */
 
 /**
  * Quién hace cada cosa. `file` y `fn` existen de verdad (lo comprueba tests/v1114.test.mjs): un veredicto «used» no puede
- * apuntar a algo que no está en el código. `midi: false` = con Midi-QOL activo NO se ejecuta (Midi resuelve la tirada del PJ
- * y el módulo no llega a ese punto): mientras no haya motor propio (backlog 1.1.14 #3), con Midi cuenta como falta.
+ * apuntar a algo que no está en el código. `midi: false` = NO se ejecuta si Midi-QOL resuelve la tirada del PJ. Desde la 1.1.15
+ * el motor propio (combat/engine.mjs) aparta a Midi dentro de la mazmorra, así que solo cuenta como falta con una versión de
+ * Midi que no se puede apartar (la opción `midi` de auditCreature).
  */
 export const EXECUTORS = {
   attack: { what: "ataque", file: "scripts/main.mjs", fn: "doAttack" },
@@ -55,6 +59,19 @@ export const EXECUTORS = {
   conditionImmunity: { what: "inmunidad a estados", file: "scripts/rules/v111.mjs", fn: "conditionImmunities" },
   senses: { what: "sentidos", file: "scripts/main.mjs", fn: "viewerSenses" },
   speed: { what: "velocidad (la mayor)", file: "scripts/combat/pure.mjs", fn: "bestSpeed" },
+  // v1.1.15, lote 1
+  magicSave: { what: "ventaja o éxito contra conjuros y efectos mágicos", file: "scripts/combat/creature.mjs", fn: "onPreRollSave" },
+  evasion: { what: "Evasión", file: "scripts/rules/creature-rules.mjs", fn: "saveMultiplier" },
+  traitEdge: { what: "ventaja o desventaja por un rasgo", file: "scripts/combat/creature.mjs", fn: "attackEdge" },
+  attackCase: { what: "ventaja del ataque según la situación", file: "scripts/combat/creature.mjs", fn: "activityEdge" },
+  attackVariant: { what: "daño del ataque según la situación", file: "scripts/combat/creature.mjs", fn: "variantFor" },
+  hitMark: { what: "marca que deja el impacto", file: "scripts/combat/creature.mjs", fn: "onNpcHit" },
+  weaken: { what: "debilita las tiradas del objetivo", file: "scripts/combat/creature.mjs", fn: "weakenDamage" },
+  warCry: { what: "Grito de guerra", file: "scripts/main.mjs", fn: "useWarCry" },
+  absorb: { what: "absorbe un tipo de daño", file: "scripts/combat/creature.mjs", fn: "onPreCalculate" },
+  fortitude: { what: "Fortaleza de no muerto", file: "scripts/combat/creature.mjs", fn: "fortitude" },
+  heads: { what: "cabezas de la Hidra", file: "scripts/combat/creature.mjs", fn: "heads" },
+  killsAtZero: { what: "muere si el ataque lo deja a 0 PG", file: "scripts/rules/creature-rules.mjs", fn: "killsAtZero" },
   armor: { what: "CA de la armadura (la calcula dnd5e)", file: "scripts/main.mjs", fn: "npcDefend" }
 };
 
@@ -119,9 +136,13 @@ function saveTargetVerdict(s, ctx = {}) {
   // «<target.affects.special>»: lo que dice la actividad («Medium or smaller», «any enemy that starts its turn…»).
   const rest = lc(/<target_affects_special>/.test(s) ? `${s} ${(ctx.specials ?? []).join(" ")}` : s).replace(/<[^>]+>/g, " ").split(/[^a-z']+/).filter((w) => w && !TARGET_WORDS.has(w));
   if (!rest.length) return used("cast");
+  if (/creature that isn't currently affected by this breath/i.test(s) && !rest.filter((w) => !["isn't", "currently", "affected", "this", "breath"].includes(w)).length) return used("cast", "no repite sobre quien ya lo sufre");
   if (rest.every((w) => ["grappled", "charmed", "prone", "condition"].includes(w))) return used("cast", `requisito del objetivo (${rest.filter((w) => w !== "condition").join(", ")})`);
   return missing(/undead|demons|celestials/.test(rest.join(" ")) ? "excepción del objetivo (no afecta a ciertos tipos)" : `condición del objetivo (${rest.slice(0, 4).join(" ")})`);
 }
+
+/** v1.1.15 (T3): «with Advantage if…» solo vale si el módulo entiende la condición que trae la actividad. */
+const attackCase = (ctx) => (ctx.advCase ? used("attackCase") : missing("condición del ataque (ventaja o daño según el objetivo)"));
 
 /**
  * Reglas, en orden. Cada una: [expresión sobre la frase ENTERA, veredicto o función(frase, ctx, match)].
@@ -129,9 +150,9 @@ function saveTargetVerdict(s, ctx = {}) {
  */
 const RULES = [
   /* ---- mecánica básica de ataques y salvaciones ---- */
-  [/^(?:ATK)?\.? ?(?:\((?:<activation_condition>|with[^)]*)\))?,? ?(?:or )?(?:reach|range) [^a-z]*(?:<\w+>|N|\/| |or|range|reach|ft|to)*\.?$/i, (s) => (/activation_condition/.test(s) ? missing("condición del ataque (ventaja o daño según el objetivo)") : used("attack"))],
-  [/^\(?<activation_condition>\)?,? .*$/i, () => missing("condición del ataque (ventaja o daño según el objetivo)")],
-  [/^(?:ATK )\(<activation_condition>\).*$/i, () => missing("condición del ataque (ventaja o daño según el objetivo)")],
+  [/^(?:ATK)?\.? ?(?:\((?:<activation_condition>|with[^)]*)\))?,? ?(?:or )?(?:reach|range) [^a-z]*(?:<\w+>|N|\/| |or|range|reach|ft|to)*\.?$/i, (s, ctx) => (/activation_condition/.test(s) ? attackCase(ctx) : used("attack"))],
+  [/^\(?<activation_condition>\)?,? (?:reach|range) .*$/i, (s, ctx) => attackCase(ctx)],
+  [/^(?:ATK )\(<activation_condition>\).*$/i, (s, ctx) => attackCase(ctx)],
   [/^(?:\+N|\+?N), (?:reach|range) [N/ ]+ft\.$/i, used("attack")],
   [/^N [a-z]+ damage\.$/i, used("attack")],
   [/^(?:DC (?:N|<save_dc\.(?:value|formula)>)(?:\.|,) ?)?(?:(?:each|one|any|up to [a-z]+|<target_affects[\w.]*>) ?)?(?:(?:<target_affects[\w.]*>|creature|enemy) ?)*(?:X can see )?(?:in an? <target_template_size>[- ](?:foot|<target_template_units>)[^.]*?(?:cone|line|emanation|sphere|cube|cylinder|<target_template_type>)[^.]*|within (?:<\w+>|N) (?:feet|<\w+>)(?: X can see)?)?\.?(?: failure:)?$/i, used("cast")],
@@ -141,16 +162,8 @@ const RULES = [
   [/^the target is subjected to the following effect\.$/i, used("riders")],
   [/^X can't take this action again until the start of its next turn\.$/i, missing("límite de la acción legendaria (una vez por ronda)")],
 
-  /* ---- multiataque ---- */
-  [/^X makes (?:one|two|three|four|five|six|N) ITEM attacks?(?:,? and (?:one|two|three|four) ITEM attacks?)?\.?$/i, used("multiattack")],
-  [/^X makes (?:one|two|three|four) ITEM attacks?, (?:one|two|three|four) ITEM attacks?, and (?:one|two|three|four) ITEM attacks?\.$/i, used("multiattack")],
-  [/^X makes (?:two|three|four) ITEM or ITEM attacks\.$/i, used("multiattack")],
-  [/^X makes one ITEM or ITEM attack(?:, and it uses ITEM)?\.$/i, used("multiattack")],
-  [/^X makes (?:one|two|three|four) attacks?, using ITEM(?:, ITEM)*,? (?:or|and) ITEM(?: in any combination)?\.$/i, used("multiattack")],
-  [/^X makes .* attacks?.*, or it makes .* attacks.*$/i, missing("multiataque con dos alternativas (hoy se suman)")],
-  [/^X makes (?:one|two|three|four|six|N) ITEM attacks? and uses ITEM(?: or ITEM)?\.$/i, used("multiattack")],
-  [/^(?:it|and it) can replace (?:one|two|any) attacks? with (?:a use of ITEM|an? ITEM(?: attack)?)\.$/i, used("multiattack")],
-  [/^it can replace .*(?:to cast|if available).*$/i, missing("multiataque: sustituir un ataque por un conjuro concreto")],
+  /* ---- multiataque: lo juzga multiattackVerdicts (v1.1.15), no frase a frase ---- */
+  [/^X makes one ITEM(?: or ITEM)? attack\.$/i, (s, ctx) => (ctx.legendary ? used("attack", "acción legendaria: un ataque") : missing("ataque dentro de otro rasgo"))],
 
   /* ---- estados y efectos ---- */
   [new RegExp(`^${SIZE}(?:it|the target) (?:has|also has) the (?:${COND})(?:(?:,)? and (?:the )?(?:${COND}))? conditions?(?: \\(escape DC <skills_ath_passive>\\)\\)?)?(?: ${UNTIL})?\\.$`, "i"), conditionVerdict],
@@ -172,7 +185,7 @@ const RULES = [
   [/\bpush(?:es|ed)\b/i, missing("empuja al objetivo")],
   [/\bpulls?(?:ed)?\b/i, missing("atrae al objetivo")],
   [/\bmoved N\+ feet straight\b/i, missing("carga: derribo o daño extra solo si se ha movido 20 ft")],
-  [/^(?:DMG)?,? ?(?:or|plus) DMG(?: damage)? if .*$/i, missing("daño distinto según la situación (ventaja, ensangrentado…)")],
+  [/^(?:DMG)?,? ?(?:or|plus) DMG(?: damage)? if .*$/i, (s, ctx) => (ctx.variants ? used("attackVariant") : missing("daño distinto según la situación (ventaja, ensangrentado…)"))],
   [/\bstarts burning\b/i, missing("prende fuego al objetivo")],
 
   /* ---- vida máxima, fuerza, caída a 0 ---- */
@@ -195,6 +208,8 @@ const RULES = [
   /* ---- conjuros (cada conjuro se juzga por su actividad) ---- */
   [/^X casts one of the following spells, .*:$|^X casts (?:the )?[\w' ]+(?: spell)?(?: \(level N version\))?, (?:requiring|using) [^.]*\.$/i, none("cabecera: cada conjuro se juzga por separado")],
   [/^(?:at will:|N\/day(?: each)?:)?$/i, none("cabecera")],
+  [/^X has these weaknesses:$|^(?:forbiddance|running water|stake to the heart|sunlight)\.$/i, none("cabecera: lo que sigue se juzga por separado")],
+  [/^X explodes when it dies\.$/i, used("death")],
 
   /* ---- sin efecto en un combate de la mazmorra ---- */
   [/^X can breathe (?:air and water|only underwater)\.$|^it can hold its breath for .*\.$|^X can hold its breath for N (?:hours?|minutes)\.$|^X can breathe air and water, but it must be submerged .*\.$/i, none("respiración: no hay combate bajo el agua")],
@@ -225,15 +240,26 @@ const RULES = [
   [/^(?:if the cursed target drops to N hit points, it instead becomes|the target is cursed\.).*$/i, missing("maldición")],
 
   /* ---- reconocidas y sin hacer (motivo claro para el backlog) ---- */
-  [/^X has advantage on saving throws against spells and other magical effects\.$/i, missing("Resistencia mágica")],
-  [/^X automatically succeeds on saving throws against spells .*\.$/i, missing("Resistencia mágica superior")],
+  [/^X has advantage on saving throws against spells and other magical effects\.$/i, used("magicSave")],
+  [/^X automatically succeeds on saving throws against spells and other magical effects, and the attack rolls of spells automatically miss it\.$/i, used("magicSave")],
+  [/^if X is subjected to an effect that allows it to make a dexterity saving throw to take only half damage, X instead takes no damage if it succeeds on the save and only half damage if it fails\.$/i, used("evasion")],
+  [/^it can't use this trait if it has the incapacitated condition\.$/i, used("evasion")],
+  [/^attack rolls against X are made with disadvantage unless X has the incapacitated condition\.$/i, used("traitEdge")],
+  [/^while in a <target_template_size>-foot emanation originating from X, X and its allies have advantage on attack rolls and saving throws, provided X doesn't have the incapacitated condition\.$/i, used("traitEdge")],
+  [/^X or one <target_affects_type> of its choice that can see or hear it gains DMG and has advantage on attack rolls until the start of X's next turn\.$/i, used("warCry")],
+  [/^the next attack roll made against the target before the start of X's next turn has advantage\.$|^the target has disadvantage on the next attack roll it makes before the end of its next turn\.$|^X has advantage on the next attack roll it makes before the end of this turn\.$/i, used("hitMark")],
+  [/^the target has disadvantage on strength-based d20 tests and subtracts N \(N\) from its damage rolls\.$|^while deafened, the target also has disadvantage on ability checks and attack rolls\.$/i, used("weaken")],
+  [/^X has five heads\.$|^whenever X takes N damage or more on a single turn, one of its heads dies\.$|^X dies if all its heads are dead\.$|^at the end of each of its turns when it has at least one living head, .*$|^X regains N hit points when it grows new heads\.$/i, used("heads")],
+  [/^the target dies if it is reduced to N hit points by this attack\.$|^a creature dies and turns to dust if reduced to N hit points by this attack\.$/i, used("killsAtZero")],
+  [/^its body is then absorbed into X, leaving only equipment behind\.$/i, none("solo importa tras la muerte")],
   [/^X regains (?:<healing_formula>|N) hit points at the start of each of its turns if it has at least N hit point\.$/i, (s, ctx) => (ctx.regeneration ? used("regeneration") : missing("Regeneración sin cantidad en los datos"))],
   [/^X doesn't provoke an opportunity attack when it (?:flies|moves) out of an enemy's reach\.$/i, (s, ctx) => (ctx.noProvoke ? used("noProvoke") : missing("no provoca ataques de oportunidad"))],
+  [/^while in (?:sunlight|bright light), X has disadvantage on (?:ability checks and )?(?:attack rolls|d20 tests)\.$/i, used("traitEdge")],
   [/^while in (?:sunlight|bright light), .*$/i, missing("sensibilidad a la luz")],
-  [/^while bloodied, X has advantage .*\.$/i, missing("ventaja ensangrentado")],
-  [/^X has advantage on attack rolls against any creature that doesn't have all its hit points\.$/i, missing("Frenesí de sangre")],
-  [/^if damage reduces X to N hit points, it makes a constitution saving throw .*$|^on a successful save, X drops to N hit point instead\.$/i, missing("Fortaleza de no muerto")],
-  [/^whenever X is subjected to [a-z]+ damage, it .*regains a number of hit points .*\.$/i, missing("absorbe un tipo de daño")],
+  [/^while bloodied, X has advantage on attack rolls(?: and saving throws)?\.$/i, used("traitEdge")],
+  [/^X has advantage on attack rolls against any creature that doesn't have all its hit points\.$/i, used("traitEdge")],
+  [/^if damage reduces X to N hit points, it makes a constitution saving throw \(DC N plus the damage taken\) unless the damage is radiant or from a critical hit\.$|^on a successful save, X drops to N hit point instead\.$/i, used("fortitude")],
+  [/^whenever X is subjected to [a-z]+ damage, it (?:takes no damage and instead )?regains a number of hit points equal to the [a-z]+ damage dealt\.$/i, used("absorb")],
   [/^X takes the (?:dash|disengage|dash, the disengage,)[^.]*\.$|\bhide action\b/i, missing("Esconderse, Correr o Destrabarse como acción adicional")],
   [/^the swarm can occupy another creature's space .*\.$/i, missing("el enjambre entra en la casilla de otra criatura")],
   [/^the swarm can't regain hit points or gain temporary hit points\.$/i, missing("el enjambre no se cura")],
@@ -243,6 +269,82 @@ const RULES = [
   [/\b(?:at the (?:start|end) of each of (?:its|X's) turns|starts its turn)\b/i, missing("efecto al inicio o al final del turno")]
 ];
 
+/**
+ * v1.1.15 (N1): textos que parecen no hacer nada en un combate de la mazmorra. El usuario decide uno a uno: solo los de
+ * `NONE_APPROVED` (por objeto) cuentan como «sin efecto»; el resto es falta, con el motivo propuesto a la vista.
+ * Aprobados todos el 16/12. [objeto, expresión, motivo]
+ */
+export const NONE_APPROVED = new Set(["elemental-restoration", "spirit-jar", "undead-restoration", "vampire-weakness", "confer-fire-resistance",
+  "water-susceptibility", "heart-sight", "shape-shift", "greater-magic-resistance", "shark-telepathy", "bite", "draconic-origin", "animate-trees", "charm", "mucus-cloud", "gore",
+  "bound", "spell-storing", "protection", "misty-escape", "coven-magic", "soul-bag", "nightmare-haunting", "tree-stride", "aquatic-charge"]);
+/** Descartadas por el usuario (16/12), por su nombre original en inglés: no están en el catálogo ni se programan. */
+export const DISCARDED = new Set(["black pudding", "gray ooze", "rust monster", // comen objetos o su daño al equipo se repara con Remendar
+  // El módulo nunca las coloca solo y están incompletas: no son hostiles…
+  "badger", "goat", "couatl", "deva", "planetar", "solar", "sphinx of lore", "sphinx of valor", "sphinx of wonder", "unicorn", "homunculus", "shrieker fungus",
+  // … o solo viven bajo el agua.
+  "giant octopus", "giant seahorse", "giant shark", "octopus", "piranha", "kraken", "swarm of piranhas"]);
+export const NONE_PROPOSED = [
+  ["heart-sight", /^/, "solo da a conocer emociones y alineamiento"],
+  ["shape-shift", /^X shape-shifts into a <target_affects_special>, or it returns to its true form\.$|^anything it is wearing transforms with it\.$/i, "cambiar de aspecto no altera sus datos"],
+  ["vampire-weakness", /^X is destroyed if a weapon that deals piercing damage is driven/i, "no hay acción de clavar una estaca"],
+  ["bite", /^whenever the poisoned target finishes a long rest|^the target's hit point maximum decreases by DMG and doesn't return to normal until the poisoned condition ends on the target\.$|^the poisoned condition ends\.$/i, "en la mazmorra no hay descansos largos"],
+  ["draconic-origin", /^/, "elección del DM: fija el tipo de daño de su aliento (se juzga en el aliento)"],
+  ["elemental-restoration", /^if X <item_requirements>, its body dissolves/i, "vuelve a la vida otro día"],
+  ["spirit-jar", /^the new body appears/i, "vuelve a la vida otro día"],
+  ["undead-restoration", /^the (?:new body appears|heart is a tiny object)/i, "vuelve a la vida otro día"],
+  ["water-susceptibility", /^/, "no hay agua en los mapas"],
+  ["confer-fire-resistance", /^/, "nadie la monta"],
+  ["greater-magic-resistance", /no spell can observe X remotely/i, "comunicación, mentiras o detección a distancia"],
+  ["shark-telepathy", /^/, "los tiburones del encuentro ya son sus aliados"],
+  ["animate-trees", /^a tree remains animate for N day|^the tree then takes root/i, "dura más que el combate"],
+  ["charm", /^when the spell ends, the target is unaware/i, "solo importa tras el combate"],
+  ["mucus-cloud", /^/, "solo actúa bajo el agua y no hay combate bajo el agua"],
+  ["aquatic-charge", /^/, "nadar hacia el enemigo: no hay agua en los mapas"],
+  ["tree-stride", /^/, "los mapas no dicen dónde hay árboles"],
+  ...["bound", "spell-storing", "protection"].map((id) => [id, /^/, "nadie lleva su amuleto: pelea con sus puños y se regenera"]),
+  ["misty-escape", /^/, "a 0 PG queda derrotado como cualquiera"],
+  ["coven-magic", /^/, "solo da conjuros de fuera del combate"],
+  ["soul-bag", /^/, "solo sirve para Nightmare Haunting"],
+  ["nightmare-haunting", /^/, "Sueño tarda un minuto y pide un objetivo dormido en otro plano"],
+  ...["bite", "gore"].map((id) => [id, /^the target is cursed\.$|^if the cursed target drops to N hit points, it instead becomes|^the target is immune to this X's'? curse for N hours?\.$/i,
+    "licantropía: el usuario decide que el maldito cae a 0 PG como siempre, y la maldición no hace nada más"])
+];
+/** Rasgos enteros sin efecto: tampoco cuentan sus actividades (el daño del agua, la nube de moco). */
+const NONE_WHOLE = new Map(NONE_PROPOSED.filter(([id, re]) => re.source === "^" && NONE_APPROVED.has(id)).map(([id, , why]) => [id, why]));
+function proposedNone(id, sentence) {
+  const p = NONE_PROPOSED.find(([item, re]) => item === id && re.test(sentence));
+  return p ? (NONE_APPROVED.has(id) ? none(p[2]) : missing(`sin efecto, pendiente de tu aprobación (${p[2]})`)) : null;
+}
+
+/**
+ * v1.1.15 (M1): multiataque entero, con el MISMO lector que usa la IA (readMultiattack). «Se usa» solo si todas sus palabras se
+ * entienden, cada ataque, rasgo y conjuro que cita está en la ficha y cada alternativa tiene sus pasos.
+ */
+function multiattackVerdicts(html, items, names) {
+  const bad = [];
+  const resolve = (ref) => { const i = items.find((x) => (x._id ?? x.id) === ref) ?? items.find((x) => refMatches(ref, { name: x.name, identifier: x.system?.identifier ?? "" })); return i ? { id: i._id ?? i.id } : null; };
+  const fixed = fixMultiattackText(html, items.map((i) => i.system?.identifier ?? "")).replace(/\[\[lookup @name[^\]]*\]+(?:\{[^}]*\})?|\{monster\}/gi, "X");
+  const r = readMultiattack(markReferences(fixed, resolve));
+  const own = new Set(names.flatMap((n) => lc(n).split(/[^a-z]+/)));
+  const rest = r.rest.filter((w) => !own.has(lc(w)));
+  if (rest.length) bad.push(`multiataque: palabras sin entender (${rest.slice(0, 5).join(" ")})`);
+  const known = (id) => (id.startsWith("?") ? resolve(id.slice(1)) : items.some((x) => (x._id ?? x.id) === id));
+  const cast = (c) => {
+    const spells = items.filter((x) => x.type === "spell" && x.flags?.dnd5e?.cachedFor).map((x) => { const m = /Item\.([^.]+)\.Activity\.([^.]+)/.exec(x.flags.dnd5e.cachedFor) ?? [];
+      const src = items.find((y) => (y._id ?? y.id) === m[1]), act = asArray(src?.system?.activities).find((a) => (a._id ?? a.id) === m[2]);
+      return { sourceItemId: m[1], sourceActivityId: m[2], uuid: act?.spell?.uuid, identifier: x.system?.identifier, name: x.name }; });
+    if (!spells.some((x) => castMatches(c, x))) bad.push(`multiataque: lanza ${c.spell ?? "un conjuro"}, que no está en la ficha`);
+  };
+  if (!r.options.length || !r.options[0].steps.some((x) => x.kind === "attack")) bad.push("multiataque que no se entiende");
+  for (const step of [...r.options.flatMap((o) => o.steps), ...r.replace.flatMap((x) => x.picks.map((p) => (p.kind === "item" ? { kind: "use", ids: [p.id] } : p)))]) {
+    if (step.kind === "cast") cast(step.cast);
+    else for (const id of step.ids ?? []) if (!known(id)) bad.push(`multiataque: cita «${id.replace(/^\?/, "")}», que no está en la ficha`);
+  }
+  for (const o of r.options) if (o.when && !resolve(o.when)) bad.push(`multiataque: depende de «${o.when}», que no está en la ficha`);
+  for (const x of r.replace) if (!x.picks.length) bad.push("multiataque: no se sabe por qué sustituye el ataque");
+  return bad.length ? [...new Set(bad)].map(missing) : [used("multiattack")];
+}
+
 /** «Fireball (level N version), Invisibility N/Day Each:»: solo nombres de conjuros (en un rasgo que los lanza). */
 function isSpellList(s) {
   const parts = s.replace(/\([^)]*\)/g, "").replace(/N\/day(?: each)?\s*:?/gi, "").replace(/[.:]\s*$/, "").split(",").map((x) => x.trim()).filter(Boolean);
@@ -251,7 +353,7 @@ function isSpellList(s) {
 
 /** Veredicto de una frase ya normalizada. ctx: { statuses: Set, changes: [claves], defense, attach, casts }. */
 export function sentenceVerdict(sentence, ctx = {}) {
-  const c = { statuses: new Set(asArray(ctx.statuses)), changes: ctx.changes ?? [], defense: !!ctx.defense, attach: !!ctx.attach, specials: asArray(ctx.specials), regeneration: !!ctx.regeneration, noProvoke: !!ctx.noProvoke };
+  const c = { statuses: new Set(asArray(ctx.statuses)), changes: ctx.changes ?? [], defense: !!ctx.defense, attach: !!ctx.attach, specials: asArray(ctx.specials), legendary: !!ctx.legendary, regeneration: !!ctx.regeneration, noProvoke: !!ctx.noProvoke, advCase: !!ctx.advCase, variants: !!ctx.variants };
   if (ctx.casts && isSpellList(sentence)) return none("lista de conjuros: cada uno se juzga por separado");
   for (const [re, v] of RULES) {
     if (!re.test(sentence)) continue;
@@ -264,7 +366,7 @@ export function sentenceVerdict(sentence, ctx = {}) {
 
 /** Conjuros que el módulo resuelve enteros: solo daño con salvación o ataque, curación, o un estado de los datos. */
 const SPELLS_USED = new Set(["fireball", "lightning-bolt", "cone-of-cold", "shatter", "scorching-ray", "flame-strike", "chain-lightning", "ice-storm",
-  "harm", "cure-wounds", "healing-word", "sleep", "hold-person", "hold-monster", "charm-person", "charm-monster", "ray-of-sickness", "finger-of-death", "magic-missile", "invisibility"]);
+  "harm", "cure-wounds", "healing-word", "sleep", "hold-person", "hold-monster", "charm-person", "charm-monster", "ray-of-sickness", "finger-of-death", "invisibility"]); // v1.1.15: Proyectil mágico fuera (nadie cuenta los dardos); va en el lote de conjuros
 /** Conjuros sin nada que hacer en el combate, con el motivo (lista cerrada, pendiente de la aprobación del usuario). */
 const SPELLS_NONE = {
   "tarda más de una acción en lanzarse": ["scrying", "control-weather", "identify", "geas", "augury", "dream", "commune", "animate-dead", "raise-dead", "clairvoyance", "find-familiar",
@@ -276,7 +378,12 @@ const SPELLS_NONE = {
   "engaño sin regla de combate": ["disguise-self", "major-image", "project-image"],
   "ya está contado en la ficha (lo lanza antes del combate)": ["mage-armor", "mind-blank"],
   "sacaría a la criatura del combate": ["plane-shift", "teleport", "word-of-recall"],
-  "solo a petición de otro": ["wish"]
+  "solo a petición de otro": ["wish"],
+  // Decisiones del usuario del 16/12 (17:25).
+  "perdería sus ataques sin ganar PG": ["shapechange"],
+  "luz o sigilo sin regla de combate": ["light", "dancing-lights", "pass-without-trace"],
+  "la sacaría del combate (no puede atacar ni lanzar)": ["gaseous-form"],
+  "no hay agua en los mapas": ["control-water"]
 };
 const SPELL_NONE_WHY = new Map(Object.entries(SPELLS_NONE).flatMap(([why, ids]) => ids.map((id) => [id, why])));
 
@@ -374,6 +481,7 @@ export function auditCreature(actor = {}, { spellDc = null, midi = false, fallba
       const act = lc(a?.activation?.type);
       const part = a?.name || a?.type || "actividad";
       const j = judged[i] ?? null;
+      if (NONE_WHOLE.has(id)) { add(part, a?.type ?? "", none(NONE_WHOLE.get(id))); continue; }
       if (a?.type === "cast") {
         const sp = linkedSpellOf(items, item._id ?? item.id, a);
         if (!sp) { add(part, "conjuro enlazado", missing("lanza un conjuro que no está en la ficha")); continue; }
@@ -403,15 +511,18 @@ export function auditCreature(actor = {}, { spellDc = null, midi = false, fallba
     if (raw === null) { add("texto", item.name, missing("texto traducido sin el original en inglés")); continue; }
     const sentences = ruleSentences(plainRules(raw, { names }));
     if (!sentences.length && !acts.length) add("texto", "(vacío)", missing("rasgo sin texto ni actividad"));
-    for (const s of sentences) add("texto", s, sentenceVerdict(s, { statuses, changes, defense, attach, casts: acts.some((a) => a?.type === "cast"),
-      specials: acts.map((a) => plainRules(a?.target?.affects?.special ?? "", { names })).filter(Boolean), regeneration: !!regenerationOf(item), noProvoke: NO_PROVOKE[id] !== undefined }));
+    if (id === "multiattack") { for (const v of multiattackVerdicts(raw, items, names)) add("texto", sentences.join(" "), v); continue; }
+    for (const s of sentences) add("texto", s, proposedNone(id, s) ?? sentenceVerdict(s, {
+      legendary: acts.some((a) => lc(a?.activation?.type) === "legendary"), statuses, changes, defense, attach, casts: acts.some((a) => a?.type === "cast"),
+      specials: acts.map((a) => plainRules(a?.target?.affects?.special ?? "", { names })).filter(Boolean), regeneration: !!regenerationOf(item), noProvoke: NO_PROVOKE[id] !== undefined,
+      advCase: acts.some((a) => a?.type === "attack" && advantageCondition(a)), variants: attackVariants(acts, originalText(item)).size > 0 }));
   }
   elements.push(...actorElements(actor.system, {
     hasLegendaryItems: items.some((i) => asArray(i.system?.activities).some((a) => lc(a?.activation?.type) === "legendary")),
     hasResistanceItem: items.some((i) => lc(i.system?.identifier) === "legendary-resistance") }));
   if (!elements.length) elements.push({ item: "(ficha)", part: "ficha", text: "", ...missing("ficha vacía") });
   // Lo que Midi-QOL no deja ejecutar.
-  for (const e of elements) if (midi && e.status === "used" && EXECUTORS[e.by].midi === false) Object.assign(e, missing(`${EXECUTORS[e.by].what}: no salta con Midi-QOL activo`));
+  for (const e of elements) if (midi && e.status === "used" && EXECUTORS[e.by].midi === false) Object.assign(e, missing(`${EXECUTORS[e.by].what}: no salta con esta versión de Midi-QOL`));
   const lacks = [...new Set(elements.filter((e) => e.status === "missing").map((e) => `${e.item}: ${e.why}`))];
   const count = (st) => elements.filter((e) => e.status === st).length;
   return { ...base, version: AUDIT_VERSION, midi: !!midi, elements, missing: lacks, unsupported: lacks, playable: lacks.length === 0,

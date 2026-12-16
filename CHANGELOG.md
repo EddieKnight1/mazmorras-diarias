@@ -2,6 +2,54 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.15] - sin publicar
+
+Backlog 1.1.15 (`claude/backlog-1.1.15.md`). Objetivo: que entren en combate todas las criaturas del catálogo. **Hechos: lotes 0 y 1 de 8.**
+En el catálogo, 118 de 287 completas (antes 92 de 309), con Midi-QOL activo o sin él.
+
+### Added
+- **Factor de XP por dificultad de región y nivel medio del grupo** (ventana *Recompensas y loot*): 8 dificultades × 7 tramos de nivel. Por
+  defecto 1 en todo. Lo usan el aviso de victoria y la entrega. `rewards-plan` trae `xp.base` y `xp.factors`; `combat-end`, `xpFactored`.
+- **Salvaciones de las criaturas:** Resistencia mágica (ventaja contra conjuros y efectos mágicos), la superior del Rakshasa (las supera y los
+  ataques de conjuro le fallan) y Evasión.
+- **Ventaja y desventaja por rasgos:** luz del sol, luz brillante, ensangrentado, Frenesí de sangre, forma borrosa, Aura de autoridad y Grito de
+  guerra. El diálogo de ataque del jugador también las propone.
+- **Ataques que cambian con la situación:** con ventaja, contra un objetivo ensangrentado, herido o agarrado por ella, con el enjambre
+  ensangrentado o en la primera ronda. Antes se usaba siempre la versión de más daño.
+- **Marcas y penalizadores:** Huargo, Ettin, Gigante de fuego, Capitán pirata, Cacofonía y Aliento debilitador (resta su dado al daño del PJ).
+- **Daño recibido:** Fortaleza de no muerto, absorción de fuego, ácido o relámpago, cabezas de la Hidra, y «muere si este ataque lo deja a 0 PG».
+  Eventos `ai-fortitude`, `ai-absorb`, `ai-heads`, `ai-mark`, `pc-weakened`.
+
+### Changed
+- **El catálogo pasa de 309 a 287 criaturas,** por decisión del usuario. Fuera: Cieno gris, Pudin negro y Monstruo oxidante (comen
+  objetos o estropean el equipo hasta repararlo con *Remendar*) y 19 incompletas que el módulo nunca colocaba solo, por no ser hostiles o por
+  vivir solo bajo el agua (lista en `DISCARDED`, `scripts/rules/v1114.mjs`).
+- Los textos que el usuario ha decidido que no tienen efecto en la mazmorra no cuentan como falta: volver a la vida otro día,
+  la licantropía, la estaca del vampiro, el agua del Elemental de fuego y otros (lista en `NONE_PROPOSED`, `scripts/rules/v1114.mjs`).
+- **Motor propio (CAMBIA CÓMO SE JUEGA):** dentro de la mazmorra las tiradas las resuelve siempre el módulo, con Midi-QOL instalado o
+  sin él (`scripts/combat/engine.mjs`). Midi se aparta por actor; fuera de la mazmorra sigue igual. Parada y Resistencia
+  legendaria saltan siempre. Evento `engine`.
+- **Daño de los PJ automático** cuando el ejecutor confirma el impacto, contando Parada (ajuste nuevo, activado). También en los
+  conjuros de salvación. Una tarjeta ya aplicada no se puede aplicar otra vez a mano.
+- **Lo que antes solo hacía Midi:** objetivos del área, también otros PJ dentro; efectos sobre aliados o uno mismo; curación propia; efectos
+  al impactar; ventaja y desventaja de los efectos con claves de Midi; caducidades «al impactar cuerpo a cuerpo» y «en la próxima
+  salvación»; borrar el área instantánea.
+- Retirados el modo alternativo, su aviso antes de entrar y los ajustes *Integración con Midi-QOL* y *pestaña del ejecutor oculta*.
+- La auditoría juzga el multiataque con el mismo lector que usa la IA: cada palabra tiene que entenderse.
+
+### Fixed
+- **Sin Midi-QOL y con dnd5e 6, el daño de los jugadores no se aplicaba:** la actividad y los objetivos se buscaban donde los guardaba
+  dnd5e 5.3.
+- **Ataque de oportunidad sin Midi:** dnd5e tiraba el ataque dos veces.
+- **Multiataque con dos alternativas:** se sumaban. La Medusa hace 3 ataques, no 6; también el Diablo con púas y el Gólem de arcilla.
+- **Multiataque con «puede sustituir un ataque por…»:** el aliento o el conjuro cuesta un ataque, no el turno (dragones, Oni, Quimera).
+  También «usa X dos veces» y «tantos ataques como cabezas».
+- **Rayo abrasador de las criaturas:** lanzaba un rayo en vez de tres o más.
+- Una criatura con alternativa a distancia que no llegaba a su casilla ideal no disparaba (Medusa a 100 ft).
+- Áreas con un PJ pegado: se centran detrás de él en vez de no usarse.
+- **Concentración de los PJ:** solo se pedía tras un ataque con tirada. Ahora, tras cualquier daño (alientos, conjuros, áreas, PG temporales), una
+  sola vez; dnd5e y Midi ya no la piden en la mazmorra.
+
 ## [1.1.14] - 2026-12-16
 
 Backlog 1.1.14 (`claude/backlog-1.1.14.md`), fase A: auditoría total de las criaturas. Decisiones del usuario del 16/12: todo lo

@@ -219,6 +219,7 @@ export function initV111(ctx) {
   async function addMark(bearerTok, sourceTok, mark, name, img = "icons/svg/aura.svg") {
     if (!bearerTok?.actor) return null;
     const c = ctx.combatOfToken(bearerTok);
+    if (mark.until?.first) mark = { ...mark, until: { ...mark.until, madeIn: c?.combatant?.tokenId ?? null } }; // v1.1.15
     const [e] = await bearerTok.actor.createEmbeddedDocuments("ActiveEffect", [{ name: `${name}: ${markText(mark, sourceTok?.name)}`, img, origin: sourceTok?.actor?.uuid ?? null,
       changes: V.midiChangesFor(mark), duration: { value: null, expiry: null }, flags: { [MOD]: { edge: { mark, bearerId: bearerTok.id, sourceId: sourceTok?.id ?? null, startRound: c?.round ?? 0, item: name } } } }], { [MOD]: { v111: true } }).catch(() => []);
     return e ?? null;
@@ -278,17 +279,18 @@ export function initV111(ctx) {
     const prevRound = Number(prior?.round ?? combat.previous?.round ?? combat.round) || 0;
     if (prevTok) {
       await fire(scene, { type: "turnEnd", tokenId: prevTok, round: prevRound });
+      await ctx.onTurnEnd?.(scene.tokens.get(prevTok))?.catch?.((err) => ctx.addEvent({ type: "error", where: "creature-turn-end", msg: err.message })); // v1.1.15
       await sleepSecondSave(scene, prevTok).catch((err) => ctx.addEvent({ type: "error", where: "sleep-save", msg: err.message }));
     }
     if (curTok) await fire(scene, { type: "turnStart", tokenId: curTok, round: Number(current?.round ?? combat.round) || 0 });
   }
 
   /** Un ataque resuelto (IA o PJ): marcas que se gastan y duraciones especiales. */
-  async function onAttackResolved({ attacker, target, hit = false }) {
+  async function onAttackResolved({ attacker, target, hit = false, actionType = null }) {
     if (!isExec() || !attacker || !target) return;
     const scene = target.parent;
-    await fire(scene, { type: "attacked", targetId: target.id, attackerId: attacker.id, hit });
-    await fire(scene, { type: "attack", attackerId: attacker.id, targetId: target.id, hit });
+    await fire(scene, { type: "attacked", targetId: target.id, attackerId: attacker.id, hit, actionType });
+    await fire(scene, { type: "attack", attackerId: attacker.id, targetId: target.id, hit, actionType });
   }
 
   /** PG perdidos (cualquier actor de la instancia): isDamaged y despertar de Dormir. */
@@ -331,7 +333,7 @@ export function initV111(ctx) {
       if (!f || f.stage !== 1) continue;
       const res = ctx.isPC(t) && ctx.combatApi()?.rollPcSave
         ? await ctx.combatApi().rollPcSave(actor, t, { ability: f.ability ?? "wis", dc: f.dc, what: e.name })
-        : { total: (await actor.rollSavingThrow({ ability: f.ability ?? "wis", target: f.dc }, { configure: false }, { create: true }))?.[0]?.total ?? null };
+        : { total: (await actor.rollSavingThrow({ ability: f.ability ?? "wis", target: f.dc, dgMagic: true }, { configure: false }, { create: true }))?.[0]?.total ?? null };
       const ok = res?.total !== null && f.dc && res.total >= f.dc;
       if (ok) { await actor.deleteEmbeddedDocuments("ActiveEffect", [e.id], { [MOD]: { v111: true } }).catch(() => {}); await ctx.say(scene, `<p><i>${esc(t.name)} resiste el sueño (${res.total} vs CD ${f.dc}).</i></p>`); }
       else { await actor.updateEmbeddedDocuments?.("ActiveEffect", [{ _id: e.id, statuses: ["unconscious"], [`flags.${MOD}.sleep.stage`]: 2 }], { [MOD]: { v111: true } }).catch(() => {}); await ctx.say(scene, `<p><i>${esc(t.name)} cae dormido (${res?.total ?? "?"} vs CD ${f.dc}): inconsciente hasta que reciba daño o lo despierten.</i></p>`); }

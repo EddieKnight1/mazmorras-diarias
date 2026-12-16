@@ -773,7 +773,7 @@ export function initV114(ctx) {
     Hooks.on("preCreateActiveEffect", (effect, data, options) => onPreCreateEffect(effect, data, options));
     if (game.user.isGM) return; // el resto es del navegador de los jugadores
     Hooks.on("dnd5e.preUseActivity", (activity, usage) => onPreUse(activity, usage));
-    const midi = !!game.modules.get("midi-qol")?.active;
+    const midi = !!ctx.combatApi?.()?.useMidi?.(); // v1.1.15: solo si Midi resuelve (no desviado)
     // Resultado del ataque (sin Midi: contra la CA; con Midi: los objetivos impactados del workflow).
     Hooks.on("dnd5e.rollAttackV2", (rolls, data) => {
       try {
@@ -880,6 +880,7 @@ export function initV114(ctx) {
   /* ---------- 5, 6, 25, 27: un ataque de un PJ (op pc-roll, con y sin Midi) ---------- */
   async function onPcAttack({ attacker, target, hit, crit, data }) {
     if (!isExec() || !attacker || !target) return;
+    if (hit && await ctx.wasParried?.(attacker, target)) hit = crit = false; // v1.1.15: Parada cuenta también para las maniobras
     const tk = turnKeyOf(attacker);
     execHits.set(`${attacker.id}|${target.id}`, { hit, crit, turnKey: tk, at: Date.now() });
     // 5: atacar termina el Escondido (después de usar su ventaja) y desvela la posición al atacado y a su combate.
@@ -948,11 +949,33 @@ export function initV114(ctx) {
     await curseMagic({ attacker, target }).catch((err) => ctx.addEvent({ type: "error", where: "curse-magic", msg: err.message }));
     // 18: concentración.
     const loss = Math.max(0, (Number(before) || 0) - (Number(after) || 0)) || Number(raw) || 0;
+    concHeld.delete(actor.id);
+    await askConcentration({ scene, attacker, target, loss, after, via });
+  }
+
+  /* v1.1.15: un solo sitio pide la salvación de concentración de un PJ, venga de donde venga el daño (ataque, aliento, conjuro, área de
+   * otro PJ, veneno, reacción…). `silenceConcentration` (combat/engine.mjs) calla a dnd5e y a Midi. Los ataques de la IA la piden al
+   * terminar el ataque (afterNpcHit) y la esperan; mientras tanto el actor está «retenido» para no pedirla dos veces. */
+  const concHeld = new Set();
+  const holdConcentration = (actor) => { if (actor?.id) concHeld.add(actor.id); };
+  const releaseConcentration = (actor) => concHeld.delete(actor?.id);
+  async function onHpLoss(actor, options) {
+    const prev = options?.[MOD]?.hpBefore;
+    if (!isExec() || !prev || actor?.type !== "character" || concHeld.has(actor.id) || ctx.combatApi()?.useMidi?.()) return;
+    const hp = actor.system?.attributes?.hp ?? {};
+    const loss = (prev.value - (Number(hp.value) || 0)) + (prev.temp - (Number(hp.temp) || 0));
+    const target = ctx.tokensOfActor(actor)?.[0];
+    if (loss > 0 && target) await askConcentration({ scene: target.parent, attacker: null, target, loss, after: hp.value, via: "daño" });
+  }
+
+  async function askConcentration({ scene, attacker, target, loss, after, via }) {
+    const actor = target.actor;
     if (!(loss > 0)) return;
     const conc = concentrationsOf(actor);
     if (!conc.length) return;
     const spell = conc[0].item?.name ?? conc[0].effect.name;
     if ((Number(after) || 0) <= 0) {
+      for (const c of conc) await actor.deleteEmbeddedDocuments("ActiveEffect", [c.effect.id], { [MOD]: { v114: "concentration", why: "0 PG" } }).catch(() => {}); // v1.1.15: si dnd5e ya la quitó, no pasa nada
       await ctx.addEvent({ type: "concentration-lost", pc: target.name, spell, why: "0 PG (sin salvación)" });
       return;
     }
@@ -960,7 +983,7 @@ export function initV114(ctx) {
     // v1.1.7 (backlog 1.1.7 #17, decisión del usuario 08/12): primero Midi. Si el daño es de un flujo de Midi y Midi (o
     // dnd5e) pide la salvación de concentración, el módulo no la pide: solo anota el resultado. Si en unos segundos no hay
     // rastro de la de Midi, la pide el módulo (feedback del 05/12: salían dos salvaciones por golpe).
-    const midiActive = !!game.modules.get("midi-qol")?.active;
+    const midiActive = !!ctx.combatApi?.()?.useMidi?.(); // v1.1.15
     // v1.1.12 (#4, decisión del usuario 16/12): con Midi activo y el daño de un flujo de Midi, la salvación es SIEMPRE de
     // Midi; el módulo no pregunta (log del 14/12: con el ejecutor congelado, la tirada de Midi llegó tarde y el módulo
     // abrió otra ventana: dos salvaciones por el mismo daño). Solo anota el resultado.
@@ -1135,7 +1158,7 @@ export function initV114(ctx) {
     const ab = zone.ability;
     let total = null, by = "ejecutor";
     if (ctx.isPC(tok)) { const r = await ctx.combatApi()?.rollPcSave?.(tok.actor, tok, { ability: ab, dc: zone.dc, what: `${zone.spell} (${trigger === "enter" ? "entra en la zona" : "empieza su turno en la zona"})` }); total = r?.total ?? null; by = r?.by ?? by; }
-    else { const res = await tok.actor.rollSavingThrow({ ability: ab, target: zone.dc }, { configure: false }, { create: true }); total = (Array.isArray(res) ? res[0] : res)?.total ?? null; }
+    else { const res = await tok.actor.rollSavingThrow({ ability: ab, target: zone.dc, dgMagic: true }, { configure: false }, { create: true }); total = (Array.isArray(res) ? res[0] : res)?.total ?? null; }
     const ok = total !== null && total >= zone.dc;
     await ctx.addEvent({ type: "zone-save", token: tok.name, spell: zone.spell, trigger, ability: ab, total, dc: zone.dc, ok, by });
     if (!ok) {
@@ -1186,7 +1209,7 @@ export function initV114(ctx) {
     const dc = saveDcOf(act, { item }).dc || Number(f.dc) || 12; // v1.1.13: si la criatura ya no está, la CD guardada
     let total = null, by = "ejecutor";
     if (ctx.isPC(tok)) { const r = await ctx.combatApi()?.rollPcSave?.(tok.actor, tok, { ability, dc, what: `${item?.name ?? effect.name}: segunda salvación` }); total = r?.total ?? null; by = r?.by ?? by; }
-    else { const res = await tok.actor.rollSavingThrow({ ability, target: dc }, { configure: false }, { create: true }); total = (Array.isArray(res) ? res[0] : res)?.total ?? null; }
+    else { const res = await tok.actor.rollSavingThrow({ ability, target: dc, dgMagic: item?.type === "spell" }, { configure: false }, { create: true }); total = (Array.isArray(res) ? res[0] : res)?.total ?? null; }
     const ok = total !== null && total >= dc;
     await tok.actor.deleteEmbeddedDocuments("ActiveEffect", [effect.id], { [MOD]: { v114: "follow-up" } }).catch(() => {});
     let made = [];
@@ -1347,6 +1370,7 @@ export function initV114(ctx) {
     const t = td?.documentName === "Token" ? td : td?.token;
     const pcTok = data.tokenUuid ? await fromUuid(data.tokenUuid).catch(() => null) : null;
     if (!t?.actor || !ctx.isAlive(t)) return { ok: false };
+    if (pcTok && await ctx.wasParried?.(pcTok, t)) return { ok: false, why: "el ataque falló por una reacción" }; // v1.1.15
     const n = Math.max(0, Number(data.onHitDice) || 0);
     const type = data.damageType ?? (data.id === "green-flame-blade" ? "fire" : "thunder");
     const parts = [];
@@ -1543,6 +1567,7 @@ export function initV114(ctx) {
   /* ---------- hooks del ejecutor ---------- */
   function executorHooks() {
     Hooks.on("createChatMessage", (msg) => { if (isExec()) noteConcentrationMessage(msg); }); // v1.1.7 (#17)
+    Hooks.on("updateActor", (actor, changes, options) => { onHpLoss(actor, options).catch((err) => ctx.addEvent({ type: "error", where: "v114-concentration", msg: err.message })); }); // v1.1.15
     Hooks.on("updateCombat", (combat, changed) => { onTurnChange(combat, changed ?? {}).catch((err) => ctx.addEvent({ type: "error", where: "v114-turn", msg: err.message })); });
     // 1: zonas.
     Hooks.on("createRegion", (region) => {
@@ -1675,6 +1700,6 @@ export function initV114(ctx) {
   /** 18: antes de un ataque de la IA resuelto por Midi, la concentración del objetivo la decide el módulo. */
   function guardConcentration(tok, ms = 60000) { if (tok?.actor && ctx.isPC(tok)) concGuard.set(tok.actor.id, Date.now() + ms); }
 
-  return { registerSettings, clientInit, guardConcentration, executorHooks, handleRequest, OPS, onPcAttack, onPcHeal, afterNpcHit, npcDamageMods, edgeMods, npcTurnStart,
+  return { registerSettings, clientInit, guardConcentration, executorHooks, handleRequest, OPS, onPcAttack, onPcHeal, afterNpcHit, holdConcentration, releaseConcentration, npcDamageMods, edgeMods, npcTurnStart,
     reload, report: reportIssue, shortRest, zones, markActiveOn, isMarkSpell, bladeForOa, bladeForOaStart };
 }
