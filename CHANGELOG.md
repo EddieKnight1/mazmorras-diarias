@@ -2,6 +2,36 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.13] - 2026-12-16
+
+Backlog 1.1.13 (`claude/backlog-1.1.13.md`): log `mazmorras-diarias-2026-12-16T10-02-25-922Z.json`, Darian contra 4 basiliscos:
+27 turnos y ninguna Mirada petrificante. Medido con 380 criaturas del SRD 5.2 jugando turnos contra un PJ solo: la 1.1.12 usaba
+29 de 145 habilidades de salvación; ahora, todas las de las criaturas que siguen siendo jugables (112).
+
+### Fixed
+- **Alientos y miradas con recarga (GRAVE):** la recarga del compendio 2024 está en el objeto y se buscaba en la actividad.
+  No se reconocía ninguna (86 rasgos): las criaturas con Int ≤ 3 no los usaban nunca y las demás exigían 2 PJ.
+- **Recarga (GRAVE):** el módulo tira el d6 al empezar el turno (`ai-recharge`); dnd5e trae esa tirada desactivada. Si el GM
+  activa la de dnd5e, tira dnd5e.
+- **Una sola CD:** todos los sitios leen la CD con `saveDcOf` (valor de dnd5e → datos → texto original → 8 + comp. + car.),
+  nunca del texto traducido. Sin CD no se lanza ni se gasta (antes contaba como fallo de todos).
+- **Dos fases:** Gorgona y Dragón de plata aplicaban las dos fases con un solo fallo; la Cocatriz tiraba las dos salvaciones en
+  el mismo mordisco; lo Petrificado se volvía a programar y se podía quitar.
+- **Salvaciones que se repiten:** la CD se guarda en el efecto; antes el PJ no volvía a tirar (Chuul, Quasit…).
+- **Apresado por petrificación:** no se quita gastando la acción, solo con la salvación.
+- **Conos y líneas:** no atraviesan muros. Los que solo imponen estados no se lanzan si pillan a otra criatura.
+- **Acciones adicionales** de salvación (Pisotear, Engullir, Lentitud): además del ataque, no en su lugar.
+- **«Puede sustituir un ataque por X»**, habilidades de un objetivo sin daño y garras con estado: se usan sin que las pida el LLM.
+- **LLM:** recibe la CD, el área, los estados y la recarga (antes «CD , cada en un(a) pies»), y se recuperan los planes cuando
+  funde todas las criaturas en un objeto (3 de los 4 basiliscos se quedaron sin plan).
+- **Doppelgänger:** su turno se cortaba con un error al usar un rasgo.
+
+### Changed
+- Tras moverse, la criatura vuelve a mirar si puede usar un área; una criatura a distancia se acerca hasta que su área alcance.
+- `ai-area-skip`: si tiene un área lista y no la usa, el registro dice por qué.
+- Un PJ Petrificado pasa el turno solo.
+- Auditoría: las auras («empieza su turno a 10 ft») y los daños posteriores (engullido) ya no cuentan como jugables. SRD 5.2: 288 de 380.
+
 ## [1.1.12] - 2026-12-16
 
 Backlog 1.1.12 (`claude/backlog-1.1.12.md`): log del 12–16/12 (`mazmorras-diarias-2026-12-16T07-32-50-571Z.json`), ficha de

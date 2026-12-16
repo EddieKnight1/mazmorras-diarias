@@ -487,7 +487,9 @@ export function escapeDcFromText(text) {
 
 /** ¿El texto dice que se repite la salvación al final de cada turno? */
 export function repeatsSaveFromText(text) {
-  return /repeats? the sav(?:e|ing throw) at the end of each of (?:its|their|his|her) turns|repite la (?:tirada de )?salvaci[oó]n al final de cada uno de sus turnos/i.test(strip(text));
+  // v1.1.13: también con el orden cambiado («At the end of each of its turns, the target repeats the save»).
+  return /\bat the end of each of (?:its|their|his|her) turns,[^.]{0,60}\brepeats? the sav|al final de cada uno de sus turnos,[^.]{0,60}\brepite la (?:tirada de )?salvaci[oó]n/i.test(strip(text))
+    || /repeats? the sav(?:e|ing throw) at the end of each of (?:its|their|his|her) turns|repite la (?:tirada de )?salvaci[oó]n al final de cada uno de sus turnos/i.test(strip(text));
 }
 
 /** Estados de los que se escapa con la acción (reglas 2024). */

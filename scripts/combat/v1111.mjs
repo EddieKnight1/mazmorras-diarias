@@ -20,6 +20,7 @@
 //
 // Reglas puras en ../rules/v1111.mjs (probadas en Node). Sin probar en Foundry.
 
+import { saveDcOf } from "../rules/v1113.mjs"; // v1.1.13
 import { inDungeon } from "../dungeon/scope.mjs";
 import * as V1111 from "../rules/v1111.mjs";
 import * as V1112 from "../rules/v1112.mjs"; // v1.1.12
@@ -498,7 +499,7 @@ export function initV1111(ctx) {
           if (!tok || !inDungeon(tok.parent)) return;
           const saved = new Set(docsOf(wf.saves).map((t) => t.id));
           const failed = new Set(docsOf(wf.failedSaves).map((t) => t.id));
-          const dc = Number(wf.activity?.save?.dc?.value ?? wf.saveActivity?.save?.dc?.value) || null;
+          const dc = saveDcOf(wf.activity?.save ? wf.activity : wf.saveActivity).dc; // v1.1.13
           const display = Array.isArray(wf.saveDisplayData) ? wf.saveDisplayData : [];
           for (const t of docsOf(wf.targets)) {
             const d = display.find((x) => (x?.target?.document ?? x?.target)?.id === t.id || x?.name === t.name) ?? null;

@@ -12,6 +12,7 @@
 // ctx: { MOD, addEvent, say, isPC, hpOf, isExecutor, combatApi(), v111(), turnKey(c), tokenDistFt(sc,a,b),
 //        combatOfToken(t), tokensOfActor(a), extendAiDeadline(id, ms), canSee(sc,a,b) }
 
+import { saveDcOf } from "../rules/v1113.mjs"; // v1.1.13
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V112 from "../rules/v112.mjs";
 import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#6)
@@ -126,7 +127,7 @@ export function initV112(ctx) {
     const o = v?.originOf?.(effect) ?? { doc: null, item: null, actor: null };
     const flagDc = Number(effect.flags?.[MOD]?.escapeDc) || null;
     if (flagDc) return { dc: flagDc, source: "datos del efecto", from: o.actor?.name ?? null };
-    const actDc = Number(o.doc?.save?.dc?.value) || null;
+    const actDc = saveDcOf(o.doc).dc; // v1.1.13
     if (actDc && status === "restrained") return { dc: actDc, source: "actividad que lo causó", from: o.actor?.name ?? null };
     const txt = V112.escapeDcFromText(textOf(o.item));
     if (txt) return { dc: txt, source: "texto del rasgo", from: o.actor?.name ?? null };
@@ -147,7 +148,10 @@ export function initV112(ctx) {
     const opts = [];
     for (const status of V112.ESCAPE_STATUSES) {
       if (!actor.statuses?.has?.(status)) continue;
-      const e = list(actor.effects).find((x) => x.statuses?.has?.(status)) ?? null;
+      // v1.1.13: el Apresado de una petrificación no se quita con la acción: solo con la salvación del final de su turno.
+      const mine = list(actor.effects).filter((x) => x.statuses?.has?.(status));
+      if (mine.length && mine.every((x) => x.flags?.[MOD]?.followUp)) continue;
+      const e = mine.find((x) => !x.flags?.[MOD]?.followUp) ?? null;
       const dc = e ? escapeDcOf(actor, e, status) : { dc: 10, source: "por defecto", from: null, warn: true };
       opts.push({ status, effectId: e?.id ?? null, ...dc });
     }
@@ -195,8 +199,9 @@ export function initV112(ctx) {
       const st = [...(e.statuses ?? [])].filter((x) => !V112.ESCAPE_STATUSES.includes(x) && !["concentrating", "dead"].includes(x));
       if (!st.length) continue;
       if (list(e.changes).some((c) => String(c.key).includes("OverTime"))) continue; // Midi la repite
+      if (e.flags?.[MOD]?.followUp || e.flags?.[MOD]?.sleep?.stage === 1) continue; // v1.1.13: ya tiene programada su segunda salvación
       const o = v?.originOf?.(e) ?? {};
-      const dc = Number(o.doc?.save?.dc?.value) || Number(e.flags?.[MOD]?.saveDc) || null;
+      const dc = saveDcOf(o.doc).dc || Number(e.flags?.[MOD]?.saveDc) || null; // v1.1.13
       const ability = [...(o.doc?.save?.ability ?? [])][0] ?? e.flags?.[MOD]?.saveAbility ?? null;
       if (!dc || !ability || !V112.repeatsSaveFromText(textOf(o.item))) continue;
       const sv = await api.rollPcSave(actor, tok, { ability, dc, what: `${e.name} (repetir la salvación)`, source: null, conditions: st }).catch(() => null);

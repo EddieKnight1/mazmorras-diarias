@@ -343,6 +343,9 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
   1.1.11: *Exportar registro* lee siempre los archivos del disco **y** el ajuste del mundo (antes, uno u otro según el
   modo del momento) y dice en la cabecera (`log.sources`, `log.gaps`) de dónde sale cada cosa y los huecos. Funciona
   desde cualquier GM aunque GM-Auto esté cerrado. Al cerrar GM-Auto se sube el último lote (`executor-stop`).
+- **Nuevo en la 1.1.13: recargas y áreas de las criaturas.** El módulo tira la recarga («5–6») de los alientos al empezar su turno
+  (`ai-recharge`), salvo que actives la de dnd5e (*Ajustes del sistema → Combate → Recarga automática*). Si una criatura tiene un
+  área lista y no la usa, el registro dice por qué (`ai-area-skip`).
 - **Nuevo en la 1.1.10: revisión de la ficha al entrar.** El ejecutor avisa por susurro a los GM (y `dg-sheet-warnings`)
   de datos mal importados: efectos con duración que se transfieren a la ficha (siempre activos), rasgos con usos que su
   activación no gasta, consumos sin destino, daño sin tipo, sintonía «NaN», recuperaciones mal importadas. No bloquea.

@@ -82,11 +82,11 @@ await t("11 auditActor: lo que no cuenta en combate no bloquea (Detect Magic, ca
     assert.ok(!a.unsupported.some((x) => /prueba|Become|Detect/.test(x)), `${name}: ${a.unsupported.join(" | ")}`);
   }
 });
-await t("11 auditoría del compendio SRD 5.2: 380 criaturas, al menos el 79 % jugables; VD 0–5 casi todas", () => {
+await t("11 auditoría del compendio SRD 5.2: 380 criaturas, al menos el 75 % jugables (la 1.1.13 saca las auras); VD 0–5 casi todas", () => {
   const audits = ACTORS.map((a) => V.auditActor(a));
   const s = V.auditSummary(audits);
   assert.equal(s.creatures, 380);
-  assert.ok(s.playablePct >= 79, `jugables ${s.playablePct} %`);
+  assert.ok(s.playablePct >= 75, `jugables ${s.playablePct} %`);
   const low = ACTORS.filter((a) => !["conjurations", "companions"].includes(a.folder) && a.system.details.cr <= 5).map((a) => V.auditActor(a));
   assert.ok(low.filter((a) => a.playable).length / low.length >= 0.85, `VD 0–5: ${low.filter((a) => a.playable).length}/${low.length}`);
   assert.equal(s.reasons[0].why, "acción legendaria o de guarida");

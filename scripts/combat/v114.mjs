@@ -24,6 +24,8 @@
 //        v111(), turnKey(c), canSee(sc,a,b), markDefeated(t), checkCombatEnd(c, via), endStealth(t, why, extra),
 //        rememberAttacker(npc, pc), startByAttack(scene, pcTok, targets, user), tokenInRegion(t, region), notice(userIds, text) }
 
+import * as V1113 from "../rules/v1113.mjs"; // v1.1.13
+import { saveDcOf } from "../rules/v1113.mjs";
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V114 from "../rules/v114.mjs";
 import * as V115 from "../rules/v115.mjs"; // v1.1.5 (#4): requisitos del Ataque furtivo
@@ -1118,7 +1120,7 @@ export function initV114(ctx) {
       return null;
     }
     const sav = list(item.system?.activities).find((a) => a.type === "save");
-    const dc = Number(sav?.save?.dc?.value) || Number(actor.system?.attributes?.spell?.dc) || 13;
+    const dc = (sav ? saveDcOf(sav, { actor, item }).dc : null) || Number(actor.system?.attributes?.spell?.dc) || 13; // v1.1.13
     return { regionId: region.id, sceneId: region.parent?.id, rule, dc, ability: rule.save?.ability ?? null, sourceActorId: actor.id, source: actor.name, spell: item.name, itemId: item.id };
   }
   const zoneTokens = (zone) => { const sc = game.scenes.get(zone.sceneId); const r = sc?.regions?.get(zone.regionId); return r ? sc.tokens.filter((t) => t.actor && ctx.tokenInRegion(t, r)) : []; };
@@ -1180,8 +1182,8 @@ export function initV114(ctx) {
   async function followUpSave(tok, effect, f) {
     const item = await fromUuid(f.itemUuid).catch(() => null);
     const act = item?.system?.activities?.get?.(f.activityId) ?? null;
-    const ability = [...(act?.save?.ability ?? [])][0] ?? "con";
-    const dc = Number(act?.save?.dc?.value) || 12;
+    const ability = [...(act?.save?.ability ?? [])][0] ?? f.ability ?? "con";
+    const dc = saveDcOf(act, { item }).dc || Number(f.dc) || 12; // v1.1.13: si la criatura ya no está, la CD guardada
     let total = null, by = "ejecutor";
     if (ctx.isPC(tok)) { const r = await ctx.combatApi()?.rollPcSave?.(tok.actor, tok, { ability, dc, what: `${item?.name ?? effect.name}: segunda salvación` }); total = r?.total ?? null; by = r?.by ?? by; }
     else { const res = await tok.actor.rollSavingThrow({ ability, target: dc }, { configure: false }, { create: true }); total = (Array.isArray(res) ? res[0] : res)?.total ?? null; }
@@ -1189,7 +1191,7 @@ export function initV114(ctx) {
     await tok.actor.deleteEmbeddedDocuments("ActiveEffect", [effect.id], { [MOD]: { v114: "follow-up" } }).catch(() => {});
     let made = [];
     if (!ok) {
-      made = act ? await ctx.combatApi()?.activityEffects?.(act, tok.actor, { why: `${item?.name}: segunda salvación fallada` }).catch(() => []) ?? [] : [];
+      made = act ? await ctx.combatApi()?.activityEffects?.(act, tok.actor, { why: `${item?.name}: segunda salvación fallada`, extraFlags: { followUpFinal: true } }).catch(() => []) ?? [] : [];
       if (!made.length && /petrif/i.test(`${act?.name ?? ""} ${item?.name ?? ""} ${textOf(item)}`)) { await tok.actor.toggleStatusEffect("petrified", { active: true }).catch(() => {}); made = ["Petrificado"]; }
     }
     await ctx.addEvent({ type: "follow-up-save", actor: tok.name, item: item?.name ?? null, ability, dc, total, ok, by, applied: made });
@@ -1590,13 +1592,17 @@ export function initV114(ctx) {
       const src = originItemOf(effect);
       // 15: estado de una actividad con seguimiento (Mirada petrificante: Apresado y repite la salvación al final de su
       // siguiente turno; si falla otra vez, la segunda fase). Lo programa el módulo.
-      if (src && src.parent?.type !== "character" && effect.statuses?.size && !effect.flags?.[MOD]?.followUp) {
+      if (src && src.parent?.type !== "character" && effect.statuses?.size && !effect.flags?.[MOD]?.followUp
+        && !effect.flags?.[MOD]?.followUpFinal && !effect.flags?.[MOD]?.sleep) { // v1.1.13: la segunda fase (Petrificado) no se vuelve a programar
         const acts = list(src.system?.activities);
-        const fu = acts.find((a, i) => V114.isFollowUpActivity({ name: a.name ?? "", activationType: a.activation?.type ?? "", siblings: acts.length, isFirst: i === 0 }));
+        const fu = acts.find((a, i) => V114.isFollowUpActivity({ name: a.name ?? "", activationType: a.activation?.type ?? "", siblings: acts.length, isFirst: i === 0, type: a.type }))
+          // v1.1.13: las dos fases en la misma actividad (Gorgona, Dragón de plata): repite esa misma salvación.
+          ?? acts.find((a) => a.id === effect.flags?.[MOD]?.activityId && a.type === "save"
+            && V1113.failurePhases(list(a.effects).map((r) => [...((r?.effect ?? src.effects?.get?.(r?._id ?? r?.id))?.statuses ?? [])]), textOf(src)));
         const tok = fu ? ctx.tokensOfActor(actor)?.[0] : null;
         const c = tok ? ctx.combatOfToken(tok) : null;
         if (fu && c) {
-          actor.updateEmbeddedDocuments("ActiveEffect", [{ _id: effect.id, ...V114.noCoreExpiry(), [`flags.${MOD}.followUp`]: { itemUuid: src.uuid, activityId: fu.id, bearerId: tok.id, createdRound: c.round, createdTurn: c.turn } }], { [MOD]: { v114: "follow-up" } })
+          actor.updateEmbeddedDocuments("ActiveEffect", [{ _id: effect.id, ...V114.noCoreExpiry(), [`flags.${MOD}.followUp`]: { itemUuid: src.uuid, activityId: fu.id, dc: saveDcOf(fu, { item: src }).dc, ability: [...(fu.save?.ability ?? [])][0] ?? "con", bearerId: tok.id, createdRound: c.round, createdTurn: c.turn } }], { [MOD]: { v114: "follow-up" } })
             .then(() => ctx.addEvent({ type: "follow-up-scheduled", actor: actor.name, effect: effect.name, item: src.name, activity: fu.name ?? fu.id, rule: "repite la salvación al final de su siguiente turno" })).catch(() => {});
           return;
         }

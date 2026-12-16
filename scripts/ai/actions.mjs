@@ -15,6 +15,7 @@ import * as V114 from "../rules/v114.mjs"; // v1.1.4
 import * as V117 from "../rules/v117.mjs"; // v1.1.7
 import * as V119 from "../rules/v119.mjs"; // v1.1.9 (#16)
 import * as V1112 from "../rules/v1112.mjs"; // v1.1.12 (#11: habilidades por datos)
+import * as V1113 from "../rules/v1113.mjs"; // v1.1.13 (CD única, recarga, uso de habilidades)
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -61,12 +62,13 @@ export function initAiActions(ctx) {
     return typeof bp.description === "string" ? bp.description : bp.system?.description?.value ?? "";
   }
   /** v1.1.12 (#11): nivel al que lanza el rasgo de origen («cast» con spell.level) un conjuro guardado en la ficha. */
-  function castSourceLevel(actor, item) {
+  const castSourceLevel = (actor, item) => Number(castSource(actor, item)?.activity?.spell?.level) || null;
+  /** v1.1.13: rasgo y actividad «lanzar» de los que sale un conjuro guardado en la ficha ({ item, activity } o null). */
+  function castSource(actor, item) {
     const m = String(item?.flags?.dnd5e?.cachedFor ?? "").match(/Item\.([^.]+)\.Activity\.([^.]+)/);
-    if (!m) return null;
-    const src = actor?.items?.get?.(m[1]);
-    const a = src ? (src.system?.activities?.get?.(m[2]) ?? list(src.system?.activities).find((x) => x.id === m[2])) : null;
-    return Number(a?.spell?.level) || null;
+    const src = m ? actor?.items?.get?.(m[1]) : null;
+    const activity = src ? (src.system?.activities?.get?.(m[2]) ?? list(src.system?.activities).find((x) => x.id === m[2])) : null;
+    return activity ? { item: src, activity } : null;
   }
   /**
    * v1.1.12 (#11): opción de conjuro de un rasgo con actividad «lanzar» (Encantar de la Súcubo): el conjuro que el rasgo
@@ -162,17 +164,20 @@ export function initAiActions(ctx) {
       if (!["spell", "feat", "consumable", "weapon", "equipment"].includes(item.type)) continue;
       const level = item.type === "spell" ? Number(item.system?.level) || 0 : 0;
       const acts = list(item.system?.activities);
+      // v1.1.13: la activación de un conjuro que sale de un rasgo es la del rasgo (Lentitud del Gólem de piedra: adicional).
+      const src = castSource(actor, item);
       for (const a of acts) {
         if (!["attack", "save", "damage", "heal"].includes(a.type)) continue;
+        const activation = src?.activity?.activation?.type || a.activation?.type || "action";
         // v1.1.4 (#15): la actividad de seguimiento (Basilisco: "Mirada petrificante / Second Save") nunca es una acción.
-        if (V114.isFollowUpActivity({ name: a.name ?? "", activationType: a.activation?.type ?? "", siblings: acts.length, isFirst: acts.indexOf(a) === 0 })) {
+        if (V114.isFollowUpActivity({ name: a.name ?? "", activationType: a.activation?.type ?? "", siblings: acts.length, isFirst: acts.indexOf(a) === 0, type: a.type })) {
           noteFiltered(actor, item, a, { family: "follow-up", source: "datos", why: "actividad de seguimiento (la programa la primera)" });
           continue;
         }
         // v1.1.1 (punto 20, log E): los rasgos "al morir" (Estallido mortal…) no son acciones; los lanza el ejecutor al morir.
         const death = isDeathTrait({ activationType: a.activation?.type ?? "", name: `${item.name} ${a.name ?? ""}`, description: `${item.flags?.babele?.originalPayload?.description ?? ""} ${item.system?.description?.value ?? ""}`, itemType: item.type });
         if (death !== deathOnly) continue;
-        if (!deathOnly && SKIP_ACTIVATION.has(a.activation?.type)) continue;
+        if (!deathOnly && SKIP_ACTIVATION.has(src ? activation : a.activation?.type)) continue;
         // v1.1.2 (puntos 10, 16, 21): rasgos reactivos o pasivos (Cubo de moco), drenar y curarse (Consumir vida, va por
         // drainOptions) y rasgos sin mecánica no se ofrecen como acciones.
         const fam = death ? { family: "on-death", source: "datos", params: {}, why: "rasgo al morir" } : familyOf(item, a);
@@ -192,13 +197,21 @@ export function initAiActions(ctx) {
           unavailable: cost?.unavailable ?? (conc && concentrating ? "ya se concentra en otro conjuro" : null),
           mode: rg.touch || (rg.rangeFt || 0) <= 5 ? (rg.self && area ? "ranged" : "melee") : "ranged", reachFt: rg.touch ? 5 : 5,
           rangeFt: rg.self ? 0 : rg.rangeFt || 5, longFt: rg.self ? 0 : rg.rangeFt || 5, self: !!rg.self,
-          onSave: a.damage?.onSave ?? "half", recharge: !!a.uses?.recovery?.some?.((r) => r?.period === "recharge"),
-          noDisadvantage: kind !== "attack", forcePlanB: true, activation: a.activation?.type ?? "action", // v1.1.4 (#9, #15)
+          onSave: a.damage?.onSave ?? "half", recharge: !!V1113.rechargeOf(item.system?.uses, a.uses), // v1.1.13: en los usos del objeto (compendio 2024) o de la actividad
+          noDisadvantage: kind !== "attack", forcePlanB: true, activation, // v1.1.4 (#9, #15)
+          isSpell: item.type === "spell", sourceItemId: src?.item?.id ?? null, usesSlot: cost?.type === "slot", limited: !!cost && cost.type !== "slot", // v1.1.13
           family: fam.family, familyWhy: fam.why, conditions: fam.params?.conditions ?? [] // v1.1.2 (punto 21)
         };
+        base.statuses = statusesOf(a).length ? statusesOf(a) : [...base.conditions]; // v1.1.13
+        // Lo que deja en el objetivo además del daño: estados, un efecto sin estado (Aliento debilitante) o un drenaje.
+        base.imposes = base.statuses.length ? base.statuses : list(a.effects).length ? ["efecto"]
+          : a.type === "save" && V119.drainRule({ identifier: item.system?.identifier ?? "", text: textOf(item) }) ? ["drenaje"] : [];
         // v1.1.12 (#11): requisitos del objetivo («Grappled by», «Charmed by»: Tentáculos del Chuul, Beso drenador) y nivel
         // del conjuro de un rasgo «lanzar» (Encantar → Dominar persona de nivel 8).
-        base.requires = V1112.targetRequirements(originalText(item), item.system?.description?.value ?? "");
+        { // v1.1.13: con los [[lookup …]] resueltos (Engullir: «agarrado por» solo está en target.affects.special)
+          const lk = (h) => V1113.resolveLookups(h, { activities: item.system?.activities, name: actor.name });
+          base.requires = V1112.targetRequirements(lk(originalText(item)), lk(item.system?.description?.value ?? ""));
+        }
         const srcLevel = castSourceLevel(actor, item);
         if (srcLevel) base.spellLevel = Math.max(level, srcLevel);
         base.avg = avgAt(a);
@@ -224,7 +237,7 @@ export function initAiActions(ctx) {
       const save = acts.find((a) => a.type === "save") ?? null;
       const cost = costOf(actor, item, heal);
       if (cost?.unavailable) continue;
-      out.push({ item, heal, save, params: { ...fam.params, dc: Number(save?.save?.dc?.value) || fam.params.dc || 10, ability: [...(save?.save?.ability ?? [])][0] ?? fam.params.ability ?? "con" },
+      out.push({ item, heal, save, params: { ...fam.params, dc: (save ? V1113.saveDcOf(save, { item, actor }).dc : null) || fam.params.dc || 10, ability: [...(save?.save?.ability ?? [])][0] ?? fam.params.ability ?? "con" },
         cost, activation: heal.activation?.type ?? "action", name: item.name, label: item.name, why: fam.why, source: fam.source });
     }
     return out;
@@ -346,6 +359,9 @@ export function initAiActions(ctx) {
     const prep = prepareCast(actor, pick, { targetHp: targets.length === 1 ? ctx.hpOf(targets[0]).value : null });
     if (!prep) { await ctx.addEvent({ type: "ai-cast-skip", npc: token.name, spell: pick.label, why: "sin espacio" }); return "sin-espacio"; }
     const a = pick.activity;
+    // v1.1.13: CD única (rules/v1113.mjs). Sin CD no se lanza ni se gasta: antes contaba como «todos fallan».
+    const { dc, from: dcFrom } = pick.kind === "save" ? V1113.saveDcOf(a, { actor, item: pick.item }) : { dc: null, from: null };
+    if (pick.kind === "save" && !dc) { await ctx.addEvent({ type: "ai-cast-skip", npc: token.name, spell: pick.label, why: `sin CD (${dcFrom})` }); return "sin-cd"; }
     // v1.1.1 (puntos 17 y 23): no se cuenta a quien ya tiene todos los estados del efecto o es inmune a él (Dormir sobre un
     // PJ dormido o con "Sleep" en sus inmunidades). Si no queda nadie, no se lanza (y no se gasta).
     const applied = statusesOf(a).length ? statusesOf(a) : [...(pick.conditions ?? [])]; // v1.1.2 (punto 12): estados del texto
@@ -354,6 +370,7 @@ export function initAiActions(ctx) {
       const useful = targets.filter((t) => {
         const imm = conditionImmunities(t.actor?.system?.traits?.ci ?? {}, list(t.actor?.items).filter((i) => i.type === "feat").map((i) => `${i.flags?.babele?.originalPayload?.description ?? ""} ${i.system?.description?.value ?? ""}`));
         if (immunityBlocks(imm, { statuses: applied, name: sleeps ? "sleep" : "", sourceName: pick.name })) return false;
+        if (applied.length && t.actor?.statuses?.has?.("petrified")) return false; // v1.1.13: ya es de piedra
         return !(applied.length && applied.every((st) => t.actor?.statuses?.has?.(st)));
       });
       if (useful.length < targets.length) await ctx.addEvent({ type: "ai-cast-filter", npc: token.name, spell: pick.label, removed: targets.filter((t) => !useful.includes(t)).map((t) => t.name), why: "ya lo tiene o es inmune" });
@@ -392,7 +409,6 @@ export function initAiActions(ctx) {
     }
     const abilities = [...(a.save?.ability ?? [])].filter(Boolean);
     const ability = abilities[0] ?? "dex";
-    const dc = Number(a.save?.dc?.value) || null;
     // Salvaciones a la vez (los jugadores tiran en su navegador con un solo plazo).
     const saves = pick.kind === "save"
       ? await Promise.all(targets.map((t) => (ctx.isPC(t) && combatApi?.rollPcSave
@@ -421,7 +437,7 @@ export function initAiActions(ctx) {
       let effs = [];
       if (combatApi?.activityEffects && (pick.kind !== "save" || !success || list(a.effects).some((r) => r?.onSave))) {
         // v1.1.1: vínculo con la concentración del lanzador (punto 21) y Dormir 2024 (punto 17: segunda salvación).
-        const extraFlags = { ...(conc ? { concOf: conc.uuid } : {}), ...(sleeps ? { sleep: { stage: 1, dc, ability } } : {}) };
+        const extraFlags = { ...(conc ? { concOf: conc.uuid } : {}), ...(sleeps && !hasFollowUp(pick.item, a) ? { sleep: { stage: 1, dc, ability } } : {}) };
         effs = await combatApi.activityEffects(a, t.actor, { success: pick.kind === "save" && success, why: `${token.name}: ${pick.name}`, extraFlags }).catch(() => []);
       }
       // v1.1.2 (punto 12): salvación con estado que solo está en el texto (Encantar): si falla, el estado (con inmunidades).
@@ -430,10 +446,17 @@ export function initAiActions(ctx) {
       results.push(`${t.name}: ${[svTxt, hasDamage ? `${dmg} de daño` : "", effs.length ? effs.join(", ") : ""].filter(Boolean).join(", ")}`);
     }
     await ctx.addEvent({ type: "ai-cast", npc: token.name, spell: pick.label, kind: pick.kind, family: pick.family ?? null, familyWhy: pick.familyWhy ?? null, level: prep.slotLevel, scaling: prep.scaling, paid, area: areaInfo ?? null,
-      dc, ability: pick.kind === "save" ? ability : null, total, types, targets: results, reason, concentration: !!pick.concentration });
+      dc, dcFrom, ability: pick.kind === "save" ? ability : null, total, types, targets: results, reason, concentration: !!pick.concentration });
     await ctx.say(scene, `<p>${esc(token.name)} usa <b>${esc(pick.name)}</b>${lvTxt}${areaInfo ? ` (área: ${names.length} objetivo${names.length > 1 ? "s" : ""})` : ""}${hasDamage ? `, ${total} de daño${types.length ? ` ${esc([...new Set(types)].join("/"))}` : ""}` : ""}: ${esc(results.join("; "))}.</p>`);
     for (const t of targets) { try { await ctx.checkEndFor?.(t); } catch (err) { /* nada */ } }
     return "lanza";
+  }
+
+  /** v1.1.13: ¿tiene la habilidad una segunda salvación programada por el módulo (actividad de seguimiento o dos fases)? */
+  function hasFollowUp(item, a) {
+    const acts = list(item?.system?.activities);
+    return acts.some((x, i) => x !== a && V114.isFollowUpActivity({ name: x.name ?? "", activationType: x.activation?.type ?? "", siblings: acts.length, isFirst: i === 0, type: x.type }))
+      || !!V1113.failurePhases(list(a.effects).map((r) => [...((r?.effect ?? item?.effects?.get?.(r?._id ?? r?.id))?.statuses ?? [])]), textOf(item));
   }
 
   /** v1.1.2 (punto 12): aplica estados (sin efecto en la actividad) respetando las inmunidades. Devuelve los aplicados. */
@@ -463,11 +486,13 @@ export function initAiActions(ctx) {
     info = { ...info, conditions: V117.conditionList(info?.conditions) };
     // v1.1.12 (#11): la CD de los datos de la actividad manda sobre la del texto (la traducción la pierde: «CD ,»).
     const sa = list(item?.system?.activities).find((x) => x.type === "save");
-    const dcData = Number(sa?.save?.dc?.value) || null;
-    if (dcData) info.dc = dcData;
+    const dcData = sa ? V1113.saveDcOf(sa, { actor: token.actor, item }) : { dc: null, from: "texto" };
+    if (dcData.dc) info.dc = dcData.dc;
+    // v1.1.13: la característica también sale de los datos (Doppelgänger: el turno se cortaba con «toUpperCase»).
+    info.ability = [...(sa?.save?.ability ?? [])][0] ?? info.ability ?? "wis";
     if (!info.conditions.length && sa) info.conditions = statusesOf(sa);
     if (!info.dc || !info.conditions.length) {
-      await ctx.addEvent({ type: "ai-use", npc: token.name, trait: item.name, family: "save-condition", target: t.name, skipped: true, why: !info.dc ? "sin CD en el texto" : "sin estados en el texto" });
+      await ctx.addEvent({ type: "ai-use", npc: token.name, trait: item.name, family: "save-condition", target: t.name, skipped: true, why: !info.dc ? "sin CD en los datos ni en el texto" : "sin estados en los datos ni en el texto" });
       return null;
     }
     const sv = ctx.isPC(t) && combatApi?.rollPcSave
@@ -475,7 +500,7 @@ export function initAiActions(ctx) {
       : await npcSaveRoll(t.actor, info.ability, info.dc, info.conditions).catch(() => ({ total: null }));
     const success = sv?.total !== null && sv?.total !== undefined && sv.total >= info.dc;
     const effs = success ? [] : await applyConditions(t, info.conditions, `${token.name}: ${item.name}`);
-    await ctx.addEvent({ type: "ai-use", npc: token.name, trait: item.name, family: "save-condition", why: info.why, target: t.name, ability: info.ability, dc: info.dc, save: sv?.total ?? null, saved: success, applied: effs });
+    await ctx.addEvent({ type: "ai-use", npc: token.name, trait: item.name, family: "save-condition", why: info.why, target: t.name, ability: info.ability, dc: info.dc, dcFrom: dcData.from, save: sv?.total ?? null, saved: success, applied: effs });
     await ctx.say(scene, `<p>${esc(token.name)} usa <b>${esc(item.name)}</b> sobre ${esc(t.name)}: ${info.ability.toUpperCase()} ${sv?.total ?? "?"} vs CD ${info.dc} → ${success ? "salva" : `falla${effs.length ? ` (${esc(effs.join(", "))})` : ""}`}.</p>`);
     return success ? "salva" : "estado";
   }
@@ -510,5 +535,6 @@ export function initAiActions(ctx) {
 
   return { castOptions, prepareCast, payCost, beginConcentration, cast, freeSlots, areaOf, rangeOf, costOf, defenseOptions, hasBonusDisengage,
     familyOf, drainOptions, drainHeal, textConditionTrait, useConditionTrait, traitCanUse, // v1.1.2
-    castOptionForFeature, originalText }; // v1.1.12
+    castOptionForFeature, originalText, // v1.1.12
+    statusesOf }; // v1.1.13
 }

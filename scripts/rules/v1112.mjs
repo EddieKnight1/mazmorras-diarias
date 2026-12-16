@@ -9,6 +9,7 @@
 import { acReactionBonus } from "../ai/tactics.mjs";
 import { isDeathTrait } from "./v111.mjs";
 import { isFollowUpActivity } from "./v114.mjs";
+import { conditionsFromText } from "./v112.mjs";
 
 const lc = (v) => String(v ?? "").toLowerCase();
 const num = (v, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d);
@@ -16,7 +17,7 @@ const asArray = (v) => (Array.isArray(v) ? v : v == null ? [] : typeof v === "ob
 const plain = (html) => String(html ?? "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
 const ABILITIES = ["str", "dex", "con", "int", "wis", "cha"];
 
-export const AUDIT_VERSION = 1;
+export const AUDIT_VERSION = 2; // v1.1.13: auras y daños posteriores, fuera
 
 /* ======================= 11: CD de una salvación por los datos ======================= */
 
@@ -24,27 +25,31 @@ export const AUDIT_VERSION = 1;
  * CD de la salvación de una actividad, solo con los datos (backlog 1.1.12 #11). En Foundry dnd5e ya la calcula en
  * `save.dc.value`; esto sirve para los datos en bruto (auditoría, compendio) y como respaldo.
  * Orden: valor calculado → número en la fórmula → CD de conjuros (cálculo «spellcasting» o «@attributes.spell.dc») →
- * 8 + modificador de la característica del cálculo + competencia (fórmula «8 + @mod + @prof» o vacía).
+ * 8 + modificador de la característica del cálculo + competencia (fórmula «8 + @mod + @prof» o vacía). Respaldo completo: rules/v1113.mjs (saveDcOf).
  * @param {{ dc?: { value?: number, calculation?: string, formula?: string } }} save
  * @param {{ mods?: Record<string, number>, prof?: number, spellDc?: number|null, spellAbility?: string|null }} actor
  * @returns {{ dc: number|null, from: string }}
  */
-export function resolveSaveDc(save = {}, { mods = {}, prof = 2, spellDc = null, spellAbility = null } = {}) {
+export function resolveSaveDc(save = {}, { mods = {}, prof = 2, spellDc = null, spellAbility = null, isSpell = false } = {}) {
   const dc = save?.dc ?? {};
   if (num(dc.value) > 0) return { dc: num(dc.value), from: "valor" };
   const f = String(dc.formula ?? "").trim();
-  if (/^\d+$/.test(f)) return { dc: Number(f), from: "número" };
-  const calc = lc(dc.calculation);
-  if (calc === "spellcasting" || /@attributes\.spell\.dc/.test(f)) {
-    if (num(spellDc) > 0) return { dc: num(spellDc), from: "CD de conjuros" };
-    if (spellAbility && ABILITIES.includes(spellAbility)) return { dc: 8 + num(mods[spellAbility]) + num(prof, 2), from: "CD de conjuros (calculada)" };
-    return { dc: null, from: "sin CD de conjuros" };
+  // v1.1.13: como dnd5e 6.1.2 (save-data.mjs): con «cálculo» manda la característica y la fórmula se ignora (el Aliento de
+  // fuego de los dragones rojos trae un «11» que no es su CD). «initial» = conjuros en un conjuro, fórmula en lo demás.
+  let calc = lc(dc.calculation);
+  if (calc === "initial") calc = isSpell ? "spellcasting" : "";
+  const ownSpellDc = num(spellDc) > 0 ? num(spellDc) : ABILITIES.includes(spellAbility) ? 8 + num(mods[spellAbility]) + num(prof, 2) : null;
+  if (calc === "spellcasting") return ownSpellDc ? { dc: ownSpellDc, from: "CD de conjuros" } : { dc: null, from: "sin CD de conjuros" };
+  if (/^\d+$/.test(f) && !calc) return Number(f) > 0 ? { dc: Number(f), from: "número" } : { dc: null, from: "CD 0" };
+  if (/@attributes\.spell\.dc/.test(f) && !calc) {
+    if (!ownSpellDc) return { dc: null, from: "sin CD de conjuros" };
+    const v = f.replace(/@attributes\.spell\.dc/g, String(ownSpellDc)).replace(/\s/g, "");
+    return /^[\d+\-]+$/.test(v) ? { dc: v.split(/(?=[+-])/).reduce((a, x) => a + Number(x), 0), from: "CD de conjuros ± N" } : { dc: ownSpellDc, from: "CD de conjuros" };
   }
-  if (ABILITIES.includes(calc) && !f) return { dc: 8 + num(mods[calc]) + num(prof, 2), from: `8 + ${calc} + comp.` };
-  // Fórmula con @mod / @prof (la calcula dnd5e en la ficha): @mod es el de la característica del cálculo o, sin ella, la
-  // mejor de Fue/Des (aproximación solo para los datos en bruto; en Foundry manda save.dc.value).
+  if (ABILITIES.includes(calc)) return { dc: 8 + num(mods[calc]) + num(prof, 2), from: `8 + ${calc} + comp.` };
+  // Fórmula con @mod / @prof sin cálculo: @mod es el de la primera característica de la salvación (getter `ability` de dnd5e).
   if (f && /^[\d\s+\-@a-z.]+$/i.test(f) && /@(mod|prof)/i.test(f)) {
-    const mod = ABILITIES.includes(calc) ? num(mods[calc]) : Math.max(num(mods.str), num(mods.dex));
+    const mod = num(mods[asArray(save?.ability)[0]]);
     const expr = f.replace(/@mod/gi, String(mod)).replace(/@prof/gi, String(num(prof, 2)));
     if (/^[\d\s+\-]+$/.test(expr)) {
       const v = expr.replace(/\s/g, "").split(/(?=[+-])/).reduce((a, x) => a + Number(x), 0);
@@ -66,7 +71,7 @@ export function profByCr(cr) {
 
 /* ======================= 11: requisitos del objetivo en el texto ======================= */
 
-const REQ_EN = { grappled: /\bgrappled by\b/i, charmed: /\bcharmed by\b/i, restrained: /\brestrained by\b/i, prone: /\b(?:that is|who is) prone\b/i, frightened: /\bfrightened of\b/i };
+const REQ_EN = { grappled: /\bgrappled by\b/i, charmed: /\bcharmed by\b/i, restrained: /\brestrained by\b/i, prone: /\b(?:that is|who is) prone\b|\bthat has the (?:&(?:amp;)?Reference\[)?prone\b/i, frightened: /\bfrightened of\b/i };
 const REQ_ES = { grappled: /\b(?:agarrad[oa]|apresad[oa]|atrapad[oa])\b[^.]{0,30}\bpor\b/i, charmed: /\b(?:encantad[oa]|hechizad[oa])\b[^.]{0,30}\bpor\b/i, restrained: /\b(?:apresad[oa]|inmovilizad[oa]|neutralizad[oa])\b[^.]{0,30}\bpor\b/i };
 
 /**
@@ -82,7 +87,8 @@ export function targetRequirements(originalHtml = "", translatedHtml = "") {
   const en = first(originalHtml);
   const out = new Set();
   if (en) { for (const [st, re] of Object.entries(REQ_EN)) if (re.test(en)) out.add(st); }
-  if (!out.size && !en) { const es = first(translatedHtml); for (const [st, re] of Object.entries(REQ_ES)) if (re.test(es)) out.add(st); }
+  // v1.1.13: sin original de Babele la ficha puede estar en español o en inglés (las que no tienen traducción).
+  if (!out.size && !en) { const tr = first(translatedHtml); for (const REQ of [REQ_EN, REQ_ES]) for (const [st, re] of Object.entries(REQ)) if (re.test(tr)) out.add(st); }
   return [...out];
 }
 
@@ -165,7 +171,7 @@ const COMBAT_TYPES = new Set(["attack", "save", "damage", "heal"]);
  *                      linkedSpell (datos del conjuro enlazado de una actividad «cast»), dc ({ dc, from }), itemEffects }
  * @returns {{ status: "ok"|"ignorable"|"unsupported", why: string, kind: string }}
  */
-export function activityVerdict({ itemType = "feat", itemName = "", identifier = "", activity = {}, siblings = 1, isFirst = true, text = "", linkedSpell = null, dc = null, itemEffects = [], prof = 2 } = {}) {
+export function activityVerdict({ itemType = "feat", itemName = "", identifier = "", activity = {}, siblings = 1, isFirst = true, text = "", linkedSpell = null, dc = null, itemEffects = [], prof = 2, rider = false } = {}) {
   const type = activity?.type ?? "utility";
   const act = lc(activity?.activation?.type ?? "");
   const name = `${itemName} ${activity?.name ?? ""}`;
@@ -174,7 +180,7 @@ export function activityVerdict({ itemType = "feat", itemName = "", identifier =
   const statuses = effectStatuses(activity, itemEffects);
   const R = (status, why, kind = type) => ({ status, why, kind });
   if (identifier === "multiattack" || /^(multiattack|multiataque)\b/i.test(itemName)) return R("ok", "multiataque", "multiattack");
-  if (isFollowUpActivity({ name: activity?.name ?? "", activationType: act, siblings, isFirst })) return R("ok", "seguimiento (lo programa la primera actividad)", "follow-up");
+  if (isFollowUpActivity({ name: activity?.name ?? "", activationType: act, siblings, isFirst, type })) return R("ok", "seguimiento (lo programa la primera actividad)", "follow-up");
   if (LEGENDARY.has(act)) return R("unsupported", "acción legendaria o de guarida", "legendary");
   if (["turnstart", "turnend"].includes(act)) return COMBAT_TYPES.has(type) ? R("unsupported", "aura o efecto de inicio/fin de turno", "aura") : R("ignorable", "efecto de turno sin mecánica");
   if (["minute", "hour", "day", "crew"].includes(act)) return R("ignorable", "activación fuera de combate");
@@ -188,9 +194,14 @@ export function activityVerdict({ itemType = "feat", itemName = "", identifier =
     if (act === "special" || act === "" || act === "none") {
       if (isDeathTrait({ activationType: act, name, description: text, itemType })) return R("ok", "al morir", "on-death");
     }
+    // v1.1.13: con CD no basta: la IA no sabe disparar una salvación sin activación (aura «empieza su turno a 10 ft»: Hedor del
+    // Hezrou). Vale si es la consecuencia de un ataque del mismo objeto (Garra del Necrófago). Antes se daba por jugable.
+    if (["", "none", "special"].includes(act) && !rider) return R("unsupported", "aura o salvación que no es una acción", "aura");
+    if (!asArray(activity?.damage?.parts).length && !effects.length && !conditionsFromText(text).length) return R("ignorable", "salvación sin daño ni estado");
     if (!dc?.dc) return R("unsupported", `salvación sin CD en los datos (${dc?.from ?? "sin datos"})`);
     return R("ok", `salvación (CD ${dc.dc}, ${dc.from})${statuses.length ? `, estados: ${statuses.join(", ")}` : ""}`);
   }
+  if (type === "damage" && ["", "none"].includes(act) && !isFirst && !rider && !isDeathTrait({ activationType: act, name, description: text, itemType })) return R("unsupported", "daño posterior (al engullido, por turno)", "aura"); // v1.1.13
   if (type === "damage" || type === "heal") {
     if ((act === "special" || act === "") && isDeathTrait({ activationType: act, name, description: text, itemType })) return R("ok", "al morir", "on-death");
     return R("ok", type === "heal" ? "curación" : "daño automático");
@@ -199,7 +210,10 @@ export function activityVerdict({ itemType = "feat", itemName = "", identifier =
     if (!linkedSpell) return R("unsupported", "lanza un conjuro que no está en la ficha", "cast");
     if (NON_COMBAT_SPELLS.has(lc(linkedSpell.system?.identifier))) return R("ignorable", `lanza ${linkedSpell.name}: sin efecto en combate`, "cast");
     const acts = asArray(linkedSpell.system?.activities);
-    const combat = acts.find((a) => COMBAT_TYPES.has(a?.type));
+    // v1.1.13: una salvación sin daño, efecto ni estado (Telekinesis) no se puede resolver: antes contaba como jugable.
+    const resolves = (a) => a?.type !== "save" || asArray(a.damage?.parts).length || asArray(a.effects).length || conditionsFromText(linkedSpell.system?.description?.value ?? "").length;
+    const combat = acts.find((a) => COMBAT_TYPES.has(a?.type) && resolves(a));
+    if (!combat && acts.some((a) => a?.type === "save")) return R("unsupported", `lanza ${linkedSpell.name}: salvación sin efecto en los datos`, "cast");
     if (combat) return R("ok", `lanza ${linkedSpell.name} (${combat.type})`, "cast");
     const ut = utilityVerdict(linkedSpell.name, acts.flatMap((a) => effectStatuses(a, asArray(linkedSpell.effects))), acts.some((a) => asArray(a?.effects).length), plain(linkedSpell.system?.description?.value));
     return { ...ut, why: `lanza ${linkedSpell.name}: ${ut.why}`, kind: "cast" };
@@ -273,8 +287,8 @@ export function auditActor(actor = {}, { spellDc = null } = {}) {
     if (!acts.length) { if (item.type === "feat") passive += 1; continue; }
     acts.forEach((a, i) => {
       const linked = a?.type === "cast" ? linkedSpellOf(items, item._id ?? item.id, a) : null;
-      const dc = a?.type === "save" ? resolveSaveDc(a.save, { mods, prof, spellDc, spellAbility }) : null;
-      const v = activityVerdict({ itemType: item.type, itemName: item.name, identifier: item.system?.identifier ?? "", activity: a, siblings: acts.length, isFirst: i === 0, text, linkedSpell: linked, dc, itemEffects: asArray(item.effects), prof });
+      const dc = a?.type === "save" ? resolveSaveDc(a.save, { mods, prof, spellDc, spellAbility, isSpell: item.type === "spell" }) : null;
+      const v = activityVerdict({ itemType: item.type, itemName: item.name, identifier: item.system?.identifier ?? "", activity: a, siblings: acts.length, isFirst: i === 0, text, linkedSpell: linked, dc, itemEffects: asArray(item.effects), prof, rider: acts.some((x) => x?.type === "attack") });
       abilities.push({ item: item.name, activity: a?.name || a?.type, type: a?.type, activation: a?.activation?.type ?? "", ...v,
         requires: ["save", "damage"].includes(a?.type) || a?.type === "cast" ? targetRequirements(original || (actor.flags?.babele ? "" : item.system?.description?.value), item.system?.description?.value) : [] });
     });

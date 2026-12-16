@@ -226,14 +226,21 @@ export function inArea(shape, { sizeFt = 20, widthFt = 5, origin = null, center 
  * Peso de los aliados: táctico (Int ≥ 10) descarta cualquier sitio con aliados; astuto 0,5; instinto 0.
  * Devuelve { center, enemies: [ids], allies: [ids], score } o null si no alcanza a minEnemies.
  */
-export function bestAreaPlacement({ enemies = [], allies = [], caster, rangeFt = 0, shape = "sphere", sizeFt = 20, widthFt = 5, int = 10, minEnemies = 2, canHit = null } = {}) {
+export function bestAreaPlacement({ enemies = [], allies = [], caster, rangeFt = 0, shape = "sphere", sizeFt = 20, widthFt = 5, int = 10, minEnemies = 2, canHit = null, avoidAllies = false } = {}) {
   if (!caster || !enemies.length) return null;
   const tier = tacticTier(int);
-  const allyW = tier === "tactico" ? Infinity : tier === "astuto" ? 0.5 : 0;
+  const allyW = avoidAllies || tier === "tactico" ? Infinity : tier === "astuto" ? 0.5 : 0;
   const selfOrigin = ["cone", "line"].includes(shape) || !(Number(rangeFt) > 0);
   const pts = [];
   for (const e of enemies) pts.push({ x: e.x, y: e.y });
   for (let i = 0; i < enemies.length; i++) for (let j = i + 1; j < enemies.length; j++) pts.push({ x: (enemies[i].x + enemies[j].x) / 2, y: (enemies[i].y + enemies[j].y) / 2 });
+  // v1.1.13: un cono o una línea también se puede apuntar un poco al lado del objetivo para no pillar a un aliado.
+  if (["cone", "line"].includes(shape) && allies.length) {
+    for (const e of enemies) for (const deg of shape === "cone" ? [-24, -16, -8, 8, 16, 24] : [-6, -3, 3, 6]) {
+      const r = (deg * Math.PI) / 180, dx = e.x - caster.x, dy = e.y - caster.y;
+      pts.push({ x: caster.x + dx * Math.cos(r) - dy * Math.sin(r), y: caster.y + dx * Math.sin(r) + dy * Math.cos(r) });
+    }
+  }
   let best = null;
   for (const p of pts) {
     let center = p;
@@ -245,8 +252,11 @@ export function bestAreaPlacement({ enemies = [], allies = [], caster, rangeFt =
       center = { x: caster.x, y: caster.y };
     } else if (Math.hypot(p.x - caster.x, p.y - caster.y) > rangeFt + 0.01) continue;
     const geo = { sizeFt, widthFt, origin: caster, center };
-    const hitE = enemies.filter((e) => inArea(shape, geo, e) && (!canHit || canHit(center, e)));
-    const hitA = allies.filter((a) => inArea(shape, geo, a) && (!canHit || canHit(center, a)));
+    // v1.1.13: el origen de un cono o una línea es el lanzador: el muro que protege es el que hay entre él y la víctima (se
+    // miraba entre el objetivo y sí mismo, así que el aliento cruzaba paredes).
+    const origin = ["cone", "line"].includes(shape) ? caster : center;
+    const hitE = enemies.filter((e) => inArea(shape, geo, e) && (!canHit || canHit(origin, e)));
+    const hitA = allies.filter((a) => inArea(shape, geo, a) && (!canHit || canHit(origin, a)));
     if (hitE.length < minEnemies) continue;
     if (hitA.length && allyW === Infinity) continue;
     const score = hitE.length - hitA.length * allyW;

@@ -207,7 +207,7 @@ export function riderConditionMet(cond, { hp = null, size = null } = {}) {
 
 /* ======================= 15: actividades de seguimiento ======================= */
 
-const FOLLOWUP_RE = /\b(second (?:save|failure|saving throw)|repeat(?:ed)? save|follow[- ]?up|segunda (?:salvaci[oó]n|tirada)|repetir (?:la )?salvaci[oó]n)\b/i;
+const FOLLOWUP_RE = /\b((?:second|2nd) (?:save|failure|saving throw)|repeat(?:ed)? save|follow[- ]?up|segunda (?:salvaci[oó]n|tirada)|repetir (?:la )?salvaci[oó]n)\b/i;
 
 /**
  * ¿Una actividad es el seguimiento de otra (la "segunda salvación" de la Mirada petrificante del Basilisco), que no se
@@ -215,8 +215,10 @@ const FOLLOWUP_RE = /\b(second (?:save|failure|saving throw)|repeat(?:ed)? save|
  * principal) y el nombre de la actividad (log 2: "Mirada petrificante / Second Save").
  * @param {{ name?: string, activationType?: string, siblings?: number, isFirst?: boolean }} a
  */
-export function isFollowUpActivity({ name = "", activationType = "", siblings = 1, isFirst = true } = {}) {
+export function isFollowUpActivity({ name = "", activationType = "", siblings = 1, isFirst = true, type = "" } = {}) {
   if (siblings < 2 || isFirst) return false;
+  // v1.1.13: por los datos, sin depender del nombre (que se puede traducir): una salvación posterior al final del turno.
+  if (type === "save" && lc(activationType) === "turnend") return true;
   if (FOLLOWUP_RE.test(name)) return true;
   return ["none", "special", ""].includes(lc(activationType)) && /\b(second|segund)/i.test(name);
 }

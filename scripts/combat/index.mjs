@@ -12,6 +12,7 @@
 //   - api                           game.modules.get(MOD).api.combat
 // ctx: funciones internas de main.mjs (visión, estados, daño, chat, registro, rejilla…).
 
+import * as V1113 from "../rules/v1113.mjs"; // v1.1.13
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#15)
 import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#5)
@@ -156,16 +157,25 @@ export function initCombat(ctx) {
     const refs = list(activity?.effects);
     const out = [];
     const v = ctx.v111?.();
-    for (const ref of refs) {
-      const eff = ref?.effect ?? item?.effects?.get?.(ref?._id ?? ref?.id);
-      if (!eff || eff.transfer) continue;
+    const effOf = (ref) => ref?.effect ?? item?.effects?.get?.(ref?._id ?? ref?.id);
+    // v1.1.13: «Primer fallo / Segundo fallo» en una sola actividad: primero solo la primera fase; la segunda, al fallar la
+    // salvación del final de su siguiente turno (followUpFinal). Y la CD y la característica quedan en el efecto para las
+    // salvaciones que se repiten (antes no se guardaban y el PJ no volvía a tirar).
+    const phases = activity?.type === "save" ? V1113.failurePhases(refs.map((r) => [...(effOf(r)?.statuses ?? [])]), `${item?.flags?.babele?.originalPayload?.description ?? ""} ${descriptionOf(item)}`) : null;
+    const skipPhase = new Set(phases ? (extraFlags?.followUpFinal ? phases.first : phases.second) : []);
+    const save = activity?.save ? { saveDc: V1113.saveDcOf(activity, { item }).dc, saveAbility: [...(activity.save.ability ?? [])][0] ?? null, activityId: activity.id } : {};
+    for (const [i, ref] of refs.entries()) {
+      const eff = effOf(ref);
+      if (!eff || eff.transfer || skipPhase.has(i)) continue;
       if (success && !ref?.onSave) continue;
       const data = eff.toObject();
       delete data._id;
       data.origin = item?.uuid ?? data.origin;
       data.transfer = false;
       data.disabled = false;
-      data.flags = { ...(data.flags ?? {}), [MOD]: { ...(data.flags?.[MOD] ?? {}), applied: why || true, at: Date.now(), ...(extraFlags ?? {}) } };
+      data.flags = { ...(data.flags ?? {}), [MOD]: { ...(data.flags?.[MOD] ?? {}), applied: why || true, at: Date.now(), ...save, ...(extraFlags ?? {}) } };
+      // Petrificado no caduca solo (el de la Gorgona trae «1 turno» en los datos).
+      if (extraFlags?.followUpFinal && [...(data.statuses ?? [])].includes("petrified")) data.duration = { ...(data.duration ?? {}), value: null, expiry: null };
       // v1.1.1 (punto 30.1): inmunidad del objetivo (el hook de creación también lo bloquea; aquí se dice en el resultado).
       const statuses = [...(data.statuses ?? [])];
       const imm = v ? v.V.immunityBlocks(v.immunitiesOf(targetActor), { statuses, name: data.name, sourceName: item?.name ?? "" }) : null;
@@ -261,6 +271,10 @@ export function initCombat(ctx) {
       if (!midi?.used || !midi.saves) {
         for (const act of list(item.system?.activities)) {
           if (act.id === activity.id || act.type !== "save") continue;
+          // v1.1.13: la segunda salvación (Mordisco petrificante de la Cocatriz) la programa el módulo para más tarde: si se
+          // tiraba aquí, un solo mordisco petrificaba.
+          { const acts = list(item.system?.activities);
+            if (V114.isFollowUpActivity({ name: act.name ?? "", activationType: act.activation?.type ?? "", siblings: acts.length, isFirst: acts.indexOf(act) === 0, type: act.type })) continue; }
           if (ctx.isDead(tActor) || !ok()) break;
           const r = await pcSaveAgainst(act, tActor, targetToken, token, guard);
           if (r) notes.push(r);
@@ -290,7 +304,8 @@ export function initCombat(ctx) {
   async function pcSaveAgainst(act, tActor, tToken, source, guard = null) {
     const abilities = [...(act.save?.ability ?? [])].filter(Boolean);
     const ability = abilities[0] ?? "con";
-    const dc = Number(act.save?.dc?.value) || null;
+    const { dc } = V1113.saveDcOf(act, { actor: source?.actor ?? null }); // v1.1.13: CD única
+    if (!dc) { await ctx.addEvent({ type: "ai-cast-skip", npc: source?.name ?? null, spell: act.item?.name ?? act.name, why: "sin CD" }); return null; }
     const auto = ["str", "dex"].includes(ability) ? ctx.SAVE_AUTOFAIL.find((s) => ctx.hasStatus(tToken, s)) : null;
     let success = false, total = null, by = null;
     if (!auto) {
@@ -1750,7 +1765,7 @@ export function initCombat(ctx) {
               onHitUsed.add(key);
               const k = kindOf(a);
               if (k === "push" || k === "step") {
-                const dc = Number(a.save?.dc?.value) || null;
+                const { dc } = V1113.saveDcOf(a); // v1.1.13
                 await net.request("dg.combat", { op: "on-hit-move", kind: k, actorUuid: actor.uuid, targetUuid: tgt.uuid, feature: f.name, dc, ability: [...(a.save?.ability ?? [])][0] ?? "str", feet: 15 }, 30000).catch((e) => ui.notifications.warn(e.message));
                 return;
               }

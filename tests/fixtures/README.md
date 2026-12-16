@@ -8,3 +8,6 @@ efectos (estados) y actividades (tipo, activación, salvación, efectos, conjuro
 Contenido del SRD 5.2 de Wizards of the Coast, con licencia Creative Commons Attribution 4.0 International
 (https://creativecommons.org/licenses/by/4.0/). Se regenera con el script de la v1.1.12 descrito en
 `claude/backlog-1.1.12.md` (punto 11) y se audita con `node tools/audit-creatures.mjs [--detalle]`.
+
+v1.1.13: usos y recarga del objeto, alcance, área y daño medio, añadidos con `python3 tools/extend-fixture.py <dnd5e> <fixture>`
+(dnd5e release-6.1.2). `tests/live-creatures.mjs` los convierte en criaturas que juegan turnos.
