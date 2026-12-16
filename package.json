@@ -4,8 +4,9 @@
   "description": "Módulo de Foundry VTT: mazmorras diarias automáticas para D&D 5e.",
   "type": "module",
   "scripts": {
-    "test": "node tests/pure.test.mjs \"$PWD\" && node tests/v100.test.mjs \"$PWD\" && node tests/v101.test.mjs \"$PWD\" && node tests/v102.test.mjs \"$PWD\" && node tests/v110.test.mjs \"$PWD\" && node tests/v110-loot.test.mjs \"$PWD\" && node tests/v111.test.mjs \"$PWD\" && node tests/v112.test.mjs \"$PWD\" && node tests/v116.test.mjs \"$PWD\" && node tests/v1110.test.mjs \"$PWD\" && node tests/v1111.test.mjs \"$PWD\" && node tests/v1112.test.mjs \"$PWD\" && node tests/v1113.test.mjs \"$PWD\" && node tests/v1114.test.mjs \"$PWD\" > /dev/null && node tests/integration.test.mjs \"$PWD\" > /dev/null && node tests/v110-integration.test.mjs \"$PWD\" > /dev/null && node tests/v112-integration.test.mjs \"$PWD\" > /dev/null && node tests/v116-integration.test.mjs \"$PWD\" > /dev/null && node tests/v1113-turns.test.mjs \"$PWD\" > /dev/null && echo 'pruebas de integración: ok'",
-    "test:list": "node tools/check-test-list.mjs",
+    "test": "node tools/run-tests.mjs",
+    "release:check": "node tools/check-release.mjs",
+    "release:build": "node tools/build-delivery.mjs",
     "audit": "node tools/audit-creatures.mjs"
   }
 }

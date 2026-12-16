@@ -127,7 +127,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.13";
+const VERSION = "1.1.14";
 
 const state = {
   startedAt: Date.now(),

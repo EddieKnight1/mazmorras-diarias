@@ -25,6 +25,11 @@ que tiene una criatura se evalúa y se usa; lo que solo hace Midi-QOL no cuenta;
 - **Parada con la ficha traducida:** se lee el texto original de Babele.
 - Araña, Avispa y Ciempiés gigantes: el catálogo podía coger la versión invocada por un conjuro, sin VD.
 
+### Infraestructura
+- `npm test` descubre solo todas las pruebas (`tools/run-tests.mjs`); los flujos de GitHub ya no llevan la lista a mano.
+- `tools/check-release.mjs`: versión, changelog, flujos e imports se comprueban al subir a `main`, antes de la etiqueta.
+- `tools/build-delivery.mjs`: crea el ZIP del repositorio (con `.github`) y ensaya en él los dos flujos completos.
+
 ## [1.1.13] - 2026-12-16
 
 Backlog 1.1.13 (`claude/backlog-1.1.13.md`): log `mazmorras-diarias-2026-12-16T10-02-25-922Z.json`, Darian contra 4 basiliscos:
