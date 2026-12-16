@@ -101,10 +101,16 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
     teletransporte del token.
 - La velocidad es la que calcula dnd5e. Si el mundo usa la regla de **carga**, un PJ sobrecargado pierde 10 ft (muy
   sobrecargado, 20 ft; por encima de su capacidad de carga, se queda en 5 ft). El mensaje de movimiento bloqueado lo dice.
-- Los ataques con arma no abren ninguna ventana. El módulo elige el modo:
+- **Los ataques no abren la ventana de tirada (1.1.16: tampoco arcos, golpes de rasgos como la Ráfaga, ni conjuros de ataque).** El
+  módulo decide la ventaja y la desventaja, pone la munición (la última usada; si se acabó, otra pila del mismo tipo) y elige el
+  modo:
   - **cuerpo a cuerpo** si el objetivo está al alcance;
   - **lanzada** si está más lejos y el arma es arrojadiza;
   - **mano torpe** en el ataque extra de arma ligera.
+- **Usar un rasgo, objeto o conjuro tampoco pregunta (1.1.16)** si no hay nada que elegir. Siguen las ventanas para el nivel del espacio,
+  el tipo de daño, cambiar de concentración, Atacante salvaje, cobertura y ataques de oportunidad.
+- **Sin objetivo marcado o sin munición, el ataque no se hace y no gasta nada (1.1.16).**
+- **Hechizado (1.1.16):** no puedes atacar ni dañar a quien te hechizó. El hechizo acaba al recibir daño si el conjuro lo dice.
 - **Armas arrojadizas (1.1.9, regla de casa):** antes de lanzar un arma (daga, jabalina…) sale una ventana que lo avisa;
   si cancelas, no gastas nada (acércate y ataca cuerpo a cuerpo). El arma lanzada queda en el suelo: al empezar tu
   turno siguiente se te pregunta si la recoges, y recogerla **gasta tu acción**. Si no, la recuperas al terminar el

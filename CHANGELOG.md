@@ -2,7 +2,32 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
-## [1.1.15] - sin publicar
+## [1.1.16] - 2026-12-16
+
+Backlog 1.1.16 (`claude/backlog-1.1.16.md`). Arreglos de las partidas del 16/12 con la 1.1.15. **Sin probar en Foundry.**
+
+### Fixed
+- **Ventana de ventaja, normal y desventaja al atacar** con arco, con la Ráfaga de golpes y con conjuros de ataque. El módulo pone la munición y
+  decide la ventaja. El arreglo de la 1.1.11 nunca llegó a ejecutarse: usaba una función que no existía.
+- **Ventana de uso** en rasgos, objetos y conjuros con coste (Ataque furtivo…): solo sale si hay algo que elegir. Ataque furtivo tampoco pregunta
+  el tipo de daño: es el del arma.
+- **Disparar sin munición:** la comprobación de la 1.1.6 tampoco se ejecutaba. Ahora se bloquea y no gasta la acción.
+- **Una criatura muerta por un ataque de oportunidad seguía su turno:** el módulo espera al daño antes de seguir.
+- **Uncanny Metabolism:** los puntos de concentración recuperados se revertían como «recuperados a mano» si el jugador tardaba en confirmar.
+- **Atacar sin objetivo** ya no gasta el ataque: se para antes de tirar.
+- **Hechizado:** el PJ no puede atacar ni dañar a quien le hechizó, y el hechizo termina al recibir daño si el conjuro lo dice.
+- **Salas vacías en Aprendiz:** el tope de VD se aplica también al colocar las criaturas. El aviso dice el motivo real.
+- El primer daño de cada actor no despertaba a los dormidos.
+
+### Added
+- **Si el estilo de mapa no da para un encuentro, entran criaturas completas de otros estilos con un VD parecido.** Si aun así una sala se
+  quedara vacía, se vuelve a poblar una vez. Eventos `encounter-fill` y `encounter-empty`.
+- Aviso al monje cuando le queda un golpe de la Ráfaga.
+- Registro: `executor-dialog` (ventana ajena abierta en GM-Auto durante un combate), `pc-usage-dialog`, `pc-charmed-denied` y `charm-ended`.
+  `pc-roll-dialog` pasa a nivel *info*.
+- Prueba que falla si un módulo usa una función de `ctx` que `main.mjs` no le pasa.
+
+## [1.1.15] - 2026-12-16
 
 Backlog 1.1.15 (`claude/backlog-1.1.15.md`). Objetivo: que entren en combate todas las criaturas del catálogo. **Hechos: lotes 0 y 1 de 8.**
 En el catálogo, 118 de 287 completas (antes 92 de 309), con Midi-QOL activo o sin él.

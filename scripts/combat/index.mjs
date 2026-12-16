@@ -272,7 +272,7 @@ export function initCombat(ctx) {
       const condOk = V114.riderConditionMet(cond, { hp: Number(tActor.system?.attributes?.hp?.value), size: tActor.system?.traits?.size ?? null });
       if (!midi?.used && ok() && !condOk) notes.push(`condición no cumplida (${cond.kind === "zeroHp" ? `objetivo a ${tActor.system?.attributes?.hp?.value} PG` : `tamaño ${tActor.system?.traits?.size ?? "?"}`}): sin efectos`);
       if (!midi?.used && ok() && condOk) {
-        const made = await activityEffects(activity, tActor, { why: `${token.name}: ${item.name}` });
+        const made = await activityEffects(activity, tActor, { why: `${token.name}: ${item.name}`, extraFlags: { sourceToken: token.uuid } });
         if (made.length) notes.push(`efectos: ${made.join(", ")}`);
         if (made.length && cond?.kind === "zeroHp" && ctx.isPC(targetToken)) { await tActor.setFlag(MOD, "stable", true).catch(() => {}); notes.push("estable"); }
       }
@@ -340,7 +340,7 @@ export function initCombat(ctx) {
         parts.push(`${Math.round(raw * mult)} de daño`);
       }
     }
-    const effs = await activityEffects(act, tActor, { success, why: `${source?.name}: ${act.item?.name}` });
+    const effs = await activityEffects(act, tActor, { success, why: `${source?.name}: ${act.item?.name}`, extraFlags: source?.uuid ? { sourceToken: source.uuid } : null });
     if (effs.length) parts.push(effs.join(", "));
     const abil = CONFIG.DND5E?.abilities?.[ability]?.abbreviation ?? ability;
     const txt = auto ? `falla sola la salvación de ${abil}` : `salvación de ${abil} ${total ?? "?"} vs CD ${dc ?? "?"}${by === "jugador" ? "" : by === "plazo" ? " (tirada sola: no respondió a tiempo)" : ""}: ${success ? "salva" : "falla"}`;
@@ -620,7 +620,8 @@ export function initCombat(ctx) {
         "stealth-denied": "stealth-reroll-denied", "stealth-roll": "pc-stealth-attempt", stand: "pc-stand", "stand-declined": "pc-stand-declined", "stand-denied": "pc-stand-denied", // v1.1.5 (#1, #5)
         "roll-dialog": "pc-roll-dialog", "attack-mode-reset": "pc-attack-mode-reset", "sneak-check": "pc-sneak-check", // v1.1.6 (#18, #7)
         "feature-denied": "pc-feature-denied", // v1.1.10 (#6, #16)
-        "ammo-auto": "pc-ammo-auto", "target-confirm": "pc-target-confirm", "reaction-denied": "pc-reaction-denied" }; // v1.1.11 (#4, #14)
+        "ammo-auto": "pc-ammo-auto", "target-confirm": "pc-target-confirm", "reaction-denied": "pc-reaction-denied", // v1.1.11 (#4, #14)
+        "usage-dialog": "pc-usage-dialog", "charmed-denied": "pc-charmed-denied" }; // v1.1.16
       // v1.1.6 (#3): una nota desconocida se registra (antes se descartaba sin rastro).
       const type = KINDS[data.kind] ?? "pc-note-unknown";
       const clean = {};
@@ -733,7 +734,7 @@ export function initCombat(ctx) {
       const actor = activity?.actor ?? item?.actor;
       if (!actor || actor.type !== "character" || item?.type !== "weapon") return undefined;
       const scene = tokenOfActor(actor)?.parent;
-      if (!ctx.isDungeonScene?.(scene)) return undefined;
+      if (!inDungeon(scene)) return undefined; // v1.1.16 (#3): antes ctx.isDungeonScene, que no existía: nunca se comprobaba
       const props = item.system?.properties;
       const needsAmmo = !!(props?.has?.("amm") || (Array.isArray(props) && props.includes("amm")));
       if (!needsAmmo) return undefined;
@@ -743,15 +744,12 @@ export function initCombat(ctx) {
       const selectedId = item.flags?.dnd5e?.last?.[activity.id]?.ammunition ?? null;
       const d = P116.ammoDecision({ needsAmmo, ammoType, selectedId, ammo });
       if (d.ok) {
-        // v1.1.7 (#15): se deja elegida (solo en la copia local) la munición con cantidad del tipo del arma, para que la
-        // tirada no se quede con una pila vacía ni pregunte.
-        const pick = V117.pickAmmo({ ammoType, selectedId, ammo });
-        if (pick.ok && pick.id && pick.id !== selectedId) {
-          try { item.updateSource({ [`flags.dnd5e.last.${activity.id}.ammunition`]: pick.id }); } catch (err) { /* nada */ }
-          clientNote("ammo", { pc: actor.name, item: item.name, preselect: pick.name, qty: pick.qty, from: selectedId ? (ammo.find((a) => a.id === selectedId)?.name ?? selectedId) : null });
-        }
+        // v1.1.16: la pila con munición la pone presetAmmo al tirar. Aquí se tocaba el objeto (updateSource), que deja el arma
+        // sin bonificadores (ver onPreUseMode); no se notó porque esta comprobación nunca llegaba a ejecutarse.
         return undefined;
       }
+      // Un arma con cargador dispara lo que lleva dentro, aunque no queden balas en el inventario (combat/v114.mjs).
+      if (Number(item.system?.uses?.max) > 0 && list(activity.consumption?.targets).some((t) => t?.type === "itemUses")) return undefined;
       ui.notifications.warn(`${item.name}: ${d.why}. No se gasta tu acción.`);
       clientNote("ammo", { pc: actor.name, item: item.name, why: d.why, ammo: d.name ?? null, qty: 0 });
       return false;
@@ -917,7 +915,7 @@ export function initCombat(ctx) {
       if (chk.grant) clientNote("grant", { pc: actor.name, item: item?.name ?? null, used: chk.grant.used, total: chk.grant.total, created: !!chk.grant.created, consumed: !chk.noConsume, source: grantRule?.source ?? "registrada" });
       if (chk.ok) {
         pending.set(activity.uuid, { at: Date.now(), combatId: ec.combat.id, combatantId: ec.cbt.id, next: chk.next, note: chk.note, kind: chk.kind,
-          lightExtra: !!chk.next?.lightExtraUsed && !eco.lightExtraUsed });
+          lightExtra: !!chk.next?.lightExtraUsed && !eco.lightExtraUsed, grantLeft: chk.grant && grantRule?.kind === "pack" ? Math.max(0, chk.grant.total - chk.grant.used) : 0 });
         return undefined;
       }
       // v1.1.5 (#2): el bloqueo de la economía deja rastro (log del 04/12: el segundo intento con el arco no dejó nada).
@@ -978,6 +976,7 @@ export function initCombat(ctx) {
     const c = game.combats.get(p.combatId);
     const cbt = c?.combatants.get(p.combatantId);
     if (!cbt) return;
+    if (p.grantLeft > 0) ui.notifications.info(`${itemOf(activity)?.name ?? "Ataque"}: te queda${p.grantLeft > 1 ? `n ${p.grantLeft} golpes` : " 1 golpe"}. Vuelve a usarlo: no gasta nada más.`); // v1.1.16
     // v1.1.9 (#1): el sistema ya devolvió el uso (lanzamiento abortado): no se cobra el hueco.
     if (Refunds.refundedRecently(itemOf(activity)?.id)) {
       clientNote("economy-revert", { pc: cbt.name, item: itemOf(activity)?.name ?? null, done: true, why: "el uso no se aplicó (el sistema lo devolvió): no se cobra", waitedMs: 0 });
@@ -1459,23 +1458,32 @@ export function initCombat(ctx) {
    */
   function presetAmmo(activity, config) {
     try {
-      if (game.user.isGM || config.ammunition) return false;
+      if (game.user.isGM) return false;
       const item = itemOf(activity);
       const actor = activity?.actor ?? item?.actor;
       if (!actor || actor.type !== "character" || item?.type !== "weapon") return false;
       const props = item.system?.properties;
       if (!(props?.has?.("amm") || (Array.isArray(props) && props.includes("amm")))) return false;
-      if (!ctx.isDungeonScene?.(tokenOfActor(actor)?.parent)) return false;
+      if (!inDungeon(tokenOfActor(actor)?.parent)) return false;
       const ammoType = item.system?.ammunition?.type ?? null;
       const ammo = [...(actor.items ?? [])].filter((i) => i.type === "consumable" && i.system?.type?.value === "ammo")
         .map((i) => ({ id: i.id, name: i.name, qty: Number(i.system?.quantity) || 0, type: i.system?.type?.subtype ?? null }));
-      const selectedId = item.flags?.dnd5e?.last?.[activity.id]?.ammunition ?? null;
+      // v1.1.16 (#1): dnd5e 6 ya trae una munición puesta (la última o la primera de la lista, aunque esté a 0). Se da por buena
+      // si le queda; si no, se cambia también en la tirada, que ya la lleva copiada.
+      const selectedId = config.ammunition || (item.flags?.dnd5e?.last?.[activity.id]?.ammunition ?? null);
       const pick = V117.pickAmmo({ ammoType, selectedId, ammo });
       if (!pick.ok || !pick.id) return false;
       config.ammunition = pick.id;
+      for (const r of config.rolls ?? []) if (r?.options && "ammunition" in r.options) r.options.ammunition = pick.id;
       clientNote("ammo-auto", { pc: actor.name, item: item.name, ammo: pick.name, qty: pick.qty });
       return true;
     } catch (err) { return false; }
+  }
+
+  /** v1.1.16 (#1): ¿es un ataque de un PJ de este jugador dentro de la mazmorra? (con el modo automático activado). */
+  function ownDungeonAttack(activity) {
+    const actor = activity?.actor ?? itemOf(activity)?.actor;
+    return !game.user.isGM && S("autoAttackMode", true) && actor?.type === "character" && inDungeon(tokenOfActor(actor)?.parent);
   }
 
   function onPreRollMode(config, dialog) {
@@ -1493,7 +1501,11 @@ export function initCombat(ctx) {
       // ataques con el arco corto de Yago abrían el diálogo de dnd5e).
       const ammoSet = presetAmmo(activity, config);
       const d = attackModeFor(activity, { current: config.attackMode ?? null });
-      if (!d) { if (ammoSet && dialog && typeof dialog === "object") dialog.configure = false; return; }
+      if (!d) {
+        // v1.1.16 (#1): arcos, golpes de rasgos (Ráfaga) y conjuros de ataque: la ventaja ya la ha decidido el módulo.
+        if ((ammoSet || ownDungeonAttack(activity)) && dialog && typeof dialog === "object") dialog.configure = false;
+        return;
+      }
       if (d.mode) {
         config.attackMode = d.mode;
         // v1.1.3 (#6): el mismo modo para el daño que tire Midi en este uso.

@@ -773,6 +773,14 @@ export function initV114(ctx) {
     Hooks.on("preCreateActiveEffect", (effect, data, options) => onPreCreateEffect(effect, data, options));
     if (game.user.isGM) return; // el resto es del navegador de los jugadores
     Hooks.on("dnd5e.preUseActivity", (activity, usage) => onPreUse(activity, usage));
+    // v1.1.16 (#6, log del 16/12 18:40:00): entre usar un rasgo y que gaste o recupere puede haber una ventana abierta. El
+    // plazo cuenta desde aquí: Uncanny Metabolism tardó más de 1,5 s y se revirtió el punto que devolvía.
+    Hooks.on("dnd5e.preActivityConsumption", (activity) => {
+      const id = (activity?.actor ?? itemOf(activity)?.actor)?.id, ra = recentActivity.get(id);
+      if (!ra || ra.itemId !== (itemOf(activity)?.id ?? null)) return;
+      ra.at = Date.now();
+      recentUse.set(id, ra.at);
+    });
     const midi = !!ctx.combatApi?.()?.useMidi?.(); // v1.1.15: solo si Midi resuelve (no desviado)
     // Resultado del ataque (sin Midi: contra la CA; con Midi: los objetivos impactados del workflow).
     Hooks.on("dnd5e.rollAttackV2", (rolls, data) => {
@@ -820,7 +828,7 @@ export function initV114(ctx) {
     }
     // v1.1.5 (#4): el daño acompañante "del tipo del arma" (Ataque furtivo, Asesino de colosos, maniobras) usa el tipo del
     // arma del último ataque al objetivo (log del 04/12, 11:39:40: el furtivo de una daga salió contundente).
-    Hooks.on("dnd5e.preRollDamageV2", (config) => {
+    Hooks.on("dnd5e.preRollDamageV2", (config, dialog) => {
       try {
         const act = config?.subject;
         const item = itemOf(act);
@@ -836,6 +844,7 @@ export function initV114(ctx) {
           if (Array.isArray(r.options.types) && !r.options.types.includes(type)) r.options.types = [...r.options.types, type];
           r.options.type = type;
         }
+        if (dialog && typeof dialog === "object") dialog.configure = false; // v1.1.16 (#2): el tipo ya se sabe: nada que elegir
       } catch (err) { /* nada */ }
     });
     // 13: lanzamientos de los PJ (también los que no tienen ataque ni salvación) y conjuros desde objetos (varitas).

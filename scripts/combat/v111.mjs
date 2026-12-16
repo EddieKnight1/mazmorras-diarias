@@ -23,6 +23,7 @@ import * as V112 from "../rules/v112.mjs"; // v1.1.2
 import * as V113 from "../rules/v113.mjs"; // v1.1.3
 import * as V114 from "../rules/v114.mjs"; // v1.1.4
 import { ownerUserOf } from "./prompt.mjs";
+import { charmEndsOnDamage } from "../rules/v1116.mjs";
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -293,12 +294,33 @@ export function initV111(ctx) {
     await fire(scene, { type: "attack", attackerId: attacker.id, targetId: target.id, hit, actionType });
   }
 
+  /** v1.1.16 (#9): tokens que tienen hechizado al actor: la marca del módulo o, si no, el dueño del objeto de origen. */
+  function charmersOf(actor) {
+    const out = [];
+    for (const e of list(actor?.effects)) {
+      if (e.disabled || !effStatuses(e).includes("charmed")) continue;
+      const src = originOf(e).actor;
+      const uuid = e.flags?.[MOD]?.sourceToken ?? src?.token?.uuid ?? (src ? ctx.tokensOfActor(src).find((t) => inDungeon(t.parent))?.uuid : null);
+      if (uuid) out.push(uuid);
+    }
+    return out;
+  }
+  /** Hechizos que acaban cuando dañan al hechizado (Hechizar persona…), según el texto del objeto de origen. */
+  async function endCharmsOnDamage(actor, t) {
+    const ids = list(actor.effects).filter((e) => effStatuses(e).includes("charmed") && (e.flags?.[MOD]?.endsOnDamage ?? charmEndsOnDamage(descOf(originOf(e).item)))).map((e) => e.id);
+    if (!ids.length) return;
+    await actor.deleteEmbeddedDocuments("ActiveEffect", ids, { [MOD]: { v111: true } }).catch(() => {});
+    await ctx.addEvent({ type: "charm-ended", actor: actor.name, why: "recibe daño" });
+    await ctx.say(t.parent, `<p><i>${esc(actor.name)} deja de estar hechizado al recibir daño.</i></p>`);
+  }
+
   /** PG perdidos (cualquier actor de la instancia): isDamaged y despertar de Dormir. */
   async function onDamaged(actor) {
     if (!isExec()) return;
     const t = watchedToken(actor);
     if (!t) return;
     await fire(t.parent, { type: "damaged", targetId: t.id });
+    await endCharmsOnDamage(actor, t);
     const sleepers = list(actor.effects).filter((e) => V.effectSleeps({ statuses: effStatuses(e), name: e.name, sourceName: originOf(e).item?.name ?? "" }));
     if (sleepers.length) {
       await actor.deleteEmbeddedDocuments("ActiveEffect", sleepers.map((e) => e.id), { [MOD]: { v111: true } }).catch(() => {});
@@ -676,12 +698,12 @@ export function initV111(ctx) {
       starts.delete(effect.uuid);
     });
     Hooks.on("combatTurnChange", (combat, prior, current) => { onTurnChange(combat, prior, current).catch((err) => ctx.addEvent({ type: "error", where: "v111-turn", msg: err.message })); });
-    Hooks.on("updateActor", (actor, changes) => {
+    Hooks.on("updateActor", (actor, changes, options) => {
       if (!isExec() || !foundry.utils.hasProperty(changes, "system.attributes.hp")) return;
       if (!dungeonSceneOfActor(actor, game.scenes, "v111-hp")) return; // v1.1.6 (#1)
       const k = actor.uuid;
       const now = Number(actor.system?.attributes?.hp?.value);
-      const prev = hpSeen.get(k);
+      const prev = options?.[MOD]?.hpBefore?.value ?? hpSeen.get(k); // v1.1.16: sin esto, el primer daño de cada actor no se veía
       hpSeen.set(k, now);
       if (Number.isFinite(prev) && now < prev) onDamaged(actor).catch(() => {});
       if (now <= 0 && actor.type !== "character") releaseGrapplesBy(actor, "cae").catch(() => {});
@@ -696,5 +718,5 @@ export function initV111(ctx) {
   // v1.1.2 (punto 18): al terminar una concentración se olvidan sus elecciones y su "mover la marca".
 
   return { V, clientInit, executorHooks, onPreCreateEffect, removeStatus, marksFor, addMark, onAttackResolved, handlePcRoll, noteMarkMove, concentrationOf, forgetChoices, originOf,
-    immunitiesOf, saveRulesOf, releaseGrapplesBy, onHostileDeath, fire, starts };
+    charmersOf, immunitiesOf, saveRulesOf, releaseGrapplesBy, onHostileDeath, fire, starts };
 }

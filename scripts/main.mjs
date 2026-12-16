@@ -112,6 +112,8 @@ import * as V116 from "./rules/v116.mjs"; // v1.1.6
 import * as V117 from "./rules/v117.mjs"; // v1.1.7
 import { initV115 } from "./combat/v115.mjs"; // v1.1.5
 import * as V1115 from "./rules/v1115.mjs"; // v1.1.15
+import * as V1116 from "./rules/v1116.mjs"; // v1.1.16
+import { initWindows } from "./combat/windows.mjs"; // v1.1.16
 import { installEngine, silenceConcentration, setOwner } from "./combat/engine.mjs"; // v1.1.15: motor propio
 import { initPcUse } from "./combat/pc-use.mjs"; // v1.1.15
 import { initV117 } from "./combat/v117.mjs"; // v1.1.7 (#22)
@@ -134,7 +136,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.15";
+const VERSION = "1.1.16";
 
 const state = {
   startedAt: Date.now(),
@@ -1052,7 +1054,7 @@ async function startEncounters(sceneOrName, options = {}) {
       presupuesto: budget.total, xp: sel.xp, optimo: sel.best, uso: budget.total ? `${Math.round((sel.xp / budget.total) * 100)} %` : "—",
       composicion: sel.sig || "—", opciones: sel.options ?? 0, crConjunto: crLabel(xpToCr(sel.xp)),
       ...(sel.mixRelaxed ? { mezcla: sel.mixRelaxed } : {}), ...(budget.acFactor ? { ajusteCA: `×${budget.acFactor} (CA ${acAdj.partyAc} contra ${acAdj.refAc})${sel.nonAttackPreferred ? ", con salvaciones o conjuros" : ""}` } : {}),
-      aviso: !cands.length ? (inside.length ? "solo hay criaturas incompletas: vacía" : "región sin reserva") : !sel.chosen.length ? "nada cabe en el presupuesto: vacía"
+      aviso: !sel.chosen.length ? V1116.emptyRegionWhy({ inside: inside.length, incomplete: inside.filter((t) => incomplete.has(t.id)).length, crCap, cands: cands.length })
         : sel.sigRepeated ? "composición repetida (reserva demasiado parecida)" : sel.repeatedKinds ? `${sel.repeatedKinds} tipo(s) repetido(s) con otra región de la misma dificultad` : null
     });
   }
@@ -1487,6 +1489,13 @@ async function populateScene(sceneOrName, options = {}) {
       try { await scene.deleteEmbeddedDocuments("Token", old, { [MOD]: { setup: true } }); } finally { state.setupInProgress = false; }
     }
   }
+  const crCap = Number.isFinite(options.crCap) ? options.crCap : null, maxXp = Number.isFinite(options.maxXp) ? options.maxXp : null; // v1.1.16 (#8)
+  /** Completas de los demás estilos de mapa, sin repetir. */
+  const otherStyles = async (mine, fits) => {
+    const all = new Map();
+    for (const st of Object.keys(MAP_STYLES)) if (st !== mine) for (const c of await styleCatalog(st, options)) if (fits(c)) all.set(c.key, c);
+    return (await abilities.filterPlayable(catalogCache.pack, [...all.values()])).playable;
+  };
   const occ = occupiedCells(scene);
   const usedKinds = new Map(); // nombre → regiones que ya lo usan (variedad entre regiones)
   // v0.4.7 (decisiones del 13/10/2026):
@@ -1538,7 +1547,9 @@ async function populateScene(sceneOrName, options = {}) {
       report.push({ region: r.region.name, dificultad: `${r.diff} ${diffLabel(r.diff)}`, tipo: "—", criaturas: 0, aviso: "sin tipo de mapa: no se puebla" });
       continue;
     }
-    const catalog = catalogs.get(rStyle);
+    // v1.1.16 (#8): el tope de VD de Aprendiz también al poblar (antes solo al elegir: se colocaban criaturas que no valían).
+    const fits = (c) => (crCap === null || c.cr <= crCap) && (maxXp === null || c.xp <= maxXp);
+    const catalog = catalogs.get(rStyle).filter(fits);
     const weakest = encounterBudget(lmin, 1, r.diff).total;
     const strongest = encounterBudget(lmax, MAX_PARTY, r.diff).total;
     const target = Math.round(strongest * 1.25);
@@ -1551,7 +1562,14 @@ async function populateScene(sceneOrName, options = {}) {
     let f = await abilities.filterPlayable(catalogCache.pack, inWindow);
     for (const x of f.excluded) excludedAll.set(x.name, x);
     let win = V1114.completeWindow({ complete: f.playable, lo, hi, weakest, strongest });
-    if (f.playable.length < 3 || !f.playable.some((c) => c.xp <= weakest)) {
+    // v1.1.16 (#8, decisión del usuario 16/12 19:54): si el estilo no da para un encuentro, completas de otros estilos con un VD
+    // parecido (la misma ventana). Solo si tampoco las hay se amplía el VD.
+    const rest = V1116.otherStyleFill({ own: f.playable, others: [{ key: "?", xp: lo }], lo, hi, weakest }).length ? await otherStyles(rStyle, fits) : [];
+    const guests = V1116.otherStyleFill({ own: f.playable, others: rest, lo, hi, weakest });
+    if (guests.length) {
+      win = { window: [...f.playable, ...guests], widened: 0, empty: false };
+      await addEvent({ type: "encounter-fill", scene: scene.name, region: r.region.name, style: rStyle, own: f.playable.length, added: guests.map((c) => `${c.name} (${crLabel(c.cr)})`).slice(0, 20), why: "el estilo no da para un encuentro: criaturas de otros estilos con VD parecido" });
+    } else if (f.playable.length < 3 || !f.playable.some((c) => c.xp <= weakest)) {
       f = await abilities.filterPlayable(catalogCache.pack, catalog);
       win = V1114.completeWindow({ complete: f.playable, lo, hi, weakest, strongest });
       if (win.widened) widenedRegions.push({ region: r.region.name, why: "pocas criaturas completas en la ventana de VD: se amplía", añadidas: win.widened });
@@ -1689,7 +1707,7 @@ async function populateScene(sceneOrName, options = {}) {
     }
     report.push({
       region: r.region.name, dificultad: `${r.diff} ${diffLabel(r.diff)}`, tipo: `${r.typeNum ?? "escena"} ${MAP_STYLES[rStyle].label}`, objetivoXp: target, reservaXp: poolXp, criaturas: placed.length,
-      tipos: [...counts.entries()].map(([k, q]) => `${q}× ${catalog.find((c) => c.key === k)?.name}`).join(", "),
+      tipos: [...counts.entries()].map(([k, q]) => `${q}× ${placed.find((p) => p.k.key === k)?.k.name}`).join(", "),
       CR: `${crLabel(xpToCr(lo))}–${crLabel(xpToCr(hi))}`, coberturaMin: `${worst.pct} %${worst.grupo ? ` (${worst.grupo})` : ""}`,
       aviso: !placed.length ? "sin hueco o sin criaturas del estilo" : poolXp < strongest ? `reserva < presupuesto máximo (${strongest}); región pequeña o tope de ${maxPer}` : null,
       // v1.1.2 (punto 24): zonas de la región y criaturas de la reserva en cada una.
@@ -1707,7 +1725,8 @@ async function populateScene(sceneOrName, options = {}) {
   }
   report.sort((a, b) => a.region.localeCompare(b.region, undefined, { numeric: true }));
   const kindsUsed = [...usedKinds.keys()];
-  const hist = [...(game.settings.get(MOD, "creatureHistory") ?? []), { scene: scene.name, at: new Date().toISOString(), kinds: kindsUsed }].slice(-20);
+  const prevHist = game.settings.get(MOD, "creatureHistory") ?? [];
+  const hist = [...(options.refill ? prevHist.slice(0, -1) : prevHist), { ...(options.refill ? { refill: true } : {}), scene: scene.name, at: new Date().toISOString(), kinds: options.refill ? [...new Set([...(prevHist.at(-1)?.kinds ?? []), ...kindsUsed])] : kindsUsed }].slice(-20);
   await game.settings.set(MOD, "creatureHistory", hist);
   const variedad = { repeticionMax: `${repeatPct} %`, cupo: repeatCap, repetidos: repeats, repetidosForzados: forcedRepeats, tiposExtraCobertura: extraKinds,
     historial: depth ? `${history.length} mazmorra(s), ${recent.size} tipos evitados` : "desactivado", tiposDelHistorial: historyHits, reason: options.reason ?? null };
@@ -3467,6 +3486,7 @@ async function npcTurn(combat, cbt, key) {
     await addEvent({ type: "ai-move", npc: token.name, target: target.pc, cells: 0, ft: 0, reached: plan.reached, mode: resolved.plan[0].mode, note: "ya estaba en posición" });
   }
 
+  if (!isAlive(token)) return "derrotado al moverse"; // v1.1.16 (#5): ataque de oportunidad
   await checkStealth(scene);
   // v1.1.13: tras moverse, otra oportunidad para las áreas (antes solo se miraban desde la casilla de salida: un basilisco a
   // 45 ft se acercaba a 25 y terminaba sin mirar). Si va a poder atacar, solo las que son acción adicional.
@@ -3493,6 +3513,7 @@ async function runAttacks(scene, combat, key, cbt, token, grid, planList, prefer
   const results = [];
   for (const atk0 of planList) {
     if (!stillMyTurn(combat, key)) { results.push("abortado"); break; }
+    if (!isAlive(token)) { results.push("derrotado"); break; } // v1.1.16 (#5)
     let atk = atk0;
     // v0.4.7 (decisión del 13/10/2026): con un PJ en pie a 5 ft, un ataque a distancia se cambia por el cuerpo a cuerpo.
     if (atk.mode === "ranged" && atk.meleeSwap) {
@@ -6375,6 +6396,7 @@ async function onPcRollMessage(msg) {
       ...(atk?.autoCrit && !critRolled ? { warning: "se esperaba crítico automático y el daño no es crítico" } : {}) });
     if (bonusWhy) await say(tToken?.parent, `<p><i>${actor.name}: ${bonusWhy} → ${raw + extra} de daño a ${t.name}${extraDice ? ` (crítico: +${extraDice} = ${extra})` : ""}.</i></p>`);
     if (after !== null && after <= 0) await markDefeated(tToken);
+    if (tToken) (state.pcDamageAt ??= new Map()).set(tToken.id, Date.now()); // v1.1.16 (#5)
     for (const c of game.combats) if (c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken?.id)) await checkCombatEnd(c, "daño-jugador");
   }
 }
@@ -6562,6 +6584,12 @@ async function oaAgainstPc(doc, from, options) {
   }
 }
 
+/** v1.1.16 (#5): espera a que el ejecutor aplique (o descarte) un daño de un PJ a este token posterior a `since`. Con plazo. */
+async function pcDamageSettled(token, since, maxMs = 5000) {
+  const until = Date.now() + maxMs;
+  while (Date.now() < until && isAlive(token) && !((state.pcDamageAt?.get(token.id) ?? 0) >= since)) await new Promise((r) => setTimeout(r, 25));
+}
+
 /**
  * Punto 8 (PJ → hostil, decisión del usuario: se pregunta al jugador con 30 s): mueve al hostil por el camino y, si sale
  * del alcance de un PJ con la reacción libre, se para ahí y se pregunta al jugador. Si ataca, se espera a que el daño se
@@ -6620,6 +6648,8 @@ async function moveWithOa(scene, token, cells, g, ctx = {}) {
       }
       await addEvent({ type: "pc-oa-ask", pc: pc.name, npc: token.name, user: user?.name ?? null, answered: !!ans.answered, button: ans.button ?? null, ms: ans.ms ?? 0, offered: buttons.map((b) => b.id),
         waitMs: attack ? Date.now() - t0 : 0, result: res ? { hit: res.hit ?? null, total: res.total ?? null, error: res.error ?? null, timeout: !!res.timeout } : null, group: grp.pcIds.length });
+      // v1.1.16 (#5, log del 16/12 18:32:38): el resultado llega antes que el daño; sin esperarlo, un hostil ya muerto seguía su turno.
+      if (attack && res && !res.timeout && res.hit !== false && res.damage !== 0) await pcDamageSettled(token, t0, res.damage > 0 ? 5000 : 3000);
       if (attack && res && !res.timeout && res.hit) oaHitsOn.set(token.id, (oaHitsOn.get(token.id) ?? 0) + 1); // v1.1.8 (#11)
       if (attack && res && !res.timeout) await addEvent({ type: "pc-oa-attack", pc: pc.name, npc: token.name, item: res.item ?? null, total: res.total ?? null, hit: res.hit ?? null, error: res.error ?? null, ms: Date.now() - t0, ...(viaSpell ? { via: "war-caster" } : {}) });
       return attack;
@@ -7609,6 +7639,7 @@ let aiActions = null;
 let abilities = null; // v1.1.12 (#11)
 let v1112 = null; // v1.1.12
 let v111 = null; // v1.1.1
+let windows = null; // v1.1.16: ventanas de uso, objetivo y hechizado
 let v112 = null; // v1.1.2
 let v113 = null; // v1.1.3
 let creature = null; // v1.1.15
@@ -7723,8 +7754,19 @@ async function startInstanceEncounters(scene, { level, size, difficultyOffset = 
   if (!encounterRegions(scene).length) return { skipped: "sin regiones de encuentro" };
   // v1.1.1 (punto 25): en Aprendiz (−2), tope de CR por criatura (nivel − 1; −2 en SOLO; mínimo 1/4).
   const crCap = difficultyOffset <= -2 ? V111.apprenticeCrCap(level, size) : null;
-  const populate = await populateScene(scene, { reason, levels: [level, level], difficultyOffset });
-  const summary = await startEncounters(scene, { force: true, level, size, difficultyOffset, reason, ...(crCap !== null ? { crCap } : {}) });
+  const cap = crCap !== null ? { crCap } : {};
+  const populate = await populateScene(scene, { reason, levels: [level, level], difficultyOffset, ...cap });
+  // v1.1.16 (#8): se mira antes si alguna región se quedaría sin encuentro y se puebla otra vez, una, a la medida de este grupo.
+  const emptyOf = (s) => (s?.regions ?? []).filter((r) => !(r.xp > 0));
+  for (const r of emptyOf(await startEncounters(scene, { dryRun: true, force: true, level, size, difficultyOffset, reason, ...cap }))) {
+    await addEvent({ type: "encounter-empty", scene: scene.name, region: r.region, why: r.aviso, action: "se vuelve a poblar" });
+    populate.push(...await populateScene(scene, { reason, levels: [level, level], difficultyOffset, regions: [r.region], maxXp: r.presupuesto, refill: true, ...cap }));
+  }
+  const summary = await startEncounters(scene, { force: true, level, size, difficultyOffset, reason, ...cap });
+  for (const r of emptyOf(summary)) {
+    await addEvent({ type: "encounter-empty", scene: scene.name, region: r.region, why: r.aviso, action: "se queda vacía" });
+    ui.notifications?.warn?.(`Mazmorra "${scene.name}": ${r.region} se queda vacía (${r.aviso}).`);
+  }
   return { ...summary, populate, ...(crCap !== null ? { crCap } : {}) };
 }
 
@@ -7854,7 +7896,8 @@ if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, a
   checkStealth, npcSearch, getV115: () => v115, // v1.1.5
   getV118: () => v118, getV114: () => v114, getV117: () => v117, findPath, dangerCells, startInSightWarnings, llmChat, fleeTurn, // v1.1.8
   passTurnIf, checkStalledNpcTurns, noteTurnChange, getV119: () => v119, getV1110: () => v1110, approachAlly, // v1.1.10
-  npcTurnStartRecover }; // v1.1.13
+  npcTurnStartRecover, // v1.1.13
+  startInstanceEncounters, getWindows: () => windows, combatCtx }; // v1.1.16
 
 /* ======================= Init ======================= */
 
@@ -7987,6 +8030,7 @@ Hooks.once("init", () => {
   initDungeon(core); // v0.6.0: ajustes, hooks y API del ciclo de partida
   // v0.7.0: combate (Midi-QOL, economía de acciones, maestrías, daño directo…). Ajustes aquí; hooks del cliente en ready.
   combatApi = initCombat(combatCtx);
+  windows = initWindows({ MOD, addEvent: (e) => addEvent(e), isExecutor: () => state.executor, net: () => ext.net, charmersOf: (a) => v111?.charmersOf(a) ?? [] }); // v1.1.16
   ext.combatRequest = (userId, data) => (data?.op === "pc-use" ? pcUse.handle(game.users.get(userId), data) : data?.op === "pc-area-end" ? pcUse.endAreas(game.users.get(userId), data) : data?.op === "detach" && v113 ? v113.handleRequest(userId, data)
     : v114?.OPS?.has(data?.op) ? v114.handleRequest(userId, data) : combatApi.handleRequest(userId, data)); // v1.1.3, v1.1.4
   abilities = initAbilities({ MOD, addEvent: (e) => addEvent(e), useMidi: () => !!combatApi?.useMidi?.() }); // v1.1.12 (#11), v1.1.14
@@ -8233,6 +8277,8 @@ Hooks.once("ready", () => {
     console.warn(`${MOD} | Midi-QOL ${game.modules.get("midi-qol")?.version}: no se ha podido desviar en la mazmorra`, engine);
     if (game.user.isGM) ui.notifications.warn(`Mazmorras diarias: esta versión de Midi-QOL no se puede apartar dentro de la mazmorra. Las criaturas que dependen del motor propio no entrarán en combate. Desactiva Midi-QOL o usa la 14.7.`, { permanent: true });
   }
+  windows?.clientInitFirst(); // v1.1.16: antes que la munición y la economía
+  windows?.executorInit();
   combatApi?.clientInit(ext.net);
   v111?.clientInit(ext.net); // v1.1.1
   v112?.clientInit(ext.net); // v1.1.2
@@ -8244,6 +8290,7 @@ Hooks.once("ready", () => {
   v1111?.clientInit(); // v1.1.11 (#4)
   v1112?.clientInit(); // v1.1.12 (#8)
   creature?.clientInit(); // v1.1.15 (lote 1)
+  windows?.clientInitLast(); // v1.1.16
   trackTokenMoves(); // v1.1.9 (#16)
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
   if (game.user.isGM) Object.assign(globalThis, { poc: game.modules.get(MOD).api, npc, enc, llm });

@@ -158,7 +158,7 @@ export function initEngineClient(ctx) {
     const rolls = await activity.rollAttack({}, { configure: false }, {});
     if (!rolls?.[0]) return { hit: false, total: null };
     const r = await wait;
-    return { hit: r ? r.hit : null, total: rolls[0].total ?? null };
+    return { hit: r ? r.hit : null, total: rolls[0].total ?? null, ...(r ? { damage: r.damage ?? 0 } : {}) };
   }
 
   /** Tras un uso: área → objetivos; salvación con daño → se tira el daño; y aviso al ejecutor de lo que no lleva tirada. */

@@ -17,6 +17,7 @@ import * as V117 from "../rules/v117.mjs"; // v1.1.7
 import * as V119 from "../rules/v119.mjs"; // v1.1.9 (#16)
 import * as V1112 from "../rules/v1112.mjs"; // v1.1.12 (#11: habilidades por datos)
 import { raysOf } from "../rules/v1115.mjs"; // v1.1.15
+import { charmEndsOnDamage } from "../rules/v1116.mjs";
 import * as V1113 from "../rules/v1113.mjs"; // v1.1.13 (CD única, recarga, uso de habilidades)
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -440,11 +441,11 @@ export function initAiActions(ctx) {
       let effs = [];
       if (combatApi?.activityEffects && (pick.kind !== "save" || !success || list(a.effects).some((r) => r?.onSave))) {
         // v1.1.1: vínculo con la concentración del lanzador (punto 21) y Dormir 2024 (punto 17: segunda salvación).
-        const extraFlags = { ...(conc ? { concOf: conc.uuid } : {}), ...(sleeps && !hasFollowUp(pick.item, a) ? { sleep: { stage: 1, dc, ability } } : {}) };
+        const extraFlags = { sourceToken: token.uuid, ...(conc ? { concOf: conc.uuid } : {}), ...(sleeps && !hasFollowUp(pick.item, a) ? { sleep: { stage: 1, dc, ability } } : {}) };
         effs = await combatApi.activityEffects(a, t.actor, { success: pick.kind === "save" && success, why: `${token.name}: ${pick.name}`, extraFlags }).catch(() => []);
       }
       // v1.1.2 (punto 12): salvación con estado que solo está en el texto (Encantar): si falla, el estado (con inmunidades).
-      if (!effs.length && !success && pick.kind === "save" && !list(a.effects).length && (pick.conditions ?? []).length) effs = await applyConditions(t, pick.conditions, `${token.name}: ${pick.name}`);
+      if (!effs.length && !success && pick.kind === "save" && !list(a.effects).length && (pick.conditions ?? []).length) effs = await applyConditions(t, pick.conditions, `${token.name}: ${pick.name}`, { token, item: pick.item });
       const svTxt = sv ? `${ability} ${sv.total ?? "?"}${dc ? ` vs CD ${dc}` : ""}${sv.by === "plazo" ? " (sola)" : ""} → ${success ? "salva" : "falla"}` : "";
       results.push(`${t.name}: ${[svTxt, hasDamage ? `${dmg} de daño` : "", effs.length ? effs.join(", ") : ""].filter(Boolean).join(", ")}`);
     }
@@ -463,7 +464,7 @@ export function initAiActions(ctx) {
   }
 
   /** v1.1.2 (punto 12): aplica estados (sin efecto en la actividad) respetando las inmunidades. Devuelve los aplicados. */
-  async function applyConditions(t, conditions, why) {
+  async function applyConditions(t, conditions, why, { token = null, item = null } = {}) {
     const out = [];
     // v1.1.7 (backlog 1.1.7 #20): los estados pueden llegar como Set, texto u objeto. Log del 07/12 (09:45:59): "conditions
     // is not iterable" cortó el turno de los dos súcubos y el combate se colgó.
@@ -472,7 +473,13 @@ export function initAiActions(ctx) {
     for (const st of conditions) {
       if (immunityBlocks(imm, { statuses: [st], name: "", sourceName: why })) { out.push(`${st}: inmune`); continue; }
       if (t.actor?.statuses?.has?.(st)) continue;
-      try { await t.actor.toggleStatusEffect(st, { active: true }); out.push(st); } catch (err) { out.push(`${st}: error ${err.message}`); }
+      try {
+        await t.actor.toggleStatusEffect(st, { active: true });
+        out.push(st);
+        // v1.1.16 (#9): quién lo puso (el efecto estándar de un estado no lo dice) y si acaba al recibir daño.
+        const made = st === "charmed" && token ? list(t.actor.effects).filter((e) => [...(e.statuses ?? [])].includes(st) && !e.flags?.[ctx.MOD]?.sourceToken).at(-1) : null;
+        if (made) await made.update?.({ [`flags.${ctx.MOD}.sourceToken`]: token.uuid, [`flags.${ctx.MOD}.endsOnDamage`]: charmEndsOnDamage(textOf(item)) });
+      } catch (err) { out.push(`${st}: error ${err.message}`); }
     }
     return out;
   }
@@ -502,7 +509,7 @@ export function initAiActions(ctx) {
       ? await combatApi.rollPcSave(t.actor, t, { ability: info.ability, dc: info.dc, what: item.name, source: token, conditions: info.conditions }).catch((err) => ({ total: null, by: `error: ${err.message}` }))
       : await npcSaveRoll(t.actor, info.ability, info.dc, info.conditions).catch(() => ({ total: null }));
     const success = sv?.total !== null && sv?.total !== undefined && sv.total >= info.dc;
-    const effs = success ? [] : await applyConditions(t, info.conditions, `${token.name}: ${item.name}`);
+    const effs = success ? [] : await applyConditions(t, info.conditions, `${token.name}: ${item.name}`, { token, item });
     await ctx.addEvent({ type: "ai-use", npc: token.name, trait: item.name, family: "save-condition", why: info.why, target: t.name, ability: info.ability, dc: info.dc, dcFrom: dcData.from, save: sv?.total ?? null, saved: success, applied: effs });
     await ctx.say(scene, `<p>${esc(token.name)} usa <b>${esc(item.name)}</b> sobre ${esc(t.name)}: ${info.ability.toUpperCase()} ${sv?.total ?? "?"} vs CD ${info.dc} → ${success ? "salva" : `falla${effs.length ? ` (${esc(effs.join(", "))})` : ""}`}.</p>`);
     return success ? "salva" : "estado";
