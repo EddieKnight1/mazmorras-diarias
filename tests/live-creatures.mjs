@@ -36,6 +36,10 @@ export function liveCreature(data, { dc = "ready", translate = false } = {}) {
   a.system.attributes.spell = { dc: 8 + prof + (mods[spellAb] ?? 0) };
   a.system.details.cr = data.system.details.cr;
   a.system.spells = {};
+  // v1.1.14: velocidades, sentidos, tamaño y defensas de la ficha.
+  if (data.system.attributes?.movement) a.system.attributes.movement = { ...data.system.attributes.movement };
+  if (data.system.attributes?.senses) a.system.attributes.senses = { ranges: { ...data.system.attributes.senses } };
+  if (data.system.traits) a.system.traits = { ...a.system.traits, ...data.system.traits };
   if (translate) a.flags.babele = { originalPayload: { items: Object.fromEntries(data.items.map((d) => [d.name, { description: d.system.description.value }])) } };
   for (const d of data.items) {
     const it = { id: d._id, _id: d._id, name: d.name, type: d.type, uuid: `${a.uuid}.Item.${d._id}`, documentName: "Item", flags: structuredClone(d.flags ?? {}), img: "x.png", parent: a, actor: a };

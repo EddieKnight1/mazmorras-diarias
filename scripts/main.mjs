@@ -87,6 +87,7 @@ import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips
 import { initDungeon } from "./dungeon/index.mjs";
 import { initAiActions } from "./ai/actions.mjs"; // v1.1.0
 import { initAbilities } from "./ai/abilities.mjs"; // v1.1.12 (#11)
+import * as V1114 from "./rules/v1114.mjs"; // v1.1.14
 import { initV1112 } from "./combat/v1112.mjs"; // v1.1.12
 import { makeDifficultyConfigApp } from "./dungeon/ui/difficulty-config.mjs"; // v1.1.12 (#14)
 import { tacticTier, pickTarget, noteFrustration, isFrustrated, fleeDecision, pickFleeCell, healDecision, movementRole, flankCell, bestAreaPlacement, optionValue,
@@ -974,7 +975,11 @@ async function startEncounters(sceneOrName, options = {}) {
     return { pending: true };
   }
   const K = C();
-  const hostiles = scene.tokens.filter((t) => !isPC(t) && t.disposition === K.HOSTILE && isAlive(t));
+  // v1.1.14 (#5): las incompletas (puestas a mano en la plantilla, o de una reserva de otra versión) no se eligen.
+  const allHostiles = scene.tokens.filter((t) => !isPC(t) && t.disposition === K.HOSTILE && isAlive(t));
+  const incomplete = new Map(allHostiles.map((t) => [t.id, lacksOf(t.actor)]).filter(([, l]) => l));
+  if (!options.dryRun) for (const t of allHostiles.filter((x) => incomplete.has(x.id))) await addEvent({ type: "creature-blocked", scene: scene.name, npc: t.name, region: t.getFlag(MOD, "encounter") ?? null, where: "inicio", motivos: incomplete.get(t.id) });
+  const hostiles = allHostiles;
   const assigned = new Set();
   const keep = new Map();
   const byDiff = new Map(); // diff → { kinds: Map, sigs: Set }
@@ -1006,7 +1011,7 @@ async function startEncounters(sceneOrName, options = {}) {
     const budget = acAdj && acAdj.factor > 1 ? { ...budget0, total: Math.round(budget0.total * acAdj.factor), acFactor: acAdj.factor } : budget0;
     const inside = hostiles.filter((t) => !assigned.has(t.id) && tokenInRegion(t, r.region));
     inside.forEach((t) => assigned.add(t.id));
-    const cands = inside.map((t) => ({ id: t.id, name: t.name, xp: creatureXp(t), cr: t.actor?.system?.details?.cr ?? null, kind: kindOf(t), kindName: baseActorName(t),
+    const cands = inside.filter((t) => !incomplete.has(t.id)).map((t) => ({ id: t.id, name: t.name, xp: creatureXp(t), cr: t.actor?.system?.details?.cr ?? null, kind: kindOf(t), kindName: baseActorName(t),
       legendary: Number(t.actor?.system?.resources?.legact?.max) > 0, fixed: !!t.getFlag(MOD, "bossFixed"),
       nonAttack: acAdj?.preferNonAttack ? !!abilities?.hasNonAttack(t.actor) : false })) // v1.1.12 (#14)
       .filter((c) => crCap === null || c.fixed || (Number(c.cr) || 0) <= crCap);
@@ -1038,7 +1043,7 @@ async function startEncounters(sceneOrName, options = {}) {
       presupuesto: budget.total, xp: sel.xp, optimo: sel.best, uso: budget.total ? `${Math.round((sel.xp / budget.total) * 100)} %` : "—",
       composicion: sel.sig || "—", opciones: sel.options ?? 0, crConjunto: crLabel(xpToCr(sel.xp)),
       ...(sel.mixRelaxed ? { mezcla: sel.mixRelaxed } : {}), ...(budget.acFactor ? { ajusteCA: `×${budget.acFactor} (CA ${acAdj.partyAc} contra ${acAdj.refAc})${sel.nonAttackPreferred ? ", con salvaciones o conjuros" : ""}` } : {}),
-      aviso: !cands.length ? "región sin reserva" : !sel.chosen.length ? "nada cabe en el presupuesto: vacía"
+      aviso: !cands.length ? (inside.length ? "solo hay criaturas incompletas: vacía" : "región sin reserva") : !sel.chosen.length ? "nada cabe en el presupuesto: vacía"
         : sel.sigRepeated ? "composición repetida (reserva demasiado parecida)" : sel.repeatedKinds ? `${sel.repeatedKinds} tipo(s) repetido(s) con otra región de la misma dificultad` : null
     });
   }
@@ -1103,7 +1108,7 @@ async function coverageMatrix(sceneOrName) {
   for (const r of encounterRegions(scene)) {
     const style = r.style ?? sceneStyle;
     if (!style) { out.push({ region: r.region.name, aviso: "sin tipo de mapa" }); continue; }
-    const cat = (await styleCatalog(style)).filter((c) => c.xp > 0);
+    const cat = (await abilities.filterPlayable(catalogCache.pack, (await styleCatalog(style)).filter((c) => c.xp > 0))).playable; // v1.1.14: solo completas
     const fill = (budget, cap) => {
       const items = cat.filter((c) => cap === null || c.cr <= cap).map((c) => Math.max(1, Math.round(c.xp / 25)));
       const B = Math.floor(budget / 25);
@@ -1239,6 +1244,8 @@ async function loadCatalog() {
     const original = String(e.originalName ?? e.flags?.babele?.originalName ?? name);
     const key = original.toLowerCase();
     if (e.type !== "npc" || !SRD_ALLOWED.has(key) || seen.has(key)) continue;
+    // v1.1.14: las versiones «invocadas por un conjuro» (Araña, Avispa y Ciempiés gigantes) se llaman igual y no tienen VD.
+    if (e.system?.details && e.system.details.cr === null) continue;
     seen.add(key);
     if (original !== name) translated += 1;
     const d = e.system?.details ?? {};
@@ -1406,6 +1413,32 @@ function pickWeighted(arr, w) {
   return arr.at(-1);
 }
 
+/** v1.1.14 (#5): qué le falta a un actor para poder entrar en combate (lista de motivos), o null si está completo. */
+function lacksOf(actor) {
+  if (!abilities) return null; // sin motor de habilidades (antes de iniciar) no se decide
+  const a = abilities.auditOf(actor);
+  return a && !a.playable ? a.missing : null;
+}
+
+/**
+ * v1.1.14 (#5): última comprobación, al entrar en combate, venga de donde venga la criatura (plantilla, GM, invocada).
+ * Las incompletas se ocultan y se ignoran. Devuelve los ids que sí pueden entrar.
+ */
+async function blockIncomplete(scene, ids, where) {
+  const ok = [], blocked = [];
+  for (const id of ids) {
+    const t = scene.tokens.get(id);
+    const lack = t && !isPC(t) && t.actor && t.disposition === C().HOSTILE ? lacksOf(t.actor) : null;
+    if (lack) blocked.push({ t, lack }); else ok.push(id);
+  }
+  if (blocked.length) {
+    await scene.updateEmbeddedDocuments("Token", blocked.map(({ t }) => ({ _id: t.id, hidden: true, [`flags.${MOD}.ignore`]: true, [`flags.${MOD}.selected`]: false, [`flags.${MOD}.blocked`]: true })), { [MOD]: { setup: true } });
+    for (const { t, lack } of blocked) await addEvent({ type: "creature-blocked", scene: scene.name, npc: t.name, region: t.getFlag(MOD, "encounter") ?? null, where, motivos: lack });
+    console.warn(`${MOD} | criaturas incompletas que no entran en combate:`, blocked.map(({ t, lack }) => `${t.name}: ${lack.join(" | ")}`));
+  }
+  return ok;
+}
+
 /**
  * Puebla las regiones "Encuentro-x" de una escena con criaturas del estilo del mapa, ocultas (reserva).
  * options: { style, levels: [min, max], maxPerRegion, include, exclude, keepExisting, regions: [nombres] }
@@ -1467,14 +1500,18 @@ async function populateScene(sceneOrName, options = {}) {
   // v1.0.1: letras únicas en toda la escena (antes por región: dos "Jefe de los bandidos B" en el mismo combate).
   const sceneNum = new Map();
   const excludedAll = new Map(); // v1.1.12 (#11): criaturas descartadas por habilidades que el módulo no sabe jugar
-  const relaxedRegions = [];
+  const widenedRegions = []; // v1.1.14: regiones con la ventana de VD ampliada o sin poblar
   for (const r of [...regions].sort(() => Math.random() - 0.5)) {
     // v1.1.0 (punto 15): jefe fijo de la región (flag boss.actorUuid en la región; macro "Mazmorras GM · jefe de la región").
     if (r.boss) {
       const cfg = r.region.getFlag?.(MOD, "boss") ?? r.region.flags?.[MOD]?.boss ?? null;
       if (cfg?.actorUuid) {
         const fixed = await bossActorFor(cfg.actorUuid).catch((err) => { addEvent({ type: "error", where: "boss-actor", msg: err.message }); return null; });
-        if (fixed) {
+        const bossLack = fixed ? lacksOf(fixed) : null; // v1.1.14 (#5)
+        if (bossLack) {
+          report.push({ region: r.region.name, aviso: `jefe fijo incompleto (${fixed.name}): lo elige el módulo` });
+          await addEvent({ type: "creature-blocked", scene: scene.name, npc: fixed.name, region: r.region.name, where: "jefe-fijo", motivos: bossLack });
+        } else if (fixed) {
           const n = SIZE_CELLS[fixed.system?.traits?.size] ?? 1;
           const cells = freeCellsInRegion(scene, r.region, n, occ);
           if (cells.length) {
@@ -1497,14 +1534,24 @@ async function populateScene(sceneOrName, options = {}) {
     const target = Math.round(strongest * 1.25);
     const lo = Math.max(10, Math.floor(weakest / 4));
     const hi = Math.max(lo, Math.floor(strongest / 2));
-    let window = catalog.filter((c) => c.xp >= lo && c.xp <= hi);
-    // v1.1.12 (#11, decisión del usuario 16/12): solo criaturas cuyas habilidades de combate sabe jugar el módulo. Las
-    // demás se anotan con el motivo (encounter-creatures-excluded) para hacerlas en otra versión.
-    if (abilities && S1("abilityStrict", true)) {
-      const f = await abilities.filterPlayable(catalogCache.pack, window);
-      for (const x of f.excluded) excludedAll.set(x.name, x);
-      if (f.playable.length) window = f.playable;
-      else if (window.length) relaxedRegions.push({ region: r.region.name, why: "ninguna criatura de la ventana de VD se puede jugar entera: se usan igualmente", excluidas: f.excluded.length });
+    const inWindow = catalog.filter((c) => c.xp >= lo && c.xp <= hi);
+    // v1.1.14 (#5, decisión del usuario 16/12): una criatura con algo utilizable en combate que el módulo no sepa hacer no
+    // entra. Sin excepciones (antes, si ninguna de la ventana valía, se usaban igualmente). Si faltan, se amplía la ventana
+    // de VD con las completas más cercanas; si no hay ninguna, la región no se puebla y se avisa.
+    let f = await abilities.filterPlayable(catalogCache.pack, inWindow);
+    for (const x of f.excluded) excludedAll.set(x.name, x);
+    let win = V1114.completeWindow({ complete: f.playable, lo, hi, weakest, strongest });
+    if (f.playable.length < 3 || !f.playable.some((c) => c.xp <= weakest)) {
+      f = await abilities.filterPlayable(catalogCache.pack, catalog);
+      win = V1114.completeWindow({ complete: f.playable, lo, hi, weakest, strongest });
+      if (win.widened) widenedRegions.push({ region: r.region.name, why: "pocas criaturas completas en la ventana de VD: se amplía", añadidas: win.widened });
+    }
+    const window = win.window;
+    if (win.empty) {
+      const aviso = "ninguna criatura completa cabe en esta región: no se puebla";
+      report.push({ region: r.region.name, dificultad: `${r.diff} ${diffLabel(r.diff)}`, tipo: MAP_STYLES[rStyle].label, criaturas: 0, aviso });
+      widenedRegions.push({ region: r.region.name, why: aviso, excluidas: f.excluded.length });
+      continue;
     }
     // Historial: fuera los tipos recientes; si no queda nada, los menos recientes.
     const notRecent = (arr) => {
@@ -1656,9 +1703,12 @@ async function populateScene(sceneOrName, options = {}) {
     historial: depth ? `${history.length} mazmorra(s), ${recent.size} tipos evitados` : "desactivado", tiposDelHistorial: historyHits, reason: options.reason ?? null };
   await addEvent({ type: "encounter-populate", scene: scene.name, style: style ?? "por región", difficultyOffset: offset, levels: [lmin, lmax], variedad, regions: report });
   // v1.1.12 (#11): qué criaturas se descartaron y por qué (motivo por habilidad, para la siguiente versión).
-  if (excludedAll.size || relaxedRegions.length) {
+  if (excludedAll.size || widenedRegions.length) {
     await addEvent({ type: "encounter-creatures-excluded", scene: scene.name, count: excludedAll.size,
-      creatures: [...excludedAll.values()].sort((a, b) => a.cr - b.cr).map((x) => ({ criatura: x.name, original: x.original, VD: crLabel(x.cr), motivos: x.motivos })), relaxed: relaxedRegions });
+      creatures: [...excludedAll.values()].sort((a, b) => a.cr - b.cr).map((x) => ({ criatura: x.name, original: x.original, VD: crLabel(x.cr), motivos: x.motivos })), widened: widenedRegions });
+    // Al GM, si alguna región se queda sin criaturas.
+    const empty = widenedRegions.filter((x) => x.excluidas !== undefined);
+    if (empty.length) ui.notifications?.warn?.(`Mazmorra "${scene.name}": ${empty.map((x) => x.region).join(", ")} sin criaturas completas; se queda vacía.`);
   }
   console.log(`${MOD} | variedad:`, variedad);
   console.log(`${MOD} | "${scene.name}" poblada (${style ? MAP_STYLES[style].label : "tipo por región"}, niveles ${lmin}–${lmax}${offset ? `, dificultad ${offset > 0 ? "+" : ""}${offset}` : ""}): ${creates.length} criaturas ocultas.`);
@@ -1847,8 +1897,9 @@ async function joinRegionMates(combat, scene) {
     ...combat.combatants.map((c) => scene.tokens.get(c.tokenId)).filter((t) => t && !isPC(t)).map((t) => t.getFlag(MOD, "encounter")).filter(Boolean)]);
   if (!regions.size) return [];
   if (regions.size !== (combat.getFlag(MOD, "regions") ?? []).length) await combat.setFlag(MOD, "regions", [...regions]);
-  const mates = scene.tokens.filter((t) => !inCombat.has(t.id) && !isPC(t) && t.disposition === K.HOSTILE && !t.hidden && isAlive(t)
+  let mates = scene.tokens.filter((t) => !inCombat.has(t.id) && !isPC(t) && t.disposition === K.HOSTILE && !t.hidden && isAlive(t)
     && regions.has(t.getFlag(MOD, "encounter")) && t.getFlag(MOD, "selected") && !t.getFlag(MOD, "gmRemoved"));
+  { const okIds = new Set(await blockIncomplete(scene, mates.map((t) => t.id), "compañeros")); mates = mates.filter((t) => okIds.has(t.id)); } // v1.1.14 (#5)
   if (!mates.length) return [];
   await scene.updateEmbeddedDocuments("Token", mates.map((t) => ({ _id: t.id, [`flags.${MOD}.heard`]: true, [`flags.${MOD}.turnsTaken`]: 0 })), { [MOD]: { setup: true } });
   const created = await combat.createEmbeddedDocuments("Combatant", mates.map((t) => ({ ...combatantData(scene, t.id), hidden: true })));
@@ -1937,7 +1988,9 @@ async function ensureCombatInner(scene, pcs, seen, trigger) {
     await t.unsetFlag(MOD, "fleeing").catch(() => {});
     await addEvent({ type: "ai-flee-back", npc: t.name, why: "visto de nuevo" });
   }
-  const wanted = [...pcIds, ...hIds];
+  const hOk = await blockIncomplete(scene, hIds, "combate"); // v1.1.14 (#5)
+  if (hIds.length && !hOk.length) { await addEvent({ type: "combat-skip", scene: scene.name, reason: "solo hay criaturas incompletas" }); return; }
+  const wanted = [...pcIds, ...hOk];
   const adv = game.settings.get(MOD, "npcAmbushAdvantage") ? ambushIds(seen) : new Set();
 
   const existing = game.combats.find((c) => (c.scene?.id ?? c._source?.scene) === scene.id);
@@ -4617,6 +4670,35 @@ async function rollRecharges(combat, cbt, actor) {
 }
 
 /**
+ * v1.1.14 (#1): Regeneración al empezar el turno (Oni, Trol…). No gasta acción y solo una vez por turno aunque el turno se
+ * arranque dos veces. Con 0 PG no cura.
+ */
+async function regenerateAtTurnStart(combat, cbt, actor) {
+  if (!actor || cbt.hasPlayerOwner) return;
+  const k = turnKey(combat);
+  state.regenDone ??= new Set();
+  if (state.regenDone.has(k)) return;
+  state.regenDone.add(k);
+  for (const item of listOf(actor.items)) {
+    const r = V1114.regenerationOf(item);
+    if (!r) continue;
+    const hp = actor.system?.attributes?.hp ?? {};
+    const pre = V1114.regenerationAmount({ hp: hp.value, max: hp.max, total: Infinity });
+    if (pre.why) { await addEvent({ type: "ai-regen", npc: cbt.name, trait: item.name, skip: pre.why, hp: hp.value }); return; }
+    const before = Number(hp.value) || 0;
+    const roll = await new Roll(r.formula, actor.getRollData?.() ?? {}).evaluate();
+    const { heal } = V1114.regenerationAmount({ hp: before, max: hp.max, total: roll.total });
+    if (heal > 0) await actor.applyDamage([{ value: heal, type: "healing", properties: new Set() }]);
+    const after = actor.system?.attributes?.hp?.value ?? null;
+    await addEvent({ type: "ai-regen", npc: cbt.name, trait: item.name, formula: r.formula, total: roll.total, heal, hp: `${before} → ${after}` });
+    const scene = sceneOfCombat(combat);
+    // Oculto a los jugadores mientras no lo hayan visto.
+    if (heal > 0 && scene && !cbt.hidden) await say(scene, `<p><i>${esc(cbt.name)} se regenera (<b>${esc(item.name)}</b>): recupera ${heal} PG.</i></p>`).catch(() => {});
+    return;
+  }
+}
+
+/**
  * v1.1.1 (punto 27): acción de utilidad del hostil, por la característica (nombre de la actividad, estado que aplica).
  * Regla aceptada por el usuario (01/12): Int ≥ 6 y (sin objetivo a su alcance o PG ≤ 50 %). Invisibilidad: gasta la acción
  * (termina el turno). Retirarse como acción adicional: no provoca AO este turno y sigue el turno.
@@ -6232,6 +6314,7 @@ async function npcTurnStartRecover(combat, cbt) {
   state.reactionUsed?.delete(reactionKey(combat.id, cbt.tokenId));
   const actor = cbt.token?.actor ?? cbt.actor;
   await rollRecharges(combat, cbt, actor).catch((err) => addEvent({ type: "error", where: "recharge", npc: cbt.name, msg: err.message })); // v1.1.13
+  await regenerateAtTurnStart(combat, cbt, actor).catch((err) => addEvent({ type: "error", where: "regeneration", npc: cbt.name, msg: err.message })); // v1.1.14
   const la = actor?.system?.resources?.legact;
   if (la && Number(la.max) > 0) {
     const upd = "spent" in la ? (Number(la.spent) ? { "system.resources.legact.spent": 0 } : null) : (Number(la.value) < Number(la.max) ? { "system.resources.legact.value": Number(la.max) } : null);
@@ -6301,6 +6384,11 @@ async function oaAgainstPc(doc, from, options) {
  */
 async function moveWithOa(scene, token, cells, g, ctx = {}) {
   const combat = ctx.combat;
+  // v1.1.14 (#2): Vuelo rasante (si se mueve volando) y Ágil: alejarse no provoca.
+  if (combat && !ctx.noOa && cells.length > 1) {
+    const trait = V1114.noProvokeTrait(listOf(token.actor?.items).map((i) => ({ name: i.name, identifier: i.system?.identifier })), moveActionOf(token.actor));
+    if (trait) { ctx = { ...ctx, noOa: true }; await addEvent({ type: "ai-no-provoke", npc: token.name, trait }); }
+  }
   // v1.1.1: un hostil que usó Retirarse (acción de utilidad, punto 27) no provoca en este turno.
   if (!S1("oaPcToNpc", true) || !combat || cells.length < 2 || ctx.noOa || token.getFlag?.(MOD, "disengagedTurn") === turnKey(combat)) return moveWithRetry(scene, token, cells, g, ctx);
   // v1.1.1 (punto 6, logs D y F): se pregunta a TODOS los PJ de cuyo alcance sale, no solo al primero. El camino se recorre
@@ -7568,7 +7656,7 @@ function arrivalWarning(actor) {
 // Pruebas en Node (sin Foundry): expone el core y algunas funciones internas.
 if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, addEvent, allEvents, flushEvents, coverOf, autoInit, logStore, untieSameActor, ensureCombat, evaluate, pcDownedTurn, onPcDamaged, castsSpell, messageKind, state, syncUnconscious, movementBlock, computeSightings, canSee, combinedMods, targetForAttack, gridInfo, locates, npcTurn,
   isLit, approachPath, doorsOnPath, closedDoors, moveWallsNoDoors, mapWarnings, doAttack, onPcRollMessage, onPcSaveUsage, applyAllyHealing, driveTurn, extendAiDeadline, checkStart, pcHpChanged, moduleVersions, report, getCombatApi: () => combatApi,
-  checkCombatEnd, checkPcTurns, armPcTurn, npcHpLoss, runRiders, attackOptions, resolvePlan, getAiActions: () => aiActions, repairJson, arrivalWarning, npcSave, legendaryAfterTurn, oaAgainstPc, moveWithOa, parseEncounterRegion, mapWarnings2: mapWarnings, // v1.1.0
+  checkCombatEnd, checkPcTurns, armPcTurn, npcHpLoss, runRiders, attackOptions, resolvePlan, getAiActions: () => aiActions, repairJson, arrivalWarning, npcSave, legendaryAfterTurn, oaAgainstPc, moveWithOa, blockIncomplete, gridInfo, parseEncounterRegion, mapWarnings2: mapWarnings, // v1.1.0
   onStealthRoll, conditionMods, getV113: () => v113, getV111: () => v111, // v1.1.3
   checkStealth, npcSearch, getV115: () => v115, // v1.1.5
   getV118: () => v118, getV114: () => v114, getV117: () => v117, findPath, dangerCells, startInSightWarnings, llmChat, fleeTurn, // v1.1.8
@@ -7706,7 +7794,7 @@ Hooks.once("init", () => {
   combatApi = initCombat(combatCtx);
   ext.combatRequest = (userId, data) => (data?.op === "detach" && v113 ? v113.handleRequest(userId, data)
     : v114?.OPS?.has(data?.op) ? v114.handleRequest(userId, data) : combatApi.handleRequest(userId, data)); // v1.1.3, v1.1.4
-  abilities = initAbilities({ MOD, addEvent: (e) => addEvent(e) }); // v1.1.12 (#11)
+  abilities = initAbilities({ MOD, addEvent: (e) => addEvent(e), useMidi: () => !!combatApi?.useMidi?.() }); // v1.1.12 (#11), v1.1.14
   aiActions = initAiActions({
     MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), hpOf: (t) => hpOf(t), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t),
     markDefeated: (t) => markDefeated(t), onPcDamaged: (...a) => onPcDamaged(...a), combatApi: () => combatApi, markPcDead: (a, why) => markPcDead(a, why), // v1.1.2
@@ -7785,7 +7873,7 @@ Hooks.once("init", () => {
   reg("mixMinCreatures", { config: false, type: Number, default: 2 });
   reg("mixMinCreaturesBig", { config: false, type: Number, default: 3 });
   reg("mixMinKinds", { config: false, type: Number, default: 2 });
-  reg("abilityStrict", { config: false, type: Boolean, default: true });
+  // v1.1.14 (#5): el ajuste abilityStrict (1.1.12) se retira: una criatura incompleta nunca entra, aunque estuviera guardado.
   reg("acAdjust", { config: false, type: Boolean, default: false });
   reg("acAdjustPct", { config: false, type: Number, default: 5 });
   reg("acAdjustMax", { config: false, type: Number, default: 40 });

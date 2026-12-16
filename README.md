@@ -343,6 +343,9 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
   1.1.11: *Exportar registro* lee siempre los archivos del disco **y** el ajuste del mundo (antes, uno u otro según el
   modo del momento) y dice en la cabecera (`log.sources`, `log.gaps`) de dónde sale cada cosa y los huecos. Funciona
   desde cualquier GM aunque GM-Auto esté cerrado. Al cerrar GM-Auto se sube el último lote (`executor-stop`).
+- **Nuevo en la 1.1.14: solo criaturas completas.** Una criatura entra en combate solo si el módulo sabe jugar todo lo que tiene
+  (rasgos, reacciones, recargas, acciones legendarias, textos). No se puede desactivar. Con Midi-QOL activo hay algunas menos, porque
+  Midi no deja actuar a ciertas reacciones. La macro *Mazmorras GM · Auditar criaturas* dice cuáles entran y qué le falta a cada una.
 - **Nuevo en la 1.1.13: recargas y áreas de las criaturas.** El módulo tira la recarga («5–6») de los alientos al empezar su turno
   (`ai-recharge`), salvo que actives la de dnd5e (*Ajustes del sistema → Combate → Recarga automática*). Si una criatura tiene un
   área lista y no la usa, el registro dice por qué (`ai-area-skip`).

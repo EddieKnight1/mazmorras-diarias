@@ -515,7 +515,8 @@ export function initAiActions(ctx) {
       for (const a of list(item.system?.activities)) {
         if (a.activation?.type !== "reaction") continue;
         const changes = list(a.effects).flatMap((ref) => list((ref?.effect ?? item.effects?.get?.(ref?._id ?? ref?.id))?.changes));
-        const text = `${item.flags?.babele?.originalPayload?.system?.description?.value ?? ""} ${item.system?.description?.value ?? ""}`;
+        const bp = item.flags?.babele?.originalPayload ?? {}; // v1.1.14: el original llega como `description` (como en el resto del módulo)
+        const text = `${bp.description ?? bp.system?.description?.value ?? ""} ${item.system?.description?.value ?? ""}`;
         // v1.1.12 (#11): la Parada del compendio 2024 trae el bono en la fórmula de la actividad, no en el texto.
         const r = V1112.reactionAcBonus({ activity: a, changes, text, prof: Number(actor?.system?.attributes?.prof) || 2 });
         if (!r) continue;

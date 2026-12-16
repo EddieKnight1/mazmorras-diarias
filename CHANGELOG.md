@@ -2,6 +2,29 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.14] - 2026-12-16
+
+Backlog 1.1.14 (`claude/backlog-1.1.14.md`), fase A: auditoría total de las criaturas. Decisiones del usuario del 16/12: todo lo
+que tiene una criatura se evalúa y se usa; lo que solo hace Midi-QOL no cuenta; una criatura incompleta no entra en combate.
+
+### Changed
+- **Solo entran en combate criaturas completas (MENOS VARIEDAD):** del SRD 5.2, 101 de 333 con Midi-QOL activo (106 sin él);
+  antes pasaban por buenas 288 de 380 porque no se miraban los rasgos ni los textos. El resto vuelve según se implemente.
+- **Auditoría total** (`scripts/rules/v1114.mjs`): se evalúa cada objeto, cada actividad y cada frase de la ficha, además de
+  defensas, sentidos, velocidades y acciones legendarias. Lo que no se reconoce es «falta», nunca «ok». Lo que el módulo solo hace sin
+  Midi-QOL (Parada, Resistencia legendaria) cuenta como falta si Midi está activo.
+- **Sin excepciones en el filtro:** antes se usaban criaturas incompletas si no había otra en la ventana de VD, si no se podían
+  auditar o si se apagaba el ajuste. Ahora se amplía la ventana y, si no hay ninguna, la región queda vacía y se avisa al GM.
+  El ajuste «Solo criaturas que el módulo sabe jugar» desaparece.
+- **Última comprobación al entrar en combate** (`creature-blocked`): también las criaturas puestas a mano y el jefe fijo.
+
+### Fixed
+- **Regeneración** (Oni, Trol, Miembro de trol, Guardián escudo): se aplica al empezar su turno, sin gastar acción (`ai-regen`).
+- **Vuelo rasante y Ágil:** alejarse ya no provoca ataques de oportunidad (`ai-no-provoke`).
+- **CD para librarse de un agarre:** el Atletismo pasivo de la criatura (compendio 2024), no 8 + Fuerza + competencia.
+- **Parada con la ficha traducida:** se lee el texto original de Babele.
+- Araña, Avispa y Ciempiés gigantes: el catálogo podía coger la versión invocada por un conjuro, sin VD.
+
 ## [1.1.13] - 2026-12-16
 
 Backlog 1.1.13 (`claude/backlog-1.1.13.md`): log `mazmorras-diarias-2026-12-16T10-02-25-922Z.json`, Darian contra 4 basiliscos:

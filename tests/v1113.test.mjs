@@ -30,7 +30,7 @@ t("CD como dnd5e 6.1.2: con cálculo se ignora la fórmula (Aliento de fuego: «
 });
 t("ningún fichero lee la CD por su cuenta (solo rules/v1113.mjs y la auditoría)", () => {
   const bad = [];
-  const walk = (d) => { for (const f of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, f.name); if (f.isDirectory()) walk(p); else if (/\.m?js$/.test(f.name) && !/v1113\.mjs$|abilities\.mjs$/.test(p) && /dc\?*\.value/.test(fs.readFileSync(p, "utf8").replace(/\/\/.*|^\s*\*.*/gm, "").replace(/num\(dc\.value\)/g, ""))) bad.push(p); } };
+  const walk = (d) => { for (const f of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, f.name); if (f.isDirectory()) walk(p); else if (/\.m?js$/.test(f.name) && !/v1113\.mjs$|abilities\.mjs$|data.srd-creature-text\.mjs$/.test(p) && /dc\?*\.value/.test(fs.readFileSync(p, "utf8").replace(/\/\/.*|^\s*\*.*/gm, "").replace(/num\(dc\.value\)/g, ""))) bad.push(p); } };
   walk(`${root}/scripts`);
   assert.deepEqual(bad, []);
 });

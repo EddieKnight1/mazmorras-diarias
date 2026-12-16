@@ -138,9 +138,25 @@ export const setSetting = (k, v) => settings.set(`mazmorras-diarias.${k}`, v);
 let idn = 0;
 export const nid = (p = "x") => `${p}${++idn}`;
 
+/** v1.1.14: datos en bruto de un actor simulado, como `toObject()` en Foundry (la auditoría total los lee). */
+export function rawActor(a) {
+  const plain = (v, seen = new Set()) => {
+    if (v === null || typeof v !== "object") return typeof v === "function" ? undefined : v;
+    if (seen.has(v)) return undefined;
+    const s2 = new Set(seen).add(v);
+    if (v instanceof Map) return [...v.values()].map((x) => plain(x, s2));
+    if (v instanceof Set || Array.isArray(v)) return [...v].map((x) => plain(x, s2));
+    const out = {};
+    for (const k of Object.keys(v)) { if (["actor", "item", "parent", "token", "_source"].includes(k)) continue; const x = plain(v[k], s2); if (x !== undefined) out[k] = x; }
+    return out;
+  };
+  return { _id: a.id, name: a.name, type: a.type, flags: plain(a.flags), system: plain(a.system), items: [...(a.items ?? [])].map((i) => ({ _id: i.id, type: i.type ?? "feat", name: i.name, flags: plain(i.flags ?? {}), effects: plain(i.effects ?? []), system: plain(i.system ?? {}) })) };
+}
+
 export function mkActor({ name, type = "npc", hp = 10, max = 10, ac = 12, owner = false, statuses = [], abilities = {}, int = 10, ctype = "humanoid", items = [] } = {}) {
   const a = new globalThis.Actor();
   Object.assign(a, {
+    toObject() { return rawActor(this); },
     id: nid("a"), name, type, hasPlayerOwner: owner, isOwner: true, statuses: new Set(statuses), flags: {}, img: "x.png",
     prototypeToken: { texture: { src: "x.png" } },
     system: { attributes: { hp: { value: hp, max, temp: 0 }, ac: { value: ac }, movement: { walk: 30 }, prof: 2, death: { success: 0, failure: 0 } },
@@ -177,7 +193,8 @@ export function mkScene({ name = "S", walls = [], lights = [], darkness = 0, glo
     walls: new Coll(walls.map((w) => ({ id: nid("w"), move: 20, sight: 20, light: 20, door: 0, ds: 0, dir: 0, ...w, async update(u) { Object.assign(this, u); } }))),
     lights: new Coll(lights.map((l) => ({ id: nid("l"), hidden: false, walls: true, rotation: 0, ...l }))),
     tokens: new Coll(), regions: new Coll(), levels: new Coll(), flags: { "mazmorras-diarias": { watch: true, instance: instance ?? undefined } },
-    getFlag(m, k) { return this.flags?.[m]?.[k]; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; }
+    getFlag(m, k) { return this.flags?.[m]?.[k]; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; },
+    async updateEmbeddedDocuments(type, list) { for (const { _id, ...u } of list) { const d = this.tokens.get(_id); for (const [k, v] of Object.entries(u)) { const ks = k.split("."); let o = d; for (const x of ks.slice(0, -1)) o = o[x] ??= {}; o[ks.at(-1)] = v; } } return list; }
   };
   game.scenes.set(s.id, s);
   return s;

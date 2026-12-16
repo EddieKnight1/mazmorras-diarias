@@ -134,6 +134,9 @@ export function initV112(ctx) {
     if (actDc) return { dc: actDc, source: "actividad que lo causó", from: o.actor?.name ?? null };
     const g = o.actor;
     if (g) {
+      // v1.1.14: «escape DC [[lookup @skills.ath.passive]]» (compendio 2024): la CD es el Atletismo pasivo del que agarra.
+      const passive = Number(g.system?.skills?.ath?.passive);
+      if (passive > 0 && /escape DC \[\[lookup @skills\.ath\.passive/i.test(`${o.item?.flags?.babele?.originalPayload?.description ?? ""} ${o.item?.system?.description?.value ?? ""}`)) return { dc: passive, source: "Atletismo pasivo del agarrador", from: g.name };
       const str = Number(g.system?.abilities?.str?.mod) || 0, prof = Number(g.system?.attributes?.prof) || 2;
       return { dc: 8 + str + prof, source: "8 + Fue + BC del agarrador (sin CD en los datos)", from: g.name, warn: true };
     }

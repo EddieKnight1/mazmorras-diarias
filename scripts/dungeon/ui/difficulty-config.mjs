@@ -33,7 +33,6 @@ export const DIFFICULTY_SECTIONS = [
   {
     title: "Habilidades de las criaturas",
     fields: [
-      { key: "abilityStrict", type: "bool", label: "Solo criaturas que el módulo sabe jugar al 100 %", hint: "Activado: al poblar una mazmorra se revisan las habilidades de cada criatura (ataques, salvaciones, conjuros, reacciones, acciones legendarias, auras…). Si alguna habilidad de combate no la sabe usar el módulo, la criatura no se pone y se anota el motivo (encounter-creatures-excluded). Desactivado: se ponen todas, aunque alguna habilidad no se use." }
     ],
     audit: true
   },
@@ -80,7 +79,7 @@ export function makeDifficultyConfigApp({ MOD, onAudit = null }) {
       el.style.padding = "0.5rem";
       el.innerHTML = DIFFICULTY_SECTIONS.map((s) => `<fieldset style="margin:.4rem 0"><legend>${esc(s.title)}</legend>${s.fields.map(field).join("")}
         ${s.audit && onAudit ? `<button type="button" data-action="audit"><i class="fas fa-clipboard-check"></i> Auditar el compendio de criaturas</button>
-          <p class="hint" style="font-size:85%;margin:.25rem 0">Revisa todas las criaturas del compendio: cuántas se pueden jugar enteras y por qué no las demás (va al registro como «creature-audit» y a la consola).</p>` : ""}
+          <p class="hint" style="font-size:85%;margin:.25rem 0">Solo entran en combate las criaturas que el módulo sabe jugar enteras: rasgos, ataques, salvaciones, conjuros, reacciones, recargas y acciones legendarias. No se puede desactivar. Este botón revisa todas las criaturas del compendio: cuántas se pueden jugar enteras y por qué no las demás (va al registro como «creature-audit» y a la consola).</p>` : ""}
         </fieldset>`).join("") + `<button type="button" data-action="save"><i class="fas fa-save"></i> Guardar</button>`;
       return el;
     }

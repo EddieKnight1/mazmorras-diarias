@@ -8,7 +8,11 @@
 // (tests/fixtures/actors24-srd52.json; tools/audit-creatures.mjs). Aquí solo se leen las fichas de Foundry: la CD ya
 // calculada por dnd5e (`save.dc.value`) y la CD de conjuros del actor se pasan a la auditoría.
 
-import { auditActor, auditSummary, AUDIT_VERSION } from "../rules/v1112.mjs";
+// v1.1.14: la auditoría es TOTAL (../rules/v1114.mjs): cada rasgo, actividad y frase de la ficha tiene su veredicto, y lo que
+// no se reconoce es «falta». Una criatura incompleta, o que no se puede auditar, no entra en combate. Sin excepciones.
+
+import { auditCreature, creatureSummary, AUDIT_VERSION } from "../rules/v1114.mjs";
+import { srdText, srdName } from "../data/srd-creature-text.mjs";
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
 
@@ -16,6 +20,11 @@ const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [.
  * @param {object} ctx  { MOD, addEvent }
  */
 export function initAbilities(ctx) {
+  /** ¿Resuelve Midi-QOL las tiradas? Lo que el módulo solo hace sin él cuenta como falta. */
+  const midiOn = () => { try { return !!ctx.useMidi?.(); } catch (err) { return false; } };
+  const keyOf = (k) => `${k}|${AUDIT_VERSION}|${midiOn() ? "midi" : "propio"}`;
+  /** Id de la criatura en el compendio SRD (el propio documento, o de dónde se importó). */
+  const srdIdOf = (actor) => String(actor?._stats?.compendiumSource ?? actor?.flags?.[ctx.MOD]?.source ?? actor?.flags?.core?.sourceId ?? actor?.uuid ?? "").split(".").at(-1);
   const cache = new Map(); // uuid o id del actor → auditoría
 
   /** Datos del actor para la auditoría: toObject() con la CD calculada de cada salvación (dnd5e la prepara en la ficha). */
@@ -46,10 +55,20 @@ export function initAbilities(ctx) {
   /** Auditoría de un actor de Foundry (en caché por actor y versión de la auditoría). */
   function auditOf(actor, { key = null } = {}) {
     if (!actor) return null;
-    const k = `${key ?? actor.uuid}|${AUDIT_VERSION}`;
+    const k = keyOf(key ?? actor.uuid);
     if (cache.has(k)) return cache.get(k);
     const spellDc = Number(actor.system?.attributes?.spell?.dc) || null;
-    const a = auditActor(auditData(actor), { spellDc });
+    let a;
+    try {
+      // Ficha traducida sin el original de Babele: el texto inglés sale de la tabla del SRD.
+      const id = srdIdOf(actor);
+      const data = auditData(actor);
+      if (!data.flags?.babele?.originalName && srdName(id)) data.originalName = srdName(id);
+      a = auditCreature(data, { spellDc, midi: midiOn(), fallback: (it) => srdText(id, it._id ?? it.id) });
+    } catch (err) {
+      const why = `no se puede auditar: ${err.message}`;
+      a = { name: actor.name, cr: Number(actor.system?.details?.cr) || 0, playable: false, abilities: [], elements: [], missing: [why], unsupported: [why], counts: {}, totals: {}, version: AUDIT_VERSION };
+    }
     a.uuid = actor.uuid;
     cache.set(k, a);
     return a;
@@ -57,7 +76,7 @@ export function initAbilities(ctx) {
 
   /** Auditoría de una entrada del catálogo (índice del compendio): carga el documento una vez por sesión. */
   async function auditEntry(pack, entry) {
-    const k = `${entry.uuid}|${AUDIT_VERSION}`;
+    const k = keyOf(entry.uuid);
     if (cache.has(k)) return cache.get(k);
     const doc = await pack.getDocument(entry.id).catch(() => null);
     if (!doc) return null;
@@ -66,14 +85,14 @@ export function initAbilities(ctx) {
   }
 
   /**
-   * Filtra un catálogo: devuelve { playable: [entradas], excluded: [{ name, cr, motivos }] }. Las criaturas que no se
-   * pueden auditar (sin documento) se dejan pasar con aviso.
+   * Filtra un catálogo: devuelve { playable: [entradas], excluded: [{ name, cr, motivos }] }. v1.1.14 (#5): las criaturas que
+   * no se pueden auditar (sin documento) quedan FUERA (antes se dejaban pasar).
    */
   async function filterPlayable(pack, entries) {
     const playable = [], excluded = [], unknown = [];
     for (const e of entries) {
       const a = await auditEntry(pack, e);
-      if (!a) { unknown.push(e.name); playable.push(e); continue; }
+      if (!a) { unknown.push(e.name); excluded.push({ name: e.name, original: e.original ?? null, cr: e.cr, motivos: ["no se puede auditar: el compendio no da la ficha"] }); continue; }
       if (a.playable) playable.push(e);
       else excluded.push({ name: e.name, original: e.original ?? null, cr: e.cr, motivos: a.unsupported });
     }
@@ -88,9 +107,9 @@ export function initAbilities(ctx) {
     const idx = entries ?? [...(await pack.getIndex({ fields: ["type", "system.details.cr"] }))].filter((e) => e.type === "npc").map((e) => ({ id: e._id, name: e.name, uuid: e.uuid ?? pack.getUuid(e._id), cr: Number(e.system?.details?.cr) || 0 }));
     const audits = [];
     for (const e of idx) { const a = await auditEntry(pack, e); if (a) audits.push({ ...a, name: e.name, cr: e.cr }); }
-    const sum = auditSummary(audits);
+    const sum = creatureSummary(audits);
     const unplayable = audits.filter((a) => !a.playable).map((a) => ({ criatura: a.name, VD: a.cr, motivos: a.unsupported.join(" | ") }));
-    await ctx.addEvent({ type: "creature-audit", pack: pack.collection, version: AUDIT_VERSION, ...sum, reasons: sum.reasons.slice(0, 25), unplayable: unplayable.slice(0, 200) });
+    await ctx.addEvent({ type: "creature-audit", pack: pack.collection, version: AUDIT_VERSION, midi: midiOn(), ...sum, reasons: sum.reasons.slice(0, 25), unplayable: unplayable.slice(0, 200) });
     return { ...sum, unplayable };
   }
 
