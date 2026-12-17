@@ -201,7 +201,7 @@ await t("7 pies de empuje en los textos", () => { assert.equal(V.pushFeet(THUNDE
 const STEADY = "As a Bonus Action, you give yourself Advantage on your next attack roll on the current turn. You can use this feature only if you haven't moved during this turn, and after you use it, your Speed is 0 until the end of the current turn.";
 await t("9 y 18 Puntería firme: ventaja en un ataque, velocidad 0 solo este turno, sin efectos repetidos", async () => {
   const f = scene({ distFt: 20 }), sa = act(f, "utility", { name: "Steady Aim", itemType: "feat", identifier: "steady-aim", text: STEADY });
-  const zero = () => f.pcA.createEmbeddedDocuments("ActiveEffect", [{ name: "Speed is 0", origin: sa.item.uuid, duration: { value: null, seconds: null } }]);
+  const zero = () => f.pcA.createEmbeddedDocuments("ActiveEffect", [{ name: "Speed is 0", origin: sa.item.uuid, duration: { value: Infinity, units: "seconds" } }]);
   await zero(); await zero(); await Mi.settle(60);
   assert.equal(named(f.pcA, "Speed is 0").length, 1);
   const bow = act(f, "attack", { name: "Arco", props: ["amm"], range: { value: 80, long: 320 }, attack: { type: { value: "ranged" } } });
@@ -214,7 +214,7 @@ await t("9 y 18 Puntería firme: ventaja en un ataque, velocidad 0 solo este tur
 });
 await t("9 y 18 si el combate acaba en ese turno, también se quita", async () => {
   const f = scene(), sa = act(f, "utility", { name: "Puntería firme", itemType: "feat", text: STEADY });
-  await f.pcA.createEmbeddedDocuments("ActiveEffect", [{ name: "Speed is 0", origin: sa.item.uuid, duration: {} }]); await Mi.settle(40);
+  await f.pcA.createEmbeddedDocuments("ActiveEffect", [{ name: "Speed is 0", origin: sa.item.uuid, duration: { value: Infinity } }]); await Mi.settle(40);
   Hooks.callAll("deleteCombat", f.combat, {}, game.user.id); await Mi.settle(40);
   assert.equal(named(f.pcA, "Speed is 0").length, 0);
   f.done();

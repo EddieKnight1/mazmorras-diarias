@@ -2,6 +2,31 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.18] - 2026-12-17
+
+Backlog 1.1.18 (`claude/backlog-1.1.18.md`). Arreglos de las partidas del 17/12 con la 1.1.17. **Sin probar en Foundry.**
+
+### Changed
+- **Atacar antes de la iniciativa (regla de casa):** quien ataca la tira con ventaja. Si empieza él, su ataque sale solo y con ventaja. Si
+  no, el ataque no se hace ni gasta nada; si estaba en sigilo lo conserva, y los enemigos no acuden ni le buscan hasta que acaba su primer turno.
+
+### Fixed
+- **Puntería firme** no daba ventaja ni devolvía la velocidad: Foundry 14 marca los efectos sin duración con Infinity, y el módulo lo
+  tomaba por una duración propia.
+- **Guardián escudo:** *Protección* ya no le sube la CA a él mismo; es para quien lleva su amuleto.
+- ***Savage Attacker*** y los demás rasgos al impactar preguntan cuando el impacto está confirmado, después de la Parada del enemigo.
+- **Concentración:** con la ventaja de *War Caster*, la ficha o Midi; el daño cuenta los PG temporales; dos golpes seguidos, dos ventanas
+  en orden.
+- ***Hellish Rebuke*** no se ofrecía si el daño lo absorbían los PG temporales o venía de un conjuro o un rasgo.
+- **Integridad:** un uso gastado ya no tapa otros cambios del mismo objeto.
+- **Etin:** una sola desventaja por golpe del Lucero del alba.
+- Registro: falso «demasiado lejos» con un PJ escondido.
+
+### Added
+- **Pausas de las criaturas:** 5 s antes de su turno y 2 s entre sus ataques, configurables en los ajustes.
+- Macros *Mazmorra: esquivar (acción)* y *Mazmorra: retirarse (acción)*. El GM debe repetir `await dg.installMacros()`.
+- Registro: dados de la iniciativa, origen de las curaciones de los PJ, y fichas que ve un espectador.
+
 ## [1.1.17] - 2026-12-17
 
 Backlog 1.1.17 (`claude/backlog-1.1.17.md`). Arreglos de las partidas del 16 y 17/12 con la 1.1.16. **Sin probar en Foundry.**

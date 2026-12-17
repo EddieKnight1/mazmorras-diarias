@@ -75,6 +75,11 @@ export const MACROS = [
     command: `await ${API}.combat.dash("action");` },
   { name: "Mazmorra: correr (acción adicional)", who: "jugador", img: "icons/svg/wingfoot.svg",
     command: `await ${API}.combat.dash("bonus");` },
+  // v1.1.18 (#13)
+  { name: "Mazmorra: esquivar (acción)", who: "jugador", img: "icons/svg/shield.svg",
+    command: `await ${API}.combat.defend("dodge");` },
+  { name: "Mazmorra: retirarse (acción)", who: "jugador", img: "icons/svg/wing.svg",
+    command: `await ${API}.combat.defend("disengage");` },
   // v1.1.3: soltar una criatura adherida (Estirge) de tu PJ o de otro a 5 ft (acción)
   { name: "Mazmorra: soltar criatura adherida", who: "jugador", img: "icons/svg/net.svg",
     command: `await ${API}.combat.detach();` },

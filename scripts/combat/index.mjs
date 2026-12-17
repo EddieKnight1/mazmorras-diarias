@@ -12,6 +12,7 @@
 //   - api                           game.modules.get(MOD).api.combat
 // ctx: funciones internas de main.mjs (visión, estados, daño, chat, registro, rejilla…).
 
+import * as V1118 from "../rules/v1118.mjs";
 import * as V1113 from "../rules/v1113.mjs"; // v1.1.13
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#15)
@@ -352,7 +353,7 @@ export function initCombat(ctx) {
    * no responde, no está conectado o el ajuste está desactivado, la tira el ejecutor sin diálogo.
    * Devuelve { total, by: "jugador" | "plazo" | "ejecutor", ms }.
    */
-  async function rollPcSave(tActor, tToken, { ability, dc = null, what = "", source = null, conditions = [] } = {}) {
+  async function rollPcSave(tActor, tToken, { ability, dc = null, what = "", source = null, conditions = [], concentration = false } = {}) {
     const timeoutMs = Math.max(5, Number(S("pcSaveTimeoutSec", 30)) || 30) * 1000;
     // v1.1.1 (punto 30.2): ventaja por un rasgo de la ficha leído de la descripción (Ascendencia feérica contra hechizado…).
     const v = ctx.v111?.();
@@ -365,6 +366,14 @@ export function initCombat(ctx) {
     }
     // v1.1.15: ventaja o desventaja de los efectos con claves de Midi, y caducidad de los que duran «hasta su próxima salvación».
     const flags = useMidi(MOD) ? { advantage: false, disadvantage: false } : midiSaveEdge(tActor.flags?.["midi-qol"], ability);
+    // v1.1.18 (#11): la de concentración tiene sus propias ventajas (War Caster, la ficha, Midi).
+    if (concentration) {
+      const mf = tActor.flags?.["midi-qol"] ?? {}, on = (v) => v === true || v === 1 || v === "1" || v === "true";
+      const ce = V1118.concentrationEdge({ warCaster: list(tActor.items).some((i) => i.type === "feat" && V1118.isWarCaster({ identifier: i.system?.identifier, name: i.name, originalName: i.flags?.babele?.originalName ?? i.flags?.babele?.originalPayload?.name })),
+        mode: tActor.system?.attributes?.concentration?.roll?.mode, flags: { advantage: on(mf.advantage?.concentration), disadvantage: on(mf.disadvantage?.concentration) } });
+      if (ce.advantage && !edge) edge = { condition: "perder la concentración", from: ce.why };
+      if (ce.disadvantage) flags.disadvantage = true;
+    }
     if (tToken?.parent) setTimeout(() => { v?.fire?.(tToken.parent, { type: "save", tokenId: tToken.id })?.catch?.(() => {}); }, 0);
     const user = S("pcSavesInBrowser", true) ? ownerUserOf(tActor, game.users) : null;
     let asked = null;
@@ -373,13 +382,14 @@ export function initCombat(ctx) {
       if (combat) ctx.extendAiDeadline(combat.id, timeoutMs + 5000);
       const abil = CONFIG.DND5E?.abilities?.[ability]?.label ?? ability;
       asked = await prompts.ask({ userId: user.id, kind: "save", title: `Salvación de ${abil}`, timeoutMs,
-        html: `<p><b>${esc(source?.name ?? "Un enemigo")}</b> → <b>${esc(tActor.name)}</b>: ${esc(what)}.</p><p>Tira una salvación de <b>${esc(abil)}</b>${dc ? ` (CD ${dc})` : ""}${edge ? ` <b>con ventaja</b> (un rasgo tuyo: contra ${esc(edge.condition)})` : ""}.</p><p><i>Si no tiras a tiempo, se tira sola.</i></p>`,
-        buttons: [{ id: "roll", label: "Tirar la salvación" }], data: { actorUuid: tActor.uuid, ability, dc, advantage: !!edge || flags.advantage, disadvantage: flags.disadvantage } });
+        html: `<p><b>${esc(source?.name ?? "Un enemigo")}</b> → <b>${esc(tActor.name)}</b>: ${esc(what)}.</p><p>Tira una salvación de <b>${esc(abil)}</b>${dc ? ` (CD ${dc})` : ""}${edge ? ` <b>con ventaja</b> (${esc(edge.from ?? "un rasgo tuyo")}: contra ${esc(edge.condition)})` : ""}.</p><p><i>Si no tiras a tiempo, se tira sola.</i></p>`,
+        buttons: [{ id: "roll", label: "Tirar la salvación" }], data: { actorUuid: tActor.uuid, ability, dc, advantage: !!edge || flags.advantage, disadvantage: flags.disadvantage, concentration } });
       const t = Number(asked?.payload?.total);
-      await ctx.addEvent({ type: "pc-save-ask", pc: tActor.name, user: user.name, ability, dc, what, answered: !!asked.answered, total: Number.isFinite(t) ? t : null, ms: asked.ms, timedOut: !!asked.timedOut, lateMs: asked.lateMs ?? null });
+      await ctx.addEvent({ type: "pc-save-ask", pc: tActor.name, user: user.name, ability, dc, what, answered: !!asked.answered, advantage: !!edge || flags.advantage, total: Number.isFinite(t) ? t : null, ms: asked.ms, timedOut: !!asked.timedOut, lateMs: asked.lateMs ?? null });
       if (asked.answered && Number.isFinite(t)) return { total: t, by: "jugador", ms: asked.ms };
     }
-    const res = await tActor.rollSavingThrow({ ability, target: dc ?? undefined, ...(edge || flags.advantage ? { advantage: true } : {}), ...(flags.disadvantage ? { disadvantage: true } : {}) }, { configure: false }, { create: true });
+    const cfg = { target: dc ?? undefined, ...(edge || flags.advantage ? { advantage: true } : {}), ...(flags.disadvantage ? { disadvantage: true } : {}) };
+    const res = concentration && typeof tActor.rollConcentration === "function" ? await tActor.rollConcentration(cfg, { configure: false }, { create: true }) : await tActor.rollSavingThrow({ ability, ...cfg }, { configure: false }, { create: true });
     const roll = Array.isArray(res) ? res[0] : res;
     return { total: roll?.total ?? null, by: asked?.timedOut ? "plazo" : "ejecutor", ms: asked?.ms ?? 0, advantage: !!edge };
   }
@@ -1523,7 +1533,10 @@ export function initCombat(ctx) {
 
   // v1.1.15: motor propio en el navegador del jugador. El daño espera a la ventana de Atacante salvaje, si está abierta.
   const savageAsking = new Map(); // actorId → promesa
-  const engineClient = initEngineClient({ MOD, own: () => !useMidi(MOD), isWaiting: (id) => savageAsking.get(id) ?? null, send: (data) => netRef?.request?.("dg.combat", data, 45000).catch(() => {}) });
+  // v1.1.18 (#10): lo que se pregunta al impactar espera a que el ejecutor confirme el impacto (la Parada puede convertirlo en fallo).
+  const onConfirmed = new Map(); // uuid de la actividad → función
+  const engineClient = initEngineClient({ MOD, own: () => !useMidi(MOD), isWaiting: (id) => savageAsking.get(id) ?? null,
+    onResolved: (uuid, hit) => { const fn = onConfirmed.get(uuid); onConfirmed.delete(uuid); if (hit) fn?.(); }, send: (data) => netRef?.request?.("dg.combat", data, 45000).catch(() => {}) });
 
   function clientInit(net) {
     netRef = net; // v1.1.2 (punto 3)
@@ -1663,7 +1676,10 @@ export function initCombat(ctx) {
       prompts.onKind("save", async (ask) => {
         const actor = await fromUuid(ask.data?.actorUuid).catch(() => null);
         if (!actor?.isOwner) return null;
-        const res = await actor.rollSavingThrow({ ability: ask.data.ability, target: ask.data.dc ?? undefined, ...(ask.data.advantage ? { advantage: true } : {}), ...(ask.data.disadvantage ? { disadvantage: true } : {}) }, {}, { create: true });
+        const cfg = { target: ask.data.dc ?? undefined, ...(ask.data.advantage ? { advantage: true } : {}), ...(ask.data.disadvantage ? { disadvantage: true } : {}) };
+        // v1.1.18 (#11): la de concentración, sin la segunda ventana de dnd5e.
+        const res = ask.data.concentration && typeof actor.rollConcentration === "function" ? await actor.rollConcentration(cfg, { configure: false }, { create: true })
+          : await actor.rollSavingThrow({ ability: ask.data.ability, ...cfg }, ask.data.concentration ? { configure: false } : {}, { create: true });
         const roll = Array.isArray(res) ? res[0] : res;
         return roll ? { total: roll.total, d20: roll.d20?.total ?? null } : null;
       });
@@ -1677,6 +1693,7 @@ export function initCombat(ctx) {
     const savageFeat = (actor) => list(actor?.items).find((i) => V112.isSavageAttacker({ identifier: i.system?.identifier ?? "", text: `${i.flags?.babele?.originalPayload?.description ?? ""} ${i.system?.description?.value ?? ""}` })) ?? null;
     async function savageOffer(actor, act, turnKey, feat, targetName) {
       const k = `${turnKey}|${actor.id}`;
+      if (savagePending.has(actor.id) && savagePending.get(actor.id).turnKey !== turnKey) savagePending.delete(actor.id); // v1.1.18 (#10): no pasa al turno siguiente
       if (savageUsed.has(k) || savagePending.has(actor.id)) return false;
       const yes = await foundry.applications.api.DialogV2.confirm({ window: { title: feat.name }, rejectClose: false,
         content: `<p>Has impactado${targetName ? ` a <b>${esc(targetName)}</b>` : ""}. ¿Usas <b>${esc(feat.name)}</b>? Se tiran dos veces los dados de daño del arma y se aplica el total mayor (una vez por turno).</p>` }).catch(() => false);
@@ -1750,7 +1767,8 @@ export function initCombat(ctx) {
         const tgt = [...(game.user.targets ?? [])][0]?.document;
         const ac = Number(tgt?.actor?.system?.attributes?.ac?.value) || null;
         const hit = !!r && !r.isFumble && (!!r.isCritical || (ac !== null && r.total >= ac));
-        if (!hit || !tgt) return;
+        if (!tgt || r?.isFumble || (!hit && useMidi(MOD))) return;
+        const ask = () => {
         // v1.1.2 (punto 5): Atacante salvaje no va en esta ventana (su actividad no automatiza nada): lo pregunta savageOffer.
         const savage = savageFeat(actor);
         if (savage && !useMidi(MOD) && isWeaponAttack(act, item)) {
@@ -1788,6 +1806,8 @@ export function initCombat(ctx) {
               await a.use({}, { configure: false }, {});
             }).catch(() => {});
         }
+        };
+        if (useMidi(MOD)) ask(); else onConfirmed.set(act.uuid, ask);
       } catch (err) { console.warn(`${MOD} | rasgo al impactar`, err); }
     });
     // v1.1.0 (punto 32, Espada matadragones): el daño extra que la descripción condiciona a un tipo de criatura ("contra
@@ -2008,6 +2028,7 @@ export function initCombat(ctx) {
       } catch (err) { ui.notifications.warn(err.message); return null; }
     },
     dash: (kind = "action") => dash(kind),
+    defend: (kind) => ctx.defend?.(kind) ?? null, // v1.1.18 (#13)
     detach: () => detachAttached(), // v1.1.3
     myEconomy() {
       const actor = game.user.character;

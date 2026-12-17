@@ -218,8 +218,9 @@ export function initV114(ctx) {
             request("start-by-attack", { tokenUuid: tok.uuid, targetUuids, join: true }).catch(() => {});
             return undefined;
           }
-          request("start-by-attack", { tokenUuid: tok.uuid, targetUuids }).catch(() => {});
-          ui.notifications.info("Empieza el combate: tira iniciativa y ataca en tu turno.");
+          // v1.1.18 (#1): el ataque se guarda. El ejecutor dice, al empezar el combate, si sale (primer turno suyo) o si hay que repetirlo.
+          request("start-by-attack", { tokenUuid: tok.uuid, targetUuids, activityUuid: activity.uuid, activityType: kind, itemName: item?.name ?? "" }).catch(() => {});
+          ui.notifications.info("Empieza el combate: se tira la iniciativa antes de tu ataque.");
           return false;
         }
       }
@@ -977,7 +978,7 @@ export function initV114(ctx) {
   }
 
   /* ---------- 18, 30, 14: tras un impacto de la IA a un PJ ---------- */
-  async function afterNpcHit({ scene, attacker, target, activity, before, after, raw, melee, via }) {
+  async function afterNpcHit({ scene, attacker, target, activity, before, after, raw, lost = null, melee, via }) {
     if (!isExec() || !ctx.isPC(target) || !target.actor) return;
     const actor = target.actor;
     // 14 (Midi): el efecto condicionado bloqueado al crearse se aplica si ahora sí se cumple la condición.
@@ -991,7 +992,7 @@ export function initV114(ctx) {
     // 30: Curse Magic.
     await curseMagic({ attacker, target }).catch((err) => ctx.addEvent({ type: "error", where: "curse-magic", msg: err.message }));
     // 18: concentración.
-    const loss = Math.max(0, (Number(before) || 0) - (Number(after) || 0)) || Number(raw) || 0;
+    const loss = Number(lost) || Math.max(0, (Number(before) || 0) - (Number(after) || 0)) || Number(raw) || 0; // v1.1.18 (#11): con lo absorbido por los PG temporales
     concHeld.delete(actor.id);
     await askConcentration({ scene, attacker, target, loss, after, via });
   }
@@ -1011,7 +1012,14 @@ export function initV114(ctx) {
     if (loss > 0 && target) await askConcentration({ scene: target.parent, attacker: null, target, loss, after: hp.value, via: "daño" });
   }
 
-  async function askConcentration({ scene, attacker, target, loss, after, via }) {
+  /** v1.1.18 (#11): dos golpes seguidos → dos ventanas, una detrás de otra. */
+  const concQueue = new Map(); // actorId → promesa de la última
+  function askConcentration(o) {
+    const id = o.target.actor?.id, next = (concQueue.get(id) ?? Promise.resolve()).catch(() => {}).then(() => askConcentrationNow(o));
+    concQueue.set(id, next);
+    return next.finally(() => { if (concQueue.get(id) === next) concQueue.delete(id); });
+  }
+  async function askConcentrationNow({ scene, attacker, target, loss, after, via }) {
     const actor = target.actor;
     if (!(loss > 0)) return;
     const conc = concentrationsOf(actor);
@@ -1039,7 +1047,7 @@ export function initV114(ctx) {
     const timeoutMs = (Number(S("pcSaveTimeoutSec", 30)) || 30) * 1000;
     concGuard.set(actor.id, Date.now() + timeoutMs + 10000);
     const api = ctx.combatApi();
-    const res = api?.rollPcSave ? await api.rollPcSave(actor, target, { ability: "con", dc, what: `concentración en ${spell} (${loss} de daño)`, source: attacker }) : null;
+    const res = api?.rollPcSave ? await api.rollPcSave(actor, target, { ability: "con", dc, what: `concentración en ${spell} (${loss} de daño)`, source: attacker, concentration: true }) : null;
     const total = res?.total ?? null;
     if (total !== null && total < dc) {
       for (const c of concentrationsOf(actor)) await actor.deleteEmbeddedDocuments("ActiveEffect", [c.effect.id], { [MOD]: { v114: "concentration", why: "salvación de concentración fallada" } }).catch(() => {});
@@ -1315,7 +1323,7 @@ export function initV114(ctx) {
         const targets = [];
         for (const u of (data.targetUuids ?? []).slice(0, 6)) { const t = await tokOf(u); if (t && hostileTok(t) && t.parent?.id === pc.parent?.id) targets.push(t); }
         if (!targets.length) return { ok: false };
-        await ctx.startByAttack(pc.parent, pc, targets, user?.name ?? null, { join: !!data.join });
+        await ctx.startByAttack(pc.parent, pc, targets, user?.name ?? null, { join: !!data.join, held: data.activityUuid ? { userId, uuid: String(data.activityUuid), type: String(data.activityType ?? ""), name: String(data.itemName ?? "").slice(0, 80) } : null });
         return { ok: true };
       }
       case "heal-confirm": {

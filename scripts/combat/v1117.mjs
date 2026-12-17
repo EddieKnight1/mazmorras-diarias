@@ -8,6 +8,7 @@
 import * as V from "../rules/v1117.mjs";
 import * as P from "./pure.mjs";
 import * as V118 from "../rules/v118.mjs";
+import { hasOwnDuration } from "../rules/v1118.mjs";
 import { isSpiritGuardians } from "./v117.mjs";
 import { dungeonSceneOfActor, inDungeon } from "../dungeon/scope.mjs";
 
@@ -114,7 +115,9 @@ export function initV1117(ctx) {
     const item = actor.items.get(ref.itemId), tok = ctx.tokensOfActor(actor).find((t) => inDungeon(t.parent));
     if (!item || !tok) return;
     const f = V.turnFeature(describe(item)), d = effect.duration ?? {};
-    if (!f.untilTurnEnd || V118.effectDurationSeconds(d) || Number(d.value) > 0) return;
+    if (!f.untilTurnEnd) return;
+    // v1.1.18 (#2): sin duración, Foundry 14 da `value: Infinity`; `Number(value) > 0` lo tomaba por una duración propia.
+    if (hasOwnDuration(d)) { await ctx.addEvent({ type: "turn-feature-skip", pc: actor.name, item: item.name, effect: effect.name, why: "el efecto trae su propia duración" }); return; }
     const old = list(actor.effects).filter((e) => e.id !== effect.id && e.name === effect.name && e.origin === effect.origin).map((e) => e.id);
     if (old.length) await actor.deleteEmbeddedDocuments("ActiveEffect", old, { [MOD]: { v1117: "repetido" } }).catch(() => {});
     await actor.updateEmbeddedDocuments("ActiveEffect", [{ _id: effect.id, [`flags.${MOD}.untilTurnEnd`]: true }], { [MOD]: { v1117: "turno" } });

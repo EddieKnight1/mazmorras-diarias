@@ -8,6 +8,7 @@
 // Los conjuros y rasgos de los hostiles los resuelve siempre el módulo (plan B), también con Midi-QOL activo: las
 // salvaciones de los PJ se piden a los jugadores en su navegador (30 s) y el daño y los efectos los aplica el ejecutor.
 
+import { damageTaken, defendsSelf } from "../rules/v1118.mjs";
 import { saveMultiplier } from "../rules/creature-rules.mjs"; // v1.1.15
 import { optionValue, castLevel, saveDamage, acReactionBonus } from "./tactics.mjs";
 import { isDeathTrait, effectSleeps, immunityBlocks, conditionImmunities } from "../rules/v111.mjs"; // v1.1.1
@@ -414,6 +415,7 @@ export function initAiActions(ctx) {
     const abilities = [...(a.save?.ability ?? [])].filter(Boolean);
     const ability = abilities[0] ?? "dex";
     // Salvaciones a la vez (los jugadores tiran en su navegador con un solo plazo).
+    const hurt = []; // v1.1.18 (#12): PJ dañados, para ofrecerles su reacción
     const saves = pick.kind === "save"
       ? await Promise.all(targets.map((t) => (ctx.isPC(t) && combatApi?.rollPcSave
         ? combatApi.rollPcSave(t.actor, t, { ability, dc, what: pick.name, source: token, conditions: applied })
@@ -428,7 +430,7 @@ export function initAiActions(ctx) {
       if (hasDamage) {
         dmg = pick.kind === "save" ? (ctx.creature?.()?.evades(t) ? Math.floor(total * saveMultiplier({ success, onSave: pick.onSave, ability, evasion: true })) : saveDamage(total, success, pick.onSave)) : total;
         if (dmg > 0) {
-          const before = ctx.hpOf(t).value;
+          const before = ctx.hpOf(t).value, hp0 = { ...(t.actor.system?.attributes?.hp ?? {}) };
           const parts = (rolls ?? []).map((r) => ({ value: Number(r.total) || 0, type: r.options?.type, properties: new Set(r.options?.properties ?? []) }));
           await t.actor.applyDamage(parts, { multiplier: total ? dmg / total : 1 });
           const after = ctx.hpOf(t).value;
@@ -436,6 +438,7 @@ export function initAiActions(ctx) {
           if (drain?.reducesMax && ctx.isPC(t) && before - after > 0) await reduceMaxHp(t.actor, before - after, `${token.name}: ${pick.name}`).catch(() => {});
           if (ctx.isPC(t)) await ctx.onPcDamaged(t.actor, before, after, dmg, false).catch(() => {});
           else if (!ctx.isAlive(t)) await ctx.markDefeated(t).catch(() => {});
+          if (ctx.isPC(t)) hurt.push({ t, lost: damageTaken(hp0, t.actor.system?.attributes?.hp) });
         }
       }
       let effs = [];
@@ -452,6 +455,7 @@ export function initAiActions(ctx) {
     await ctx.addEvent({ type: "ai-cast", npc: token.name, spell: pick.label, kind: pick.kind, family: pick.family ?? null, familyWhy: pick.familyWhy ?? null, level: prep.slotLevel, scaling: prep.scaling, paid, area: areaInfo ?? null,
       dc, dcFrom, ability: pick.kind === "save" ? ability : null, total, types, targets: results, reason, concentration: !!pick.concentration });
     await ctx.say(scene, `<p>${esc(token.name)} usa <b>${esc(pick.name)}</b>${lvTxt}${areaInfo ? ` (área: ${names.length} objetivo${names.length > 1 ? "s" : ""})` : ""}${hasDamage ? `, ${total} de daño${types.length ? ` ${esc([...new Set(types)].join("/"))}` : ""}` : ""}: ${esc(results.join("; "))}.</p>`);
+    for (const { t, lost } of hurt) { try { await ctx.onPcHurt?.({ scene, attacker: token, target: t, lost }); } catch (err) { /* nada */ } }
     for (const t of targets) { try { await ctx.checkEndFor?.(t); } catch (err) { /* nada */ } }
     return "lanza";
   }
@@ -527,6 +531,7 @@ export function initAiActions(ctx) {
         const changes = list(a.effects).flatMap((ref) => list((ref?.effect ?? item.effects?.get?.(ref?._id ?? ref?.id))?.changes));
         const bp = item.flags?.babele?.originalPayload ?? {}; // v1.1.14: el original llega como `description` (como en el resto del módulo)
         const text = `${bp.description ?? bp.system?.description?.value ?? ""} ${item.system?.description?.value ?? ""}`;
+        if (!defendsSelf(`${text} ${a.activation?.condition ?? ""}`)) continue; // v1.1.18 (#9): «Protection» del Guardián escudo es para quien lleva su amuleto
         // v1.1.12 (#11): la Parada del compendio 2024 trae el bono en la fórmula de la actividad, no en el texto.
         const r = V1112.reactionAcBonus({ activity: a, changes, text, prof: Number(actor?.system?.attributes?.prof) || 2 });
         if (!r) continue;

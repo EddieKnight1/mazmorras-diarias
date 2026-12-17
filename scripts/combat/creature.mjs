@@ -132,6 +132,9 @@ export function initCreature(ctx) {
     const bearer = rule.bearer === "self" ? token : targetToken;
     if (!ctx.isAlive(bearer)) return null;
     await ctx.v111()?.addMark(bearer, token, rule.mark, item.name, item.img);
+    // v1.1.18 (#7): el efecto de la ficha que dice lo mismo («Siguiente ataque: Desventaja») sobra y podía alcanzar a un segundo ataque.
+    const twin = list(bearer.actor?.effects).filter((e) => !e.flags?.[MOD]?.edge && !(e.statuses?.size) && String(e.origin ?? "").startsWith(item.uuid ?? "\0") && /ataque|attack/i.test(e.name ?? "") && /ventaja|advantage/i.test(e.name ?? "")).map((e) => e.id);
+    if (twin.length) await bearer.actor.deleteEmbeddedDocuments("ActiveEffect", twin, { [MOD]: { v1118: "repetido" } }).catch(() => {});
     await ctx.addEvent({ type: "ai-mark", npc: token.name, target: bearer.name, item: item.name, mode: rule.mark.mode, on: rule.mark.on });
     return rule;
   }

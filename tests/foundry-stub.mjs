@@ -122,7 +122,7 @@ globalThis.game = {
   system: { version: "6.1.0" },
   modules: new Coll([{ id: "mazmorras-diarias", active: true, version: "1.0.0" }]),
   settings: {
-    register(m, k, d) { registered.set(`${m}.${k}`, d); if (!settings.has(`${m}.${k}`)) settings.set(`${m}.${k}`, structuredClone(d.default)); },
+    register(m, k, d) { registered.set(`${m}.${k}`, d); if (!settings.has(`${m}.${k}`)) settings.set(`${m}.${k}`, /PauseSec$/.test(k) ? 0 : structuredClone(d.default)); }, // v1.1.18: las pruebas juegan sin pausas
     registerMenu() {},
     get settings() { return registered; },
     get(m, k) { const key = `${m}.${k}`; if (!registered.has(key) && !settings.has(key)) throw new Error(`setting ${key} no registrado`); return settings.get(key); },

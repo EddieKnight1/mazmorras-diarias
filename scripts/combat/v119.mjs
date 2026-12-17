@@ -371,7 +371,8 @@ export function initV119(ctx) {
         traced.add(key);
         const sources = canvas.effects?.visionSources?.size ?? null;
         const pcs = (canvas.tokens?.placeables ?? []).filter((t) => spectatorPcToken(t.document)).map((t) => t.name);
-        const data = { step: "spectate-view", scene: canvas.scene?.name ?? null, why, vision: visionPatch.vision, fog: visionPatch.fog,
+        const shown = (canvas.tokens?.placeables ?? []).filter((t) => t.visible); // v1.1.18 (#15)
+        const data = { pcsVisible: shown.filter((t) => t.actor?.type === "character").length, othersVisible: shown.filter((t) => t.actor && t.actor.type !== "character").length, step: "spectate-view", scene: canvas.scene?.name ?? null, why, vision: visionPatch.vision, fog: visionPatch.fog,
           tokenVision: !!canvas.visibility?.tokenVision, pcs, sources };
         ctx.net?.()?.request?.("dg.trace", data).catch(() => {});
         if (sources === 0 && pcs.length) ctx.net?.()?.request?.("dg.trace", { ...data, step: "spectate-vision-empty" }).catch(() => {});

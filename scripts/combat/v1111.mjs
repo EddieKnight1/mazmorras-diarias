@@ -335,10 +335,10 @@ export function initV1111(ctx) {
   /* ----------------------- 3) después del daño ----------------------- */
 
   /** Hellish Rebuke tras recibir daño (Midi y plan B). */
-  async function afterDamaged({ scene, attacker, target, before, after, execId = null, via = "midi" }) {
+  async function afterDamaged({ scene, attacker, target, before, after, lost = null, execId = null, via = "midi" }) {
     attacker ??= { id: null, name: "el atacante", actor: null, noToken: true }; // v1.1.12 (#3): sin token del atacante, las reacciones del objetivo siguen ofreciéndose
     if (!isExec() || !inDungeon(scene) || !ctx.isPC(target) || S("pcReactions", true) === false) return null;
-    const damage = Math.max(0, (Number(before) || 0) - (Number(after) || 0));
+    const damage = Number(lost) || Math.max(0, (Number(before) || 0) - (Number(after) || 0)); // v1.1.18 (#12): también lo que absorben los PG temporales
     if (damage <= 0 || (Number(after) || 0) <= 0) return null;
     const { list: rs } = reactors(scene, attacker, target, "damaged", { damage });
     const r = rs.find((x) => x.token.id === target.id);

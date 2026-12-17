@@ -6,6 +6,7 @@
 import ZONE_RULES from "./zone-rules.js";
 import MANEUVER_RULES from "./maneuver-rules.js";
 import RIDER_DAMAGE_RULES from "./rider-damage-rules.js";
+import { onlySpendsUses } from "./v1118.mjs";
 
 export { ZONE_RULES, MANEUVER_RULES, RIDER_DAMAGE_RULES };
 
@@ -413,7 +414,7 @@ export function integrityClassify(ch = {}) {
     if (ch.op === "create") return ch.itemCreatedByModule ? { suspicious: false, category: "objetos", why: "entregado por el módulo" } : { suspicious: true, category: "objetos", why: /\(cop/i.test(ch.nameHint ?? "") ? "objeto duplicado" : "objeto creado en la mazmorra" };
     if (ch.op === "delete") return { suspicious: !ch.consumed, category: "objetos", why: ch.consumed ? "consumible gastado" : "objeto borrado" };
     if (has(/^system\.(equipped|attuned|prepared)$/) || has(/^system\.quantity$/) && ch.quantityDown || has(/^flags\./) || has(/^sort$/)) return { suspicious: false, category: "objetos", why: null };
-    if (has(/^system\.uses\.spent$/) && ch.usesUp) return { suspicious: false, category: "objetos", why: "uso gastado" };
+    if (has(/^system\.uses\.spent$/) && ch.usesUp && onlySpendsUses(paths)) return { suspicious: false, category: "objetos", why: "uso gastado" };
     if (has(/^system\.uses\.spent$/) && ch.inRest && !ch.inCombat) return { suspicious: false, category: "recursos", why: "descanso corto" };
     if (has(/^system\.(damage|attack|properties|activities|uses|magicalBonus|range|bonus)/)) return { suspicious: true, category: "objetos", why: "datos de juego del objeto editados" };
     return { suspicious: false, category: "objetos", why: null };
@@ -528,7 +529,8 @@ export function durationSummary(effect = {}) {
   const out = {};
   for (const k of ["value", "units", "expiry", "rounds", "turns", "seconds", "startRound", "startTurn", "combat"]) {
     const v = d[k] ?? effect?._source?.duration?.[k];
-    if (v !== undefined && v !== null && v !== "") out[k] = typeof v === "object" ? (v.id ?? String(v)) : v;
+    // v1.1.18 (#2): JSON escribe Infinity como null, y en el registro parecía que no había valor.
+    if (v !== undefined && v !== null && v !== "") out[k] = v === Infinity ? "sin límite" : typeof v === "object" ? (v.id ?? String(v)) : v;
   }
   return out;
 }

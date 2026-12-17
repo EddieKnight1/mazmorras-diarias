@@ -96,6 +96,8 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   - **Mazmorra: mis acciones** muestra lo que le queda (y, si su velocidad es menor que la de la ficha, por qué: carga,
     armadura pesada sin la Fuerza mínima, estados);
   - **Mazmorra: correr** duplica el movimiento (también las actividades llamadas Correr, Dash o Esprintar);
+  - **Mazmorra: esquivar** y **Mazmorra: retirarse** (1.1.18) gastan la acción: la primera da desventaja a quien te ataque hasta tu
+    siguiente turno; con la segunda, tu movimiento no provoca ataques de oportunidad ese turno;
   - **teletransporte** (Paso brumoso, Puerta dimensional, Paso feérico…): al lanzar el conjuro, el siguiente movimiento
     del token en línea recta, hasta su alcance, no gasta pies. También vale elegir la acción de movimiento de
     teletransporte del token.
@@ -192,8 +194,9 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   drenan (sin volver a atacar). Se sueltan si caes o si la sueltas tú (o un PJ a 5 ft) con la macro **Mazmorra: soltar
   criatura adherida** (gasta tu acción). Mientras está adherida, viaja contigo.
 - **Atacar empieza el combate (1.1.4):** si atacas (o lanzas un conjuro) a un hostil que no está en combate, el uso se
-  cancela y empieza el combate: tira iniciativa y ataca en tu turno. Si no te había detectado, tira su iniciativa con
-  desventaja. Atacar termina tu *Escondido* y el atacado recuerda desde dónde le atacaste.
+  para y empieza el combate. Si no te había detectado, tira su iniciativa con desventaja. **Regla de casa (1.1.18):** tú la tiras con
+  ventaja. Si el primer turno es tuyo, ese ataque sale solo, con ventaja, y gasta tu acción normal. Si no, no se hace ni gasta nada; si
+  estabas en sigilo, lo conservas y nadie te busca hasta que acabe tu primer turno. Repite el ataque en tu turno. Atacar termina tu *Escondido* y el atacado recuerda desde dónde le atacaste.
 - **Daños que acompañan a un impacto (1.1.4):** Ataque furtivo, Marca del cazador, Hex, Castigo divino, *Colossus
   Slayer* y las maniobras solo se pueden usar contra un objetivo al que **has impactado este turno** (tira primero el
   ataque). Los de "una vez por turno", una vez. Nunca contra tu propio token ni un aliado.
@@ -248,7 +251,10 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   *Open Hand Technique* solo tras golpear con *Flurry of Blows* en tu turno; una poción cuenta como acción adicional
   aunque la ficha diga otra cosa.
 - **Iniciativa (1.1.7):** se tira sola para todos (PJ y criaturas). Tienes ventaja si estás **escondido** (Sigilo) al
-  empezar el combate o si te la da un rasgo, como *Assassinate* (1.1.17). Un PJ nunca tiene desventaja.
+  empezar el combate, si lo empiezas atacando (1.1.18) o si te la da un rasgo, como *Assassinate* (1.1.17). Un PJ nunca tiene desventaja.
+- **Pausas de las criaturas (1.1.18):** 5 s antes del turno de cada una y 2 s entre sus ataques. Se cambian en los ajustes del módulo
+  (*Pausa antes del turno de una criatura* y *Pausa entre los ataques de una criatura*); con 0 se quitan.
+- **Concentración (1.1.18):** *War Caster* y los rasgos que dan ventaja cuentan en la salvación.
 - **Enemigos sorprendidos (1.1.17):** si empiezas el combate atacando, los enemigos de ese encuentro que no te ven tiran la
   iniciativa con desventaja.
 - **Asesino (1.1.17):** en la primera ronda, ventaja contra quien aún no ha tenido turno, y el *Ataque furtivo* suma tu nivel de

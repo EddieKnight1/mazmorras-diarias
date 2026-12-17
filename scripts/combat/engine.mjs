@@ -93,7 +93,7 @@ export function tokensInTemplates(scene, templates = []) {
 
 /**
  * Parte del navegador del jugador.
- * @param {{ MOD: string, own: () => boolean, isWaiting?: (actorId: string) => Promise<any>|null }} ctx
+ * @param {{ MOD: string, own: () => boolean, isWaiting?: (actorId: string) => Promise<any>|null, onResolved?: (activityUuid: string, hit: boolean) => void }} ctx
  *   own: ¿resuelve el motor propio?; isWaiting: decisión pendiente del jugador antes del daño (Atacante salvaje)
  */
 export function initEngineClient(ctx) {
@@ -129,9 +129,10 @@ export function initEngineClient(ctx) {
   async function onAttackResult(msg) {
     const { activityUuid, messageId, hits = [], crit = false, attackMode = null, ability = null, ammunition = null } = msg;
     let damage = null;
+    await rollFinished(activityUuid);
+    ctx.onResolved?.(activityUuid, hits.length > 0);
     if (hits.length && S("autoPcDamage", true)) {
       try {
-        await rollFinished(activityUuid);
         const card = game.messages?.get?.(messageId);
         const originId = V1115.cardData(card).origin;
         const use = originId ? game.messages?.get?.(originId) : null;

@@ -100,11 +100,11 @@ export function formulaAdvantage(formula) {
 /**
  * Iniciativa de la mazmorra: ventaja si está Escondido o por un rasgo (decisión del 17/12); desventaja solo para un hostil
  * sorprendido (decisión del 17/12; nunca para un PJ). Las dos se anulan.
- * @param {{ hidden?: boolean, trait?: boolean, surprised?: boolean }} o
+ * @param {{ hidden?: boolean, trait?: boolean, surprised?: boolean, opener?: boolean }} o  opener: atacó antes de tirarla (v1.1.18)
  * @returns {{ mode: "ventaja"|"desventaja"|"normal", why: string }}
  */
-export function initiativeMode({ hidden = false, trait = false, surprised = false } = {}) {
-  const adv = hidden || trait, why = [hidden && "escondido (Sigilo)", trait && "rasgo", surprised && "sorprendido"].filter(Boolean).join(", ");
+export function initiativeMode({ hidden = false, trait = false, surprised = false, opener = false } = {}) {
+  const adv = hidden || trait || opener, why = [opener && "ataca primero", hidden && "escondido (Sigilo)", trait && "rasgo", surprised && "sorprendido"].filter(Boolean).join(", ");
   if (adv && surprised) return { mode: "normal", why: `${why}: se anulan` };
   return { mode: adv ? "ventaja" : surprised ? "desventaja" : "normal", why: why || "regla de la mazmorra" };
 }

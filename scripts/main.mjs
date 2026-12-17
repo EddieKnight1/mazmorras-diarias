@@ -116,6 +116,8 @@ import * as V1116 from "./rules/v1116.mjs"; // v1.1.16
 import { initWindows } from "./combat/windows.mjs"; // v1.1.16
 import * as V1117 from "./rules/v1117.mjs"; // v1.1.17
 import { initV1117, hasAssassinate, describe as describeItem } from "./combat/v1117.mjs"; // v1.1.17
+import { damageTaken } from "./rules/v1118.mjs"; // v1.1.18
+import { initV1118 } from "./combat/v1118.mjs"; // v1.1.18
 import { installEngine, silenceConcentration, setOwner } from "./combat/engine.mjs"; // v1.1.15: motor propio
 import { initPcUse } from "./combat/pc-use.mjs"; // v1.1.15
 import { initV117 } from "./combat/v117.mjs"; // v1.1.7 (#22)
@@ -138,7 +140,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.17";
+const VERSION = "1.1.18";
 
 const state = {
   startedAt: Date.now(),
@@ -1907,12 +1909,12 @@ async function evaluate(scene, trigger) {
     }
   }
   const triggering = triggerFt > 0 ? seenOpen.filter((p) => !(Number(p.distFt) > triggerFt)) : seenOpen;
-  if (triggering.length < seen.length && !trigger.dryRun && !triggering.length && !current) {
+  if (triggerFt > 0 && seenOpen.length && !triggering.length && !trigger.dryRun && !current) { // v1.1.18 (#6): solo los que están lejos, no los escondidos
     state.farNoted ??= new Map();
-    const key = seen.map((p) => `${p.pcId}|${p.hId}`).sort().join(",");
+    const key = seenOpen.map((p) => `${p.pcId}|${p.hId}`).sort().join(",");
     if (state.farNoted.get(scene.id) !== key) {
       state.farNoted.set(scene.id, key);
-      await addEvent({ type: "sighting-too-far", scene: scene.name, limitFt: triggerFt, pairs: seen.map((p) => `${p.dir === "npc" ? `${p.h}→${p.pc}` : `${p.pc}→${p.h}`} (${p.distFt} ft)`) });
+      await addEvent({ type: "sighting-too-far", scene: scene.name, limitFt: triggerFt, pairs: seenOpen.map((p) => `${p.dir === "npc" ? `${p.h}→${p.pc}` : `${p.pc}→${p.h}`} (${p.distFt} ft)`) });
     }
   }
   if (triggering.length && !trigger.dryRun) await ensureCombat(scene, pcs, triggering, trigger);
@@ -1944,7 +1946,7 @@ async function revealSeenCombatants(scene, combat, seen) {
 // v0.5.0 (decisión del 13/10/2026): los hostiles elegidos de las regiones del combate que nadie ha visto entran también
 // (lo "oyen") con el combatiente oculto, tiran iniciativa y acuden hacia el PJ más cercano. No entran los Hidden ni los
 // que el GM retiró del combate (esos solo vuelven si un PJ los ve).
-async function joinRegionMates(combat, scene) {
+async function joinRegionMates(combat, scene, { quiet = false } = {}) {
   const K = C();
   const inCombat = new Set(combat.combatants.map((c) => c.tokenId));
   const regions = new Set([...(combat.getFlag(MOD, "regions") ?? []),
@@ -1955,10 +1957,10 @@ async function joinRegionMates(combat, scene) {
     && regions.has(t.getFlag(MOD, "encounter")) && t.getFlag(MOD, "selected") && !t.getFlag(MOD, "gmRemoved"));
   { const okIds = new Set(await blockIncomplete(scene, mates.map((t) => t.id), "compañeros")); mates = mates.filter((t) => okIds.has(t.id)); } // v1.1.14 (#5)
   if (!mates.length) return [];
-  await scene.updateEmbeddedDocuments("Token", mates.map((t) => ({ _id: t.id, [`flags.${MOD}.heard`]: true, [`flags.${MOD}.turnsTaken`]: 0 })), { [MOD]: { setup: true } });
+  await scene.updateEmbeddedDocuments("Token", mates.map((t) => ({ _id: t.id, [`flags.${MOD}.heard`]: !quiet, [`flags.${MOD}.turnsTaken`]: 0 })), { [MOD]: { setup: true } });
   const created = await combat.createEmbeddedDocuments("Combatant", mates.map((t) => ({ ...combatantData(scene, t.id), hidden: true })));
   await dedupeCombatants(combat, "region-mates");
-  await addEvent({ type: "combat-join-unseen", scene: scene.name, combat: combat.id, regions: [...regions], joined: mates.map((t) => t.name), note: "combatiente oculto hasta que un PJ lo vea" });
+  await addEvent({ type: "combat-join-unseen", scene: scene.name, combat: combat.id, regions: [...regions], joined: mates.map((t) => t.name), quiet, note: "combatiente oculto hasta que un PJ lo vea" });
   return created;
 }
 
@@ -2006,7 +2008,7 @@ async function ensureCombat(scene, pcs, seen, trigger) {
  * de distancia de los avistamientos (encounterTriggerFt) no se aplica a este par. Los hostiles que no detectaban al PJ
  * tiran la iniciativa con desventaja (sorprendidos, 2024).
  */
-async function startByAttack(scene, pcTok, targets, user = null, { join = false } = {}) {
+async function startByAttack(scene, pcTok, targets, user = null, { join = false, held = null } = {}) {
   if (!state.executor || !scene || !pcTok) return;
   const seen = targets.map((h) => ({ dir: "pj", pc: pcTok.name, pcId: pcTok.id, h: h.name, hId: h.id, via: "ataque", distFt: Math.round(tokenDistFt(scene, pcTok, h)) }));
   // v1.1.6 (#12): en un combate en marcha el objetivo solo se suma (sin sorpresa: ya hay combate).
@@ -2022,10 +2024,16 @@ async function startByAttack(scene, pcTok, targets, user = null, { join = false 
   const surprised = [...targets, ...mates].filter((h) => isEscondido(pcTok) || !canSee(scene, h, pcTok).seen);
   state.surprised ??= new Set();
   for (const h of surprised) state.surprised.add(h.id);
+  // v1.1.18 (#1, decisión del 17/12 15:13): quien ataca tira la iniciativa con ventaja y su ataque queda guardado. Si está
+  // escondido no ha habido ruido: los compañeros no acuden (antes «lo oían» y le encontraban antes de su turno: log 17/12, 11:40:36).
+  const quiet = isEscondido(pcTok);
+  (state.openers ??= new Set()).add(pcTok.id);
+  v1118?.hold(pcTok, { ...(held ?? {}), targets });
   const pcs = scene.tokens.filter((t) => isPC(t) && isAlive(t) && !isLeaving(t));
   await addEvent({ type: "pc-attack-start", pc: pcTok.name, targets: targets.map((h) => h.name), surprised: surprised.map((h) => h.name), user });
-  await ensureCombat(scene, pcs, seen, { kind: "pc-attack", at: Date.now(), user });
-  setTimeout(() => { for (const h of surprised) state.surprised?.delete(h.id); }, 60000);
+  await ensureCombat(scene, pcs, seen, { kind: "pc-attack", at: Date.now(), user, quiet });
+  await resolveHeldAttacks(ourCombat(scene.id));
+  setTimeout(() => { for (const h of surprised) state.surprised?.delete(h.id); state.openers?.delete(pcTok.id); }, 60000);
 }
 
 async function ensureCombatInner(scene, pcs, seen, trigger) {
@@ -2086,7 +2094,7 @@ async function ensureCombatInner(scene, pcs, seen, trigger) {
       await say(scene, `<p><b>${npcs.map((c) => c.name).join(", ")}</b> se une${npcs.length > 1 ? "n" : ""} al combate.</p>`);
     }
     // v0.5.0: si entra un hostil de otra región, sus compañeros no vistos también acuden.
-    const mates = await joinRegionMates(existing, scene);
+    const mates = await joinRegionMates(existing, scene, { quiet: !!trigger.quiet });
     if (mates.length) await rollNpcInit(existing, mates, new Set(), "npc-oido");
     return;
   }
@@ -2103,7 +2111,7 @@ async function ensureCombatInner(scene, pcs, seen, trigger) {
   await dedupeCombatants(combat, "combat-create");
   // v0.5.0: hostiles de las mismas regiones que nadie ha visto: entran con el combatiente oculto (tiran iniciativa en
   // openEncounter, como el resto de hostiles).
-  const mates = await joinRegionMates(combat, scene);
+  const mates = await joinRegionMates(combat, scene, { quiet: !!trigger.quiet });
   state.counters.combats += 1;
   await addEvent({
     type: "combat-create",
@@ -2155,12 +2163,12 @@ async function rollInit(combat, combatantIds, why) {
 // (Sigilo) al tirar; las que añada dnd5e por estados se quitan. `adv` (emboscada por visión) no da ventaja: solo se anota.
 // v1.1.17 (decisiones del 17/12): también da ventaja un rasgo (Assassinate), y un hostil sorprendido tira con desventaja.
 // dnd5e: Combatant5e#getInitiativeRoll → Actor5e#getInitiativeRoll, que usa _cachedInitiativeRoll si existe.
-function forcedInitiativeRoll(actor, { hidden = false, surprised = false } = {}) {
+function forcedInitiativeRoll(actor, { hidden = false, surprised = false, opener = false } = {}) {
   const base = actor.getInitiativeRoll?.();
   if (!base) return null;
   // La ventaja de la ficha cuenta si es de un rasgo; la de Invisible es de un estado.
   const trait = hasAssassinate(actor) || (V1117.formulaAdvantage(base.formula) && !actor.statuses?.has?.("invisible"));
-  const { mode, why } = V1117.initiativeMode({ hidden, trait, surprised });
+  const { mode, why } = V1117.initiativeMode({ hidden, trait, surprised, opener });
   const formula = V1117.initiativeFormula(base.formula, mode);
   const done = (roll) => ({ roll, mode, why });
   try {
@@ -2180,7 +2188,7 @@ async function autoInit(combat, combatants, adv, why) {
     const hidden = isEscondido(c.token?.object ?? c.token);
     try {
       const surprised = !!state.surprised?.has?.(c.tokenId) && c.actor.type !== "character";
-      const f = forcedInitiativeRoll(c.actor, { hidden, surprised }), r = f?.roll;
+      const f = forcedInitiativeRoll(c.actor, { hidden, surprised, opener: !!state.openers?.delete?.(c.tokenId) }), r = f?.roll;
       if (r) { c.actor._cachedInitiativeRoll = r; cached.push(c.actor); }
       modes.push(`${c.name}: ${f?.mode ?? "normal"}${f && f.mode !== "normal" ? ` (${f.why})` : ""}${adv?.has?.(c.tokenId) ? " (emboscada, sin ventaja)" : ""} [${r?.formula ?? "?"}]`);
     } catch (err) {
@@ -2240,7 +2248,7 @@ async function openEncounter(combat, scene, seen, adv = new Set()) {
   const quien = [...new Set(seen.map((p) => p.h))].join(", ");
   const ambush = adv.size ? `<p><b>¡Emboscada!</b> ${[...adv].map((id) => scene.tokens.get(id)?.name).join(", ")} os ha${adv.size > 1 ? "n" : ""} visto primero.</p>` : "";
   const text = `¡Combate! Os enfrentáis a ${quien}. La iniciativa se tira sola.`;
-  await say(scene, `<h3>¡Combate!</h3><p>Os enfrentáis a <b>${quien}</b>.</p>${ambush}<p>La <b>iniciativa</b> se tira sola para todos (ventaja solo si estabais escondidos con Sigilo).</p>`);
+  await say(scene, `<h3>¡Combate!</h3><p>Os enfrentáis a <b>${quien}</b>.</p>${ambush}<p>La <b>iniciativa</b> se tira sola para todos (ventaja si atacas primero, si estabas escondido con Sigilo o por un rasgo).</p>`);
   game.socket.emit(`module.${MOD}`, { type: "encounter", sceneId: scene.id, combatId: combat.id, text });
   pullPlayers(scene, combat, "encuentro");
   await addEvent({ type: "encounter-open", scene: scene.name, combat: combat.id, deadline: new Date(deadline).toISOString(), pcs: pcs.map((c) => c.name), npcs: npcs.map((c) => c.name) });
@@ -2293,7 +2301,13 @@ async function checkStart(combat, via = "event") {
   } finally {
     state.starting.delete(combat.id);
   }
+  await resolveHeldAttacks(combat);
   driveTurn(combat, "combat-start");
+}
+
+/** v1.1.18 (#1): ataques que se pidieron antes de la iniciativa. */
+async function resolveHeldAttacks(combat) {
+  await v1118?.resolveHeld(combat).catch((err) => addEvent({ type: "error", where: "held-attack", msg: err.message }));
 }
 
 function checkPendingStarts(via) {
@@ -2922,7 +2936,9 @@ async function driveTurn(combat, via) {
         };
         backup = setTimeout(check, Math.min(1000, timeoutMs + 250));
       });
-      result = await Promise.race([npcTurn(combat, cbt, key), watchdog]);
+      // v1.1.18 (#8): pausa antes de jugar, para que se pueda seguir. Sin ella si la criatura no se ve o no va a actuar.
+      const play = async () => { if (!cbt.hidden && !cbt.defeated && isAlive(cbt.token)) await v1118?.creaturePause(combat, key, "turn"); return npcTurn(combat, cbt, key); };
+      result = await Promise.race([play(), watchdog]);
       clearTimeout(backup);
       // v1.1.4 (#12): si el combate terminó durante el turno no es un turno colgado: se cierra con su motivo real.
       if (result === "fin-del-combate" || (result === "vigilante" && combatClosing(combat))) {
@@ -3606,9 +3622,17 @@ async function npcTurn(combat, cbt, key) {
 }
 
 // Ataques del plan: cada uno busca objetivo válido (el preferido si sigue en pie y a alcance, si no otro).
+/** v1.1.18 (#8): la criatura del turno acaba de atacar o de lanzar algo. */
+function noteActed(scene) {
+  const c = ourCombat(scene?.id);
+  if (c && state.aiBusy.get(c.id) === turnKey(c)) (state.aiActed ??= new Map()).set(c.id, turnKey(c));
+}
+
 async function runAttacks(scene, combat, key, cbt, token, grid, planList, preferred, pcs, walls) {
   const results = [];
   for (const atk0 of planList) {
+    // v1.1.18 (#8): pausa si ya ha atacado o lanzado algo en este turno.
+    if (state.aiActed?.get(combat.id) === key) { state.aiActed.delete(combat.id); if (!cbt.hidden) await v1118?.creaturePause(combat, key, "attack"); }
     if (!stillMyTurn(combat, key)) { results.push("abortado"); break; }
     if (!isAlive(token)) { results.push("derrotado"); break; } // v1.1.16 (#5)
     let atk = atk0;
@@ -3637,6 +3661,7 @@ async function runAttacks(scene, combat, key, cbt, token, grid, planList, prefer
     // v0.5.0: un combatiente oculto (hostil de la región aún no visto) se descubre al atacar.
     if (cbt.hidden) await revealCombatant(combat, cbt, "ataca");
     results.push(await doAttack(scene, token, tgt.token, atk, { disadvantage: tgt.disadvantage, why: tgt.why }));
+    noteActed(scene);
   }
   return results;
 }
@@ -3875,6 +3900,7 @@ async function checkStealth(scene) {
     const st = stealthOf(pc) ?? { total: STEALTH_DC, at: 0 };
     const moved = state.stealthMoved.has(pc.id);
     state.stealthMoved.delete(pc.id);
+    if (!moved && v1118?.isUnaware(pc)) continue; // v1.1.18 (#1): su ataque no se llegó a hacer; nadie le busca
     const combat = ourCombat(scene.id);
     const inCombat = !!combat && combat.combatants.some((c) => c.tokenId === pc.id);
     const checked = [];
@@ -3934,7 +3960,7 @@ async function stealthFound(scene, pc, h, { mode, value, dc, inCombat }) {
  * estuviera. → texto del resultado del turno o null si no busca.
  */
 async function npcSearch(scene, combat, token, pcs, tell) {
-  const inSight = pcs.filter((p) => isAlive(p) && !p.hidden && isEscondido(p) && canSee(scene, token, p, { ignoreStealth: true }).seen);
+  const inSight = pcs.filter((p) => isAlive(p) && !p.hidden && isEscondido(p) && !v1118?.isUnaware(p) && canSee(scene, token, p, { ignoreStealth: true }).seen);
   const dec = V115.searchDecision({ visibleTargets: 0, hiddenInSight: inSight.map((p) => p.name) });
   if (!dec.search) return null;
   await tell(`<p><i>${token.name} busca a su alrededor.</i></p>`);
@@ -4610,7 +4636,7 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   // v1.1.4 (#27): Desmoralizado (Demoralizing Shout): −N al siguiente impacto cuerpo a cuerpo contra otro que no sea quien gritó.
   const dmods = v114 ? await v114.npcDamageMods({ attacker: token, target: targetToken, melee: pick.mode === "melee", damages }).catch(() => null) : null;
   const raw = damages.reduce((s, d) => s + (d.value || 0), 0);
-  const before = hpOf(targetToken).value;
+  const before = hpOf(targetToken).value, hp0 = { ...(tActor.system?.attributes?.hp ?? {}) };
   let applied = false;
   if (game.settings.get(MOD, "applyNpcDamageToPcs") && damages.length) {
     // v1.1.4 (#18): la salvación de concentración de los PJ la pide el módulo (una sola fuente).
@@ -4619,17 +4645,17 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
     catch (err) { v114?.releaseConcentration(tActor); throw err; }
     applied = true;
   }
-  const after = hpOf(targetToken).value;
+  const after = hpOf(targetToken).value, lost = applied ? damageTaken(hp0, tActor.system?.attributes?.hp) : 0; // v1.1.18: con los PG temporales
   // v1.1.15 (P1): «muere si este ataque lo deja a 0 PG» (Boca balbuceante, Momia): sin salvaciones de muerte.
   const slain = applied && isPC(targetToken) && Number(before) > 0 && Number(after) <= 0 && CR.killsAtZero(CR.originalText(activity.item));
   if (slain) await markPcDead(tActor, `${token.name}: ${pick.name}`).catch((err) => addEvent({ type: "error", where: "kills-at-zero", msg: err.message }));
   else if (applied && isPC(targetToken)) await onPcDamaged(tActor, before, after, raw, crit).catch((err) => addEvent({ type: "error", where: "onPcDamaged", msg: err.message }));
   await addEvent({ type: "ai-damage", npc: token.name, target: targetToken.name, raw, types: damages.map((d) => d.type), formulas: (dmg ?? []).map((r) => `${r.formula} = ${r.total}`), applied, hpBefore: before, hpAfter: after, crit, autoCrit,
     ...(dmods?.mods?.length ? { mods: dmods.mods } : {}) });
-  if (applied) await v114?.afterNpcHit({ scene, attacker: token, target: targetToken, activity, before, after, raw, melee: pick.mode === "melee", via: "planB" }).catch((err) => addEvent({ type: "error", where: "v114-after-hit", msg: err.message }));
+  if (applied) await v114?.afterNpcHit({ scene, attacker: token, target: targetToken, activity, before, after, raw, lost, melee: pick.mode === "melee", via: "planB" }).catch((err) => addEvent({ type: "error", where: "v114-after-hit", msg: err.message }));
   // v1.1.7 (backlog 1.1.7 #24): sin Midi nadie ofrece la reacción al recibir daño (Hellish Rebuke): la ofrece el módulo.
-  if (applied && isPC(targetToken) && (Number(after) || 0) > 0 && before !== null && after !== null && after < before) {
-    await v1111?.afterDamaged({ scene, attacker: token, target: targetToken, before, after, execId: execIdB, via: "planB" }).catch((err) => addEvent({ type: "error", where: "v1111-planB-damaged", msg: err.message }));
+  if (applied && isPC(targetToken) && (Number(after) || 0) > 0 && before !== null && after !== null && lost > 0) {
+    await v1111?.afterDamaged({ scene, attacker: token, target: targetToken, before, after, lost, execId: execIdB, via: "planB" }).catch((err) => addEvent({ type: "error", where: "v1111-planB-damaged", msg: err.message }));
     await planBDamageReaction({ scene, attacker: token, target: targetToken }).catch((err) => addEvent({ type: "error", where: "planB-reaction", msg: err.message }));
   }
   if (isInvisible(token)) await endInvisibility(token, "causa daño");
@@ -7168,6 +7194,17 @@ const hasAny = (changes, keys) => keys.some((k) => k in (changes ?? {}));
  * perdí 36": Xandor ya empezó el combate con 19 PG y no se sabía por qué). Antes/después, temporales, quién y una pista
  * del origen (opciones de la actualización: dnd5e, Midi, restauración del módulo…).
  */
+/** v1.1.18 (#4): de dónde viene una subida de PG: la última tarjeta de un objeto en los 10 s anteriores. */
+function hpSource() {
+  const now = Date.now(), msgs = game.messages?.contents ?? [];
+  for (let i = msgs.length - 1; i >= 0 && i > msgs.length - 12; i--) {
+    const m = msgs[i], it = m.flags?.dnd5e?.item;
+    if (now - (Number(m.timestamp) || 0) > 10000) break;
+    if (it?.uuid) return `${m.speaker?.alias ?? "?"}: ${globalThis.fromUuidSync?.(it.uuid)?.name ?? it.uuid}`;
+  }
+  return "desconocido";
+}
+
 function pcHpChanged(actor, options, userId) {
   try {
     if (actor?.type !== "character" || !actor.hasPlayerOwner) return;
@@ -7183,6 +7220,7 @@ function pcHpChanged(actor, options, userId) {
     const tok = scene?.tokens?.find?.((t) => t.actorLink && t.actorId === actor.id);
     addEvent({ type: "pc-hp", actor: actor.name, before: `${prev.value}${prev.temp ? `+${prev.temp}` : ""}`, after: `${now.value}${now.temp ? `+${now.temp}` : ""}`, max: now.max,
       delta: (now.value + now.temp) - (prev.value + prev.temp), user: game.users.get(userId)?.name ?? null, hints,
+      ...(now.value + now.temp > prev.value + prev.temp ? { source: hpSource() } : {}), // v1.1.18 (#4)
       combat: game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.actorId === actor.id))?.id ?? null,
       regions: tok ? [...(tok.regions ?? [])].map((r) => r.name).slice(0, 4) : [] });
   } catch (err) { /* diagnóstico: nunca rompe el juego */ }
@@ -7780,6 +7818,7 @@ let v115 = null; // v1.1.5
 let v117 = null; // v1.1.7 (#22)
 let v118 = null; // v1.1.8 (#7, #13, #14)
 let v1117 = null; // v1.1.17
+let v1118 = null; // v1.1.18
 let v119 = null; // v1.1.9 (#4, #8, #13, #17)
 let v1110 = null; // v1.1.10 (#6, #16, #19)
 let v1111 = null; // v1.1.11 (#4: reacciones)
@@ -7864,6 +7903,7 @@ function startInSightWarnings(scene) {
 
 // v0.7.0: contexto para scripts/combat/ (funciones internas de este archivo).
 const combatCtx = {
+  defend: (kind) => v1118?.defend(kind) ?? null, // v1.1.18 (#13)
   MOD, state, isExecutor: () => state.executor, // v1.1.7 (#5)
   addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html),
   isPC: (t) => isPC(t), hpOf: (t) => hpOf(t), isAlive: (t) => isAlive(t), hasStatus: (t, st) => hasStatus(t, st),
@@ -8031,7 +8071,7 @@ if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, a
   passTurnIf, checkStalledNpcTurns, noteTurnChange, getV119: () => v119, getV1110: () => v1110, approachAlly, // v1.1.10
   npcTurnStartRecover, // v1.1.13
   startInstanceEncounters, getWindows: () => windows, combatCtx, // v1.1.16
-  turnKey, getV1117: () => v1117, getPcUse: () => pcUse, hasActed, onPreRollAttack, startByAttack, playableHere, noteLostSession }; // v1.1.17
+  turnKey, getV1117: () => v1117, getV1118: () => v1118, resolveHeldAttacks, runAttacks, npcTurn, checkStealth, getPcUse: () => pcUse, hasActed, onPreRollAttack, startByAttack, playableHere, noteLostSession }; // v1.1.17
 
 /* ======================= Init ======================= */
 
@@ -8098,6 +8138,9 @@ Hooks.once("init", () => {
     name: "Tiempo máximo de un turno de la IA (s)", hint: "Vigilante: si un turno se cuelga, se registra y se pasa el turno.",
     config: true, type: Number, default: 30
   });
+  // v1.1.18 (#8)
+  reg("npcTurnPauseSec", { name: "Pausa antes del turno de una criatura (s)", hint: "Para que los jugadores puedan seguir el combate. Con 0, sin pausa.", config: true, type: Number, default: 5, range: { min: 0, max: 15, step: 0.5 } });
+  reg("npcAttackPauseSec", { name: "Pausa entre los ataques de una criatura (s)", hint: "Entre dos ataques, conjuros o rasgos del mismo turno. Con 0, sin pausa.", config: true, type: Number, default: 2, range: { min: 0, max: 10, step: 0.5 } });
   // v1.1.0 – Bloque A: IA de los hostiles (sin ajustes por token).
   reg("npcFlee", { name: "Los hostiles huyen con pocos PG", hint: "Menos los jefes, los constructos, los cienos, los muertos vivientes y las criaturas sin mente (Int ≤ 3). El que huye y deja de verse sale del combate sin dar XP ni loot; vuelve si le atacan.", config: true, type: Boolean, default: true });
   reg("npcFleeHpPct", { name: "Huyen con los PG por debajo de (%)", config: true, type: Number, default: 25, range: { min: 5, max: 60, step: 5 } });
@@ -8166,15 +8209,31 @@ Hooks.once("init", () => {
   // v0.7.0: combate (Midi-QOL, economía de acciones, maestrías, daño directo…). Ajustes aquí; hooks del cliente en ready.
   combatApi = initCombat(combatCtx);
   windows = initWindows({ MOD, addEvent: (e) => addEvent(e), isExecutor: () => state.executor, net: () => ext.net, charmersOf: (a) => v111?.charmersOf(a) ?? [] }); // v1.1.16
-  ext.combatRequest = (userId, data) => (data?.op === "preserve-life" ? v1117.handlePreserve(game.users.get(userId), data) : data?.op === "pc-use" ? pcUse.handle(game.users.get(userId), data) : data?.op === "pc-area-end" ? pcUse.endAreas(game.users.get(userId), data) : data?.op === "detach" && v113 ? v113.handleRequest(userId, data)
+  ext.combatRequest = (userId, data) => (data?.op === "dodge" ? v1118.handleDodge(game.users.get(userId), data) : data?.op === "preserve-life" ? v1117.handlePreserve(game.users.get(userId), data) : data?.op === "pc-use" ? pcUse.handle(game.users.get(userId), data) : data?.op === "pc-area-end" ? pcUse.endAreas(game.users.get(userId), data) : data?.op === "detach" && v113 ? v113.handleRequest(userId, data)
     : v114?.OPS?.has(data?.op) ? v114.handleRequest(userId, data) : combatApi.handleRequest(userId, data)); // v1.1.3, v1.1.4
   abilities = initAbilities({ MOD, addEvent: (e) => addEvent(e), useMidi: () => !!combatApi?.useMidi?.() }); // v1.1.12 (#11), v1.1.14
   aiActions = initAiActions({
     MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), hpOf: (t) => hpOf(t), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t),
     markDefeated: (t) => markDefeated(t), onPcDamaged: (...a) => onPcDamaged(...a), combatApi: () => combatApi, markPcDead: (a, why) => markPcDead(a, why), // v1.1.2
     avgDamage: (a, o) => avgDamage(a, o), checkEndFor: (t) => (t?.actor ? checkEndForActor(t.actor, "conjuro") : null),
-    v111: () => v111, creature: () => creature // v1.1.1, v1.1.15
+    v111: () => v111, creature: () => creature, // v1.1.1, v1.1.15
+    // v1.1.18 (#12): Hellish Rebuke también tras el daño de un conjuro o un rasgo (Golpe con escudo).
+    onPcHurt: ({ scene, attacker, target, lost }) => (lost > 0 && isAlive(target) ? v1111?.afterDamaged({ scene, attacker, target, before: null, after: hpOf(target).value, lost, via: "conjuro" }) : null)
   });
+  { // v1.1.18 (#8): un conjuro o rasgo también espera si la criatura ya ha hecho algo en su turno.
+    const cast = aiActions.cast;
+    aiActions.cast = async (scene, tok, ...a) => {
+      const c = ourCombat(scene?.id), key = c ? turnKey(c) : null, mine = !!c && c.combatant?.tokenId === tok?.id;
+      if (mine && state.aiActed?.get(c.id) === key) {
+        state.aiActed.delete(c.id);
+        if (!c.combatant.hidden && !(await v1118?.creaturePause(c, key, "attack"))) return "abortado";
+        if (!isAlive(tok)) return "derrotado";
+      }
+      const r = await cast(scene, tok, ...a);
+      if (mine) noteActed(scene);
+      return r;
+    };
+  }
   // v1.1.1: estados, inmunidades, marcas de ventaja, caducidad, registro de los PJ, agarre, rasgos al morir…
   v111 = initV111({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), hpOf: (t) => hpOf(t), isAlive: (t) => isAlive(t),
     tokensOfActor: (a) => tokensOfActor(a), isExecutor: () => state.executor, net: () => ext.net, combatApi: () => combatApi, aiActions: () => aiActions,
@@ -8245,6 +8304,10 @@ Hooks.once("init", () => {
     clockOf: (sc) => v118.clockOf(sc), effectStart: (e) => v118.effectStart(e),
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   v1117.executorHooks();
+  v1118 = initV1118({ MOD, S: (k, d) => S1(k, d), addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), net: () => ext.net, isExecutor: () => state.executor, turnKey: (c) => turnKey(c),
+    tokensOfActor: (a) => tokensOfActor(a), isEscondido: (t) => isEscondido(t), v111: () => v111, stillMyTurn: (c, k) => stillMyTurn(c, k), extendAiDeadline: (id, ms) => extendAiDeadline(id, ms),
+    combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
+  v1118.executorHooks();
   // v1.1.15 (lote 1): rasgos de criatura que tocan las tiradas y el daño recibido.
   creature = initCreature({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), hpOf: (t) => hpOf(t),
     isExecutor: () => state.executor, tokensOfActor: (a) => tokensOfActor(a), tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), inSun: (sc, t) => inSun(sc, t), inBright: (sc, t) => inBright(sc, t),
@@ -8422,6 +8485,7 @@ Hooks.once("ready", () => {
   }
   windows?.clientInitFirst(); // v1.1.16: antes que la munición y la economía
   v1117?.clientInitFirst(); // v1.1.17
+  v1118?.clientInit(ext.net); // v1.1.18
   windows?.executorInit();
   combatApi?.clientInit(ext.net);
   v111?.clientInit(ext.net); // v1.1.1
