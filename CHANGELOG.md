@@ -2,6 +2,43 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.17] - 2026-12-17
+
+Backlog 1.1.17 (`claude/backlog-1.1.17.md`). Arreglos de las partidas del 16 y 17/12 con la 1.1.16. **Sin probar en Foundry.**
+
+### Fixed
+- **Los conjuros de una mazmorra caducaban con las rondas de otra** (*Bless*): los combates del módulo ya no mueven el reloj del mundo.
+- ***Espíritus guardianes* ralentizaba también al grupo y no se iba:** actuaba a la vez la región de dnd5e. Al perder una concentración se
+  borran las regiones de ese conjuro y sus efectos.
+- **Mover *Marca del cazador*** borraba la concentración del que la lanza.
+- ***Inmovilizar persona* seguía sin concentración,** y las criaturas no repetían la salvación al final de su turno.
+- ***Paso brumoso*** provocaba un ataque de oportunidad si lo movía una animación, y el siguiente movimiento salía gratis.
+- **Puntería firme:** da la ventaja que faltaba y su velocidad 0 termina con el turno. Fuera de tu turno o después de moverte, se para
+  sin gastar nada.
+- **Ataque furtivo** se perdía si el jugador cambiaba de objetivo marcado: va a quien recibió el impacto.
+- **Hostigar** se gastaba con el mismo ataque que lo ponía.
+- **Atacar a distancia con un enemigo pegado o a alcance largo** no tenía desventaja para los PJ.
+- ***Preservar vida*** curaba la reserva entera a cada uno.
+- Los conjuros que empujan (*Ola atronadora*) no empujaban.
+- **Criaturas:** no corren en tierra con su velocidad de nadar o trepar; pegadas a un PJ no se apartan para disparar; no pierden el turno
+  junto a un PJ que está detrás de un muro.
+- **Doppelgängers y otras que se colocaban y luego se bloqueaban:** al poblar se mira también la copia del mundo.
+- Ventana de nivel de espacio al mover una marca o con un solo nivel disponible.
+- Registro: falsos avisos de espacios editados a mano al colocar un área, PG iniciales del daño, y nombre del efecto que quita velocidad.
+
+### Added
+- ***Assassinate*:** ventaja en iniciativa; en la primera ronda, ventaja contra quien no ha actuado y nivel de pícaro extra en el
+  Ataque furtivo.
+- **Ventana de reparto de *Preservar vida*,** con los PG de cada uno y botones −, + y Máx.
+- **Turno de un jugador desconectado:** pasa a los 30 s, con aviso al grupo (ajuste nuevo).
+- Mensaje privado a los demás GM si GM-Auto pierde la sesión del servidor.
+- Eventos `pc-turn-offline`, `pc-push`, `npc-repeat-save`, `region-muted`, `region-ended`, `turn-feature`, `effect-kept`,
+  `pc-rider-retarget` y `pc-foreign-dialog`.
+
+### Changed
+- **Iniciativa:** los rasgos que dan ventaja la dan, y los enemigos sorprendidos tiran con desventaja. Los PJ siguen sin desventaja.
+- Las criaturas que solo se mueven nadando no entran en encuentros.
+
 ## [1.1.16] - 2026-12-16
 
 Backlog 1.1.16 (`claude/backlog-1.1.16.md`). Arreglos de las partidas del 16/12 con la 1.1.15. **Sin probar en Foundry.**

@@ -69,6 +69,12 @@ export function initAbilities(ctx) {
       const why = `no se puede auditar: ${err.message}`;
       a = { name: actor.name, cr: Number(actor.system?.details?.cr) || 0, playable: false, abilities: [], elements: [], missing: [why], unsupported: [why], counts: {}, totals: {}, version: AUDIT_VERSION };
     }
+    // v1.1.17 (#20): las plantillas no tienen agua. Un pez (0 o 5 ft fuera de ella) no puede combatir.
+    const mv = actor.system?.attributes?.movement ?? {}, ft = (x) => Number(mv[x]) || 0;
+    if (ft("swim") > 5 && ft("walk") <= 5 && ft("fly") <= 5 && a.playable) {
+      const why = "solo se mueve nadando, y las mazmorras no tienen agua";
+      a = { ...a, playable: false, missing: [...(a.missing ?? []), why], unsupported: [...(a.unsupported ?? []), why] };
+    }
     a.uuid = actor.uuid;
     cache.set(k, a);
     return a;

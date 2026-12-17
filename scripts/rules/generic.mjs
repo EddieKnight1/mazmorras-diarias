@@ -15,7 +15,7 @@ export const BASE_WEAPON_MASTERY = {
 /** Maestría del arma base (o null). */
 export const baseWeaponMastery = (base) => BASE_WEAPON_MASTERY[String(base ?? "").toLowerCase()] ?? null;
 
-const MOVE_KEY = /^system\.attributes\.movement\.(walk|fly|swim|climb|burrow|all)$/;
+const MOVE_KEY = /^system\.attributes\.movement\.(?:speeds\.)?(walk|fly|swim|climb|burrow|all|multiplier|bonus|max)$/;
 const MODE_TXT = { 0: "personalizado", 1: "×", 2: "+", 3: "baja a", 4: "sube a", 5: "=" };
 
 /**
@@ -25,9 +25,9 @@ const MODE_TXT = { 0: "personalizado", 1: "×", 2: "+", 3: "baja a", 4: "sube a"
 export function movementEffects(effects = [], action = "walk") {
   const out = [];
   for (const e of effects ?? []) {
-    const ch = (e?.changes ?? []).filter((c) => {
+    const ch = [...(e?.changes?.length ? e.changes : e?.system?.changes ?? [])].filter((c) => {
       const m = MOVE_KEY.exec(String(c?.key ?? ""));
-      return m && (m[1] === action || m[1] === "all");
+      return m && (m[1] === action || ["all", "multiplier", "bonus", "max"].includes(m[1])); // v1.1.17: claves de toda la velocidad
     });
     if (!ch.length) continue;
     const text = ch.map((c) => {

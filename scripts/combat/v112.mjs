@@ -215,10 +215,28 @@ export function initV112(ctx) {
     }
   }
 
+  /** v1.1.17 (#12): lo mismo para una criatura contra el conjuro de un PJ (Inmovilizar persona…). La tira el ejecutor. */
+  async function npcRepeatSaves(tok) {
+    const actor = tok.actor, v = ctx.v111?.();
+    if (ctx.combatApi()?.useMidi?.() || !ctx.isAlive(tok)) return;
+    for (const e of list(actor.effects)) {
+      const f = e.flags?.[MOD], st = [...(e.statuses ?? [])].filter((x) => !["concentrating", "dead"].includes(x));
+      if (!f?.applied || !st.length || f.followUp || f.sleep) continue;
+      const { item } = v?.originOf?.(e) ?? {};
+      const act = item?.parent?.type === "character" || item?.actor?.type === "character" ? item.system?.activities?.get?.(f.activityId) : null;
+      if (act?.type !== "save" || !V112.repeatsSaveFromText(textOf(item))) continue;
+      const sv = await ctx.npcSave(actor, tok, act);
+      if (sv.success) await v.dropEffects(actor, [e]);
+      await ctx.addEvent({ type: "npc-repeat-save", npc: tok.name, effect: e.name, ability: sv.ability, dc: sv.dc, total: sv.total, success: sv.success });
+      await ctx.say(tok.parent, `<p><i>${esc(tok.name)} repite la salvación contra ${esc(item.name)} (${sv.auto ?? `${sv.total} vs CD ${sv.dc ?? "?"}`}): ${sv.success ? "<b>se libra</b>" : "sigue afectado"}.</i></p>`);
+    }
+  }
+
   async function onTurnChange(combat, prior, current) {
     if (!isExec() || !combat?.getFlag?.(MOD, "encounter")) return;
     const scene = combat.scene ?? game.scenes.get(combat._source?.scene);
     const prevTok = prior?.tokenId ? scene?.tokens?.get(prior.tokenId) : null;
+    if (prevTok?.actor && !ctx.isPC(prevTok)) await npcRepeatSaves(prevTok).catch((err) => ctx.addEvent({ type: "error", where: "v112-npc-repeat-save", msg: err.message })); // v1.1.17 (#12)
     if (prevTok?.actor && ctx.isPC(prevTok)) await offerRepeatSaves(prevTok).catch((err) => ctx.addEvent({ type: "error", where: "v112-repeat-save", msg: err.message }));
     const tok = current?.tokenId ? scene?.tokens?.get(current.tokenId) : null;
     if (!tok?.actor || !ctx.isPC(tok)) return;

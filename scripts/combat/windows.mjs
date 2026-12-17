@@ -8,6 +8,8 @@
 // Ejecutor: anota las ventanas ajenas que se abren durante un combate (evento `executor-dialog`).
 
 import * as V1116 from "../rules/v1116.mjs";
+import * as V1117 from "../rules/v1117.mjs";
+import { markUseKind } from "../rules/v118.mjs";
 import { dungeonSceneOfActor, inDungeon } from "../dungeon/scope.mjs";
 
 const list = (c) => (c ? (Array.isArray(c) ? c : c.contents ?? [...c]) : []);
@@ -54,12 +56,23 @@ export function initWindows(ctx) {
     return why;
   }
 
+  /** v1.1.17 (#1): ¿hay más de un nivel de espacio (o de cargas) que elegir? */
+  function scalingChoice(actor, item, activity, usage) {
+    const spell = item?.type === "spell";
+    // Mover lo ya lanzado (Marca del cazador, Maleficio) no gasta espacio, aunque la ficha diga que sí.
+    if (spell && activity.type !== "attack" && markUseKind({ activityName: activity.name ?? "", activityConcentration: true }) === "move") return false;
+    const pool = actor.system?.spells ?? {};
+    const slots = Object.entries(pool).filter(([k]) => /^spell\d$|^pact$/.test(k)).map(([key, s]) => ({ key, level: Number(s?.level) || Number(key.slice(5)) || 0, value: s?.value }));
+    const allowed = activity.consumption?.scaling?.allowed;
+    return V1117.hasScalingChoice({ spell, consumesSlot: usage?.consume?.spellSlot ?? activity.consumption?.spellSlot ?? true, level: item?.system?.level, slots, scalingAllowed: allowed ?? (spell ? false : null), slot: usage?.spell?.slot ?? null });
+  }
+
   function onPreUse(activity, usage, dialog) {
     try {
       const m = mine(activity);
       if (!m || !dialog || typeof dialog !== "object") return;
       const concentrating = list(m.actor.concentration?.effects).length > 0 || !!m.actor.statuses?.has?.("concentrating");
-      if (!V1116.usageHasChoice({ type: activity.type, usage, concentrating })) dialog.configure = false;
+      if (!V1116.usageHasChoice({ type: activity.type, usage, concentrating, scaling: scalingChoice(m.actor, m.item, activity, usage) })) dialog.configure = false;
     } catch (err) { console.warn(`${MOD} | ventana de uso`, err); }
   }
 
@@ -69,6 +82,7 @@ export function initWindows(ctx) {
     Hooks.on("dnd5e.preUseActivity", (activity) => { try { return stop(activity) ? false : undefined; } catch (err) { console.warn(`${MOD} | antes de usar`, err); return undefined; } });
     // También desde el botón de la tarjeta, que no pasa por el uso.
     Hooks.on("dnd5e.preRollAttack", (config) => { try { return stop(config?.subject) ? false : undefined; } catch (err) { return undefined; } });
+    for (const h of ["renderApplicationV2", "renderApplication"]) Hooks.on(h, (app) => onRenderHere(app)); // v1.1.17
     Hooks.on("renderActivityUsageDialog", (app) => {
       try {
         const m = mine(app?.activity);
@@ -79,6 +93,20 @@ export function initWindows(ctx) {
   /** Después de los demás: la economía puede haber cambiado lo que se gasta. */
   function clientInitLast() {
     if (!game.user.isGM) Hooks.on("dnd5e.preUseActivity", (activity, usage, dialog) => { onPreUse(activity, usage, dialog); });
+  }
+
+  /** v1.1.17 (#1): ventanas de otros módulos que le salen al jugador durante un combate de la mazmorra (evento `pc-foreign-dialog`). */
+  const seenHere = new WeakSet();
+  function onRenderHere(app) {
+    try {
+      if (!app || typeof app !== "object" || seenHere.has(app) || !inDungeon(globalThis.canvas?.scene)) return;
+      const className = app.constructor?.name ?? "", title = String(app.title ?? app.options?.window?.title ?? "");
+      if (/^(ActivityUsageDialog|DialogV2|AttackRollConfigurationDialog|DamageRollConfigurationDialog)$/.test(className) || !V1116.looksLikePrompt({ className, title })) return;
+      const combat = game.combats.find((c) => c.started && c.getFlag?.(MOD, "encounter") && (c.scene?.id ?? c._source?.scene) === canvas.scene.id);
+      if (!combat) return;
+      seenHere.add(app);
+      note("foreign-dialog", { dialog: className, title: title.slice(0, 120), turn: combat.combatant?.name ?? null });
+    } catch (err) { /* nada */ }
   }
 
   /** Ejecutor: GM-Auto está desatendido, así que una ventana que espera respuesta ahí es un fallo de alguien. */

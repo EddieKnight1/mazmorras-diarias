@@ -621,7 +621,8 @@ export function initCombat(ctx) {
         "roll-dialog": "pc-roll-dialog", "attack-mode-reset": "pc-attack-mode-reset", "sneak-check": "pc-sneak-check", // v1.1.6 (#18, #7)
         "feature-denied": "pc-feature-denied", // v1.1.10 (#6, #16)
         "ammo-auto": "pc-ammo-auto", "target-confirm": "pc-target-confirm", "reaction-denied": "pc-reaction-denied", // v1.1.11 (#4, #14)
-        "usage-dialog": "pc-usage-dialog", "charmed-denied": "pc-charmed-denied" }; // v1.1.16
+        "usage-dialog": "pc-usage-dialog", "charmed-denied": "pc-charmed-denied", // v1.1.16
+        "foreign-dialog": "pc-foreign-dialog", "rider-retarget": "pc-rider-retarget" }; // v1.1.17
       // v1.1.6 (#3): una nota desconocida se registra (antes se descartaba sin rastro).
       const type = KINDS[data.kind] ?? "pc-note-unknown";
       const clean = {};
@@ -1194,17 +1195,19 @@ export function initCombat(ctx) {
       if (!ec?.isTurn || !ec.combat.started) return null;
       const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: true });
       const { ft, free, action } = moveCostFt(doc, changes, options);
-      if (free) return null;
       // v1.0.2: tras un conjuro de teletransporte (Paso brumoso…), el siguiente movimiento en línea recta hasta su alcance
       // no cuenta (antes había que saber elegir la acción de movimiento de teletransporte del token).
       if ((Number(eco.teleportFt) || 0) > 0) {
+        // v1.1.17 (#3): también si el movimiento ya viene como teletransporte (lo mueve la animación del conjuro). Antes salía de aquí
+        // sin avisar al ejecutor ni gastar el permiso: ataque de oportunidad, y el siguiente movimiento a pie salía gratis.
         const tp = straightFt(doc, changes);
-        if (tp !== null && tp <= eco.teleportFt + 0.01) {
+        if (tp !== null && (free || tp <= eco.teleportFt + 0.01)) {
           pendingMove.set(doc.id, { cost: 0, teleport: true, ft: tp, at: Date.now() });
           if (options && typeof options === "object") options[MOD] = { ...(options[MOD] ?? {}), teleport: true }; // v1.1.2 (punto 27): el ejecutor no hace AO
           return null;
         }
       }
+      if (free) return null;
       // v1.1.1 (punto 5): paso libre de un rasgo al impactar (Enjambre reunido: 5 ft sin gastar movimiento ni provocar AO).
       if (eco.freeStepPending && ft <= 5.01) {
         pendingMove.set(doc.id, { cost: 0, freeStep: true, ft, at: Date.now() });

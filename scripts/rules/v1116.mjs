@@ -11,12 +11,13 @@ const PLAIN_TYPES = new Set(["attack", "damage", "save", "heal", "utility", "che
  * ¿Hay algo que elegir en la ventana de uso de dnd5e? dnd5e 6 la abre siempre que el uso gasta algo, aunque solo haya un botón
  * (log del 16/12: Sneak Attack, 18:21:23 → 18:21:35). `usage` es la configuración que dnd5e ya ha preparado: `scaling` vale
  * false cuando no se puede subir de nivel.
- * @param {{ type?: string, usage?: object, concentrating?: boolean }} o  concentrating: el actor ya se concentra en algo
+ * @param {{ type?: string, usage?: object, concentrating?: boolean, scaling?: boolean }} o  concentrating: el actor ya se concentra en algo;
+ *   scaling: hay más de un nivel o cantidad entre los que elegir (v1.1.17)
  * @returns {boolean}
  */
-export function usageHasChoice({ type = "", usage = {}, concentrating = false } = {}) {
+export function usageHasChoice({ type = "", usage = {}, concentrating = false, scaling = true } = {}) {
   if (!PLAIN_TYPES.has(type)) return true;
-  if (usage?.scaling !== false) return true; // nivel del espacio, o cuánto se gasta
+  if (usage?.scaling !== false && scaling) return true; // nivel del espacio, o cuánto se gasta
   return !!usage?.concentration?.begin && concentrating; // cambiar una concentración por otra
 }
 

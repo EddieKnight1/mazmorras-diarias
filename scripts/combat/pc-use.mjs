@@ -41,7 +41,7 @@ export function initPcUse(ctx) {
   async function saveNoDamage(act, actor, uuids) {
     const spell = act.item?.name ?? "conjuro";
     if (!list(act.effects).length) await ctx.addEvent({ type: "pc-save-no-effects", pc: actor.name, spell, note: "la actividad no tiene efectos en sus datos: solo se tiran las salvaciones" });
-    const out = [];
+    const out = [], pushes = [];
     for (const uuid of uuids) {
       const t = await resolveTarget(uuid);
       if (!t.actor || !t.token || !ctx.isAlive(t.token)) continue;
@@ -51,7 +51,9 @@ export function initPcUse(ctx) {
       await ctx.addEvent({ type: "pc-save-effects", pc: actor.name, target: t.token.name, spell, ability: sv.ability, dc: sv.dc, total: sv.total, success: sv.success, legendary: !!sv.legendary, effects });
       await ctx.say(t.token.parent, `<p><b>${esc(t.token.name)}</b> (${esc(saveText(sv))}) contra ${esc(spell)}${effects.length ? `: ${esc(effects.join(", "))}` : sv.success ? "" : " (sin efectos en los datos de la actividad)"}.</p>`);
       out.push({ target: t.token.name, success: sv.success, effects });
+      if (!sv.success) pushes.push({ act, token: t.token });
     }
+    if (pushes.length) await ctx.pushAll(actor, pushes); // v1.1.17 (#7)
     return out;
   }
 
@@ -69,6 +71,7 @@ export function initPcUse(ctx) {
     const effects = await effectsOn(act, t.actor, { success: sv.success, why: `${actor.name}: ${spell}` });
     await ctx.addEvent({ type: "pc-save-damage", pc: actor.name, target: t.token.name, ally: true, spell, ability: sv.ability, dc: sv.dc, total: sv.total, success: sv.success, multiplier: mult, raw, formulas, hpBefore: before, hpAfter: after, effects });
     await ctx.say(t.token.parent, `<p><b>${esc(t.token.name)}</b> (${esc(saveText(sv))}) ${mult ? `recibe ${mult === 1 ? "todo el daño" : "la mitad del daño"} de ${esc(spell)}: ${before} → ${after} PG` : `no recibe daño de ${esc(spell)}`}.</p>`);
+    return sv.success;
   }
 
   /** Efectos de una actividad sin tirada (Bendición, Escudo de la fe, Furia…): a los marcados o, si no hay o es propia, a uno mismo. */

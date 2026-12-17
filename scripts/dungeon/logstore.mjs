@@ -150,6 +150,7 @@ export class LogStore {
         const e = { t: Date.now(), iso: new Date().toISOString(), type: "log-session-lost", status: 403, note: "GM-Auto ha perdido la sesión del servidor (User []): recarga la pestaña de GM-Auto" };
         this.recent.push(e);
         this.pending.push(e);
+        try { this.d.onSessionLost?.(); } catch (err) { /* nada */ }
         try { this.d.notifyGM?.("Registro: GM-Auto ha perdido la sesión del servidor (HTTP 403, «User []»). Recarga la pestaña de GM-Auto para que el registro vuelva a los archivos."); } catch (err) { /* nada */ }
       }
       throw new Error(f.why);

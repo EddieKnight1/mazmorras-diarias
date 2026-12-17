@@ -114,6 +114,8 @@ import { initV115 } from "./combat/v115.mjs"; // v1.1.5
 import * as V1115 from "./rules/v1115.mjs"; // v1.1.15
 import * as V1116 from "./rules/v1116.mjs"; // v1.1.16
 import { initWindows } from "./combat/windows.mjs"; // v1.1.16
+import * as V1117 from "./rules/v1117.mjs"; // v1.1.17
+import { initV1117, hasAssassinate, describe as describeItem } from "./combat/v1117.mjs"; // v1.1.17
 import { installEngine, silenceConcentration, setOwner } from "./combat/engine.mjs"; // v1.1.15: motor propio
 import { initPcUse } from "./combat/pc-use.mjs"; // v1.1.15
 import { initV117 } from "./combat/v117.mjs"; // v1.1.7 (#22)
@@ -136,7 +138,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.16";
+const VERSION = "1.1.17";
 
 const state = {
   startedAt: Date.now(),
@@ -327,6 +329,15 @@ async function ensureExecutorView(why = "") {
 // carpeta del mundo (sin límite de 4000 ni reenvío a todos los navegadores), filtro por nivel y categorías, y vuelta
 // al ajuste del mundo si no se pueden escribir archivos.
 const EVENT_FLUSH_MS = 4000;
+/** v1.1.17 (#22): GM-Auto está desatendido, así que el aviso va a los demás GM: a los conectados y a cada uno que entre. */
+const toldSession = new Set();
+function noteLostSession(user = null) {
+  if (!state.sessionLost || !isExecutor()) return;
+  const to = (user ? [user] : game.users.filter((u) => u.isGM && u.active)).filter((u) => u.id !== game.user.id && !toldSession.has(u.id)).map((u) => u.id);
+  if (!to.length) return;
+  for (const id of to) toldSession.add(id);
+  ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, whisper: to, content: `<p><b>${game.user.name} ha perdido la sesión del servidor.</b> Las partidas siguen, pero el registro no se guarda en archivos. Recarga su pestaña cuando no haya nadie jugando.</p>` })?.catch?.(() => {});
+}
 let flushTimer = null;
 const logStore = new LogStore({
   MOD,
@@ -338,6 +349,7 @@ const logStore = new LogStore({
   // v1.1.8 (#10): extensiones que Foundry deja subir y aviso único al GM si el registro vuelve al ajuste del mundo.
   allowedExtensions: () => globalThis.CONST?.UPLOADABLE_FILE_EXTENSIONS ?? null,
   notifyGM: (text) => { try { if (game.user?.isGM) ui.notifications?.warn?.(`${MOD}: ${text}`); } catch (err) { /* nada */ } },
+  onSessionLost: () => { state.sessionLost = true; noteLostSession(); }, // v1.1.17 (#22)
   rawUpload: globalThis.__MAZMORRA_TEST__ ? null : rawUpload // v1.1.11 (#3)
 });
 
@@ -1119,7 +1131,7 @@ async function coverageMatrix(sceneOrName) {
   for (const r of encounterRegions(scene)) {
     const style = r.style ?? sceneStyle;
     if (!style) { out.push({ region: r.region.name, aviso: "sin tipo de mapa" }); continue; }
-    const cat = (await abilities.filterPlayable(catalogCache.pack, (await styleCatalog(style)).filter((c) => c.xp > 0))).playable; // v1.1.14: solo completas
+    const cat = (await playableHere((await styleCatalog(style)).filter((c) => c.xp > 0))).playable; // v1.1.14: solo completas
     const fill = (budget, cap) => {
       const items = cat.filter((c) => cap === null || c.cr <= cap).map((c) => Math.max(1, Math.round(c.xp / 25)));
       const B = Math.floor(budget / 25);
@@ -1377,8 +1389,21 @@ function occupiedCells(scene, exceptIds = new Set()) {
 }
 
 const artChecked = new Set(); // v0.7.0: actores cuya imagen ya se revisó en esta sesión
+const worldCopyOf = (entry) => game.actors.find((a) => a._stats?.compendiumSource === entry.uuid || a.getFlag?.("core", "sourceId") === entry.uuid || a.getFlag?.(MOD, "source") === entry.uuid) ?? null;
+/** v1.1.17 (#23): qué le falta a la copia del mundo, que es la que juega (puede ser más antigua que la del compendio), o null. */
+const worldLacks = (entry) => { const a = worldCopyOf(entry); return a ? lacksOf(a) : null; };
+/** Criaturas completas del catálogo, también en su copia del mundo. */
+async function playableHere(entries) {
+  const f = await abilities.filterPlayable(catalogCache.pack, entries), playable = [];
+  for (const e of f.playable) {
+    const lack = worldLacks(e);
+    if (lack) f.excluded.push({ name: e.name, original: e.original ?? null, cr: e.cr, motivos: [`la copia del mundo está incompleta (bórrala para importarla otra vez): ${lack.join(" | ")}`] });
+    else playable.push(e);
+  }
+  return { ...f, playable };
+}
 async function worldActorFor(entry) {
-  const found = game.actors.find((a) => a._stats?.compendiumSource === entry.uuid || a.getFlag?.("core", "sourceId") === entry.uuid || a.getFlag?.(MOD, "source") === entry.uuid);
+  const found = worldCopyOf(entry);
   // v0.7.0: criaturas sin imagen (p. ej. Piratas): si falta el retrato o el token, se copia el otro; si faltan los dos,
   // queda en el registro (macro "PoC7 · Criaturas sin imagen").
   if (found) {
@@ -1494,7 +1519,7 @@ async function populateScene(sceneOrName, options = {}) {
   const otherStyles = async (mine, fits) => {
     const all = new Map();
     for (const st of Object.keys(MAP_STYLES)) if (st !== mine) for (const c of await styleCatalog(st, options)) if (fits(c)) all.set(c.key, c);
-    return (await abilities.filterPlayable(catalogCache.pack, [...all.values()])).playable;
+    return (await playableHere([...all.values()])).playable;
   };
   const occ = occupiedCells(scene);
   const usedKinds = new Map(); // nombre → regiones que ya lo usan (variedad entre regiones)
@@ -1559,7 +1584,7 @@ async function populateScene(sceneOrName, options = {}) {
     // v1.1.14 (#5, decisión del usuario 16/12): una criatura con algo utilizable en combate que el módulo no sepa hacer no
     // entra. Sin excepciones (antes, si ninguna de la ventana valía, se usaban igualmente). Si faltan, se amplía la ventana
     // de VD con las completas más cercanas; si no hay ninguna, la región no se puebla y se avisa.
-    let f = await abilities.filterPlayable(catalogCache.pack, inWindow);
+    let f = await playableHere(inWindow);
     for (const x of f.excluded) excludedAll.set(x.name, x);
     let win = V1114.completeWindow({ complete: f.playable, lo, hi, weakest, strongest });
     // v1.1.16 (#8, decisión del usuario 16/12 19:54): si el estilo no da para un encuentro, completas de otros estilos con un VD
@@ -1570,7 +1595,7 @@ async function populateScene(sceneOrName, options = {}) {
       win = { window: [...f.playable, ...guests], widened: 0, empty: false };
       await addEvent({ type: "encounter-fill", scene: scene.name, region: r.region.name, style: rStyle, own: f.playable.length, added: guests.map((c) => `${c.name} (${crLabel(c.cr)})`).slice(0, 20), why: "el estilo no da para un encuentro: criaturas de otros estilos con VD parecido" });
     } else if (f.playable.length < 3 || !f.playable.some((c) => c.xp <= weakest)) {
-      f = await abilities.filterPlayable(catalogCache.pack, catalog);
+      f = await playableHere(catalog);
       win = V1114.completeWindow({ complete: f.playable, lo, hi, weakest, strongest });
       if (win.widened) widenedRegions.push({ region: r.region.name, why: "pocas criaturas completas en la ventana de VD: se amplía", añadidas: win.widened });
     }
@@ -1991,7 +2016,10 @@ async function startByAttack(scene, pcTok, targets, user = null, { join = false 
     await ensureCombat(scene, pcs, seen, { kind: "pc-attack-join", at: Date.now(), user });
     return;
   }
-  const surprised = targets.filter((h) => isEscondido(pcTok) || !canSee(scene, h, pcTok).seen);
+  // v1.1.17: también los compañeros de su encuentro que no ven al atacante.
+  const regions = new Set(targets.map((h) => h.getFlag?.(MOD, "encounter")).filter(Boolean));
+  const mates = scene.tokens.filter((h) => !targets.includes(h) && !isPC(h) && isAlive(h) && h.getFlag?.(MOD, "selected") && regions.has(h.getFlag?.(MOD, "encounter")));
+  const surprised = [...targets, ...mates].filter((h) => isEscondido(pcTok) || !canSee(scene, h, pcTok).seen);
   state.surprised ??= new Set();
   for (const h of surprised) state.surprised.add(h.id);
   const pcs = scene.tokens.filter((t) => isPC(t) && isAlive(t) && !isLeaving(t));
@@ -2123,19 +2151,23 @@ async function rollInit(combat, combatantIds, why) {
   }
 }
 
-// v1.1.7 (backlog 1.1.7 #6, decisión del 08/12 18:57): iniciativa automática para PJ y criaturas. Ventaja SOLO si está
-// Escondido (Sigilo) al tirar; si no, tirada normal; NUNCA desventaja (se quitan la de sorpresa de la 1.1.4 y las que
-// añadiera dnd5e por estados). `adv` (emboscada por visión) ya no da ventaja: solo se anota.
+// v1.1.7 (backlog 1.1.7 #6, decisión del 08/12 18:57): iniciativa automática para PJ y criaturas: ventaja si está Escondido
+// (Sigilo) al tirar; las que añada dnd5e por estados se quitan. `adv` (emboscada por visión) no da ventaja: solo se anota.
+// v1.1.17 (decisiones del 17/12): también da ventaja un rasgo (Assassinate), y un hostil sorprendido tira con desventaja.
 // dnd5e: Combatant5e#getInitiativeRoll → Actor5e#getInitiativeRoll, que usa _cachedInitiativeRoll si existe.
-function forcedInitiativeRoll(actor, hidden) {
+function forcedInitiativeRoll(actor, { hidden = false, surprised = false } = {}) {
   const base = actor.getInitiativeRoll?.();
   if (!base) return null;
-  const formula = V117.initiativeFormula(base.formula, { hidden });
+  // La ventaja de la ficha cuenta si es de un rasgo; la de Invisible es de un estado.
+  const trait = hasAssassinate(actor) || (V1117.formulaAdvantage(base.formula) && !actor.statuses?.has?.("invisible"));
+  const { mode, why } = V1117.initiativeMode({ hidden, trait, surprised });
+  const formula = V1117.initiativeFormula(base.formula, mode);
+  const done = (roll) => ({ roll, mode, why });
   try {
     const R = base.constructor;
-    return new R(formula, base.data, { ...base.options, advantageMode: hidden ? 1 : 0, configured: true });
+    return done(new R(formula, base.data, { ...base.options, advantageMode: mode === "ventaja" ? 1 : mode === "desventaja" ? -1 : 0, configured: true }));
   } catch (err) {
-    return new Roll(formula, base.data);
+    return done(new Roll(formula, base.data));
   }
 }
 
@@ -2147,9 +2179,10 @@ async function autoInit(combat, combatants, adv, why) {
   for (const c of list) {
     const hidden = isEscondido(c.token?.object ?? c.token);
     try {
-      const r = forcedInitiativeRoll(c.actor, hidden);
+      const surprised = !!state.surprised?.has?.(c.tokenId) && c.actor.type !== "character";
+      const f = forcedInitiativeRoll(c.actor, { hidden, surprised }), r = f?.roll;
       if (r) { c.actor._cachedInitiativeRoll = r; cached.push(c.actor); }
-      modes.push(`${c.name}: ${V117.initiativeMode({ hidden }).mode}${adv?.has?.(c.tokenId) ? " (emboscada, sin ventaja)" : ""} [${r?.formula ?? "?"}]`);
+      modes.push(`${c.name}: ${f?.mode ?? "normal"}${f && f.mode !== "normal" ? ` (${f.why})` : ""}${adv?.has?.(c.tokenId) ? " (emboscada, sin ventaja)" : ""} [${r?.formula ?? "?"}]`);
     } catch (err) {
       modes.push(`${c.name}: normal (sin fórmula: ${err.message})`);
     }
@@ -2607,6 +2640,34 @@ function inSun(scene, t) {
 /** v1.1.15: ¿está en luz brillante? De día con iluminación global, o dentro del radio brillante de una luz. */
 const inBright = (scene, t) => isLit(scene, tokenCenter(t, scene), { bright: true }).lit;
 
+/** v1.1.17 (#10): ¿ha tenido ya turno en esta ronda? (el que está jugando cuenta). */
+function hasActed(combat, tokenId) {
+  const order = combat?.turns?.length ? [...combat.turns] : listOf(combat?.combatants).sort((a, b) => (Number(b.initiative) || 0) - (Number(a.initiative) || 0));
+  const i = order.findIndex((c) => c.tokenId === tokenId), now = order.findIndex((c) => c.id === combat?.combatant?.id);
+  return i < 0 || now < 0 || i <= now;
+}
+
+/**
+ * v1.1.17 (#15): desventaja de un ataque a distancia de un PJ (enemigo pegado o alcance largo). Antes la ponía Midi; con el motor
+ * propio nadie. Modifica `m` (advantage, disadvantage, why, advMode).
+ */
+function applyRangedEdge(m, scene, attacker, target, activity, mode = null) {
+  if (!isPC(attacker) || activity?.type !== "attack" || combatApi?.useMidi?.()) return m;
+  const item = activity.item ?? activity.parent?.parent ?? null, props = new Set(item?.system?.properties ?? []), range = item?.system?.range ?? {};
+  const distFt = tokenDistFt(scene, attacker, target), reach = Number(range.reach) || (props.has("rch") ? 10 : 5);
+  const thrown = /thrown/.test(String(mode ?? "")) || (props.has("thr") && distFt > reach + 0.01);
+  const ranged = activity.attack?.type?.value === "ranged" || thrown;
+  if (!ranged) return m;
+  const near = scene.tokens.filter((h) => h.actor && !isPC(h) && !h.hidden && h.disposition === C().HOSTILE && isAlive(h) && !INCAP.some((st) => h.actor.statuses?.has?.(st))
+    && tokenDistFt(scene, attacker, h) <= 5 + 1e-6 && canSee(scene, h, attacker).seen).map((h) => h.name);
+  const spell = item?.type === "spell" || activity.attack?.type?.classification === "spell", base = String(item?.system?.type?.baseItem ?? "");
+  const why = V1117.rangedDisadvantage({ ranged, near, distFt, rangeFt: range.value, longFt: range.long, spell, crossbow: /crossbow/.test(base), firearm: props.has("fir") || /pistol|musket/.test(base),
+    feats: listOf(attacker.actor.items).filter((i) => i.type === "feat").map((i) => `${i.system?.identifier ?? ""} ${i.name ?? ""} ${i.flags?.babele?.originalName ?? ""}`).join("|") });
+  if (why.length) { m.disadvantage = true; m.why.push(...why); }
+  if ("advMode" in m) m.advMode = m.advantage && m.disadvantage ? "normal" : m.advantage ? "ventaja" : m.disadvantage ? "desventaja" : "normal";
+  return m;
+}
+
 function conditionMods(scene, attacker, target, distFt = null, { ability = "" } = {}) {
   const out = { advantage: false, disadvantage: false, why: [], autoCrit: false };
   if (!scene || !attacker || !target) return out;
@@ -2628,6 +2689,11 @@ function conditionMods(scene, attacker, target, distFt = null, { ability = "" } 
       else { out.disadvantage = true; out.why.push(`${target.name} derribado (a más de 5 ft)`); }
     }
     for (const s of ADV_AGAINST) if (T(s)) { out.advantage = true; out.why.push(`${target.name} ${STATUS_ES[s]}`); }
+    // v1.1.17 (#10): Assassinate.
+    if (isPC(attacker) && hasAssassinate(attacker.actor)) {
+      const cb = ourCombat(scene.id);
+      if (V1117.assassinAdvantage({ has: !!cb?.started, round: cb?.round, targetActed: hasActed(cb, target.id) })) { out.advantage = true; out.why.push(`${target.name} aún no ha actuado (Assassinate)`); }
+    }
     // v1.1.11 (#5): Esquivar / Patient Defense (estado `dodging`): desventaja si el objetivo ve al atacante y puede moverse.
     if (T("dodging")) {
       const statuses = [...(target.actor?.statuses ?? [])];
@@ -2708,6 +2774,7 @@ function onPreRollAttack(config) {
     const vex = ctx.attacker.getFlag?.(MOD, "vex");
     if (vex?.target === ctx.target.id) { m.advantage = true; m.why.push(`Hostigar (maestría) contra ${ctx.target.name}`); }
     applyFlagEdge(m, ctx.attacker, ctx.target, config?.subject); // v1.1.15
+    applyRangedEdge(m, ctx.scene, ctx.attacker, ctx.target, config?.subject, config?.attackMode); // v1.1.17
     if (!m.why.length) return;
     if (m.advantage) config.advantage = true;
     if (m.disadvantage) config.disadvantage = true;
@@ -2935,20 +3002,30 @@ async function driveTurn(combat, via) {
 
 function armPcTurn(combat, cbt) {
   const limit = Number(game.settings.get(MOD, "pcTurnSec")) || 0;
-  if (!limit || !state.executor) return;
+  if ((!limit && !offlineMs()) || !state.executor) return;
   const key = turnKey(combat);
   state.pcTurn ??= new Map();
   const cur = state.pcTurn.get(combat.id);
   if (cur?.key === key) return;
   const start = Date.now();
-  state.pcTurn.set(combat.id, { key, start, deadline: start + limit * 1000, warnAt: start + Math.max(0, (Number(game.settings.get(MOD, "pcTurnWarnSec")) || 0)) * 1000, warned: false, tokenId: cbt.tokenId, name: cbt.name });
+  state.pcTurn.set(combat.id, { key, start, deadline: limit ? start + limit * 1000 : Infinity, offlineAt: null, warnAt: start + Math.max(0, (Number(game.settings.get(MOD, "pcTurnWarnSec")) || 0)) * 1000, warned: false, tokenId: cbt.tokenId, name: cbt.name });
   clearTimeout(state.pcTurnTimer);
   state.pcTurnTimer = setTimeout(() => checkPcTurns("temporizador"), 5000);
 }
 
+/** v1.1.17 (#5, decisión del 17/12): con su jugador desconectado, el turno pasa antes. */
+const offlineMs = () => Math.max(0, Number(S1("pcTurnOfflineSec", 30)) || 0) * 1000;
+
 function pcTurnOwners(combat, tokenId) {
   const t = sceneOfCombat(combat)?.tokens.get(tokenId);
   return game.users.filter((u) => !u.isGM && u.active && t?.actor?.testUserPermission?.(u, "OWNER"));
+}
+
+/** ¿Lo lleva un jugador que ahora no está? Un PJ sin jugador, o el de un GM conectado, no cuenta. */
+function pcTurnOffline(combat, tokenId) {
+  const a = sceneOfCombat(combat)?.tokens.get(tokenId)?.actor;
+  return !!a && !pcTurnOwners(combat, tokenId).length && game.users.some((u) => !u.isGM && a.testUserPermission?.(u, "OWNER"))
+    && !game.users.some((u) => u.isGM && u.active && u.id !== game.user.id && u.character?.id === a.id);
 }
 
 function checkPcTurns(via) {
@@ -2958,21 +3035,29 @@ function checkPcTurns(via) {
   for (const [combatId, p] of state.pcTurn) {
     const c = game.combats.get(combatId);
     if (!c || combatClosing(c) || turnKey(c) !== p.key) { state.pcTurn.delete(combatId); continue; }
-    if (!p.warned && p.warnAt > p.start && now >= p.warnAt && now < p.deadline) {
+    if (!pcTurnOffline(c, p.tokenId)) p.offlineAt = null;
+    else if (p.offlineAt === null && offlineMs()) {
+      p.offlineAt = now;
+      const left = Math.round(offlineMs() / 1000);
+      addEvent({ type: "pc-turn-offline", combat: combatId, pc: p.name, passesInSec: left });
+      say(sceneOfCombat(c), `<p><i>El jugador de ${esc(p.name)} está desconectado. Si no vuelve en ${left} s, su turno pasa.</i></p>`).catch(() => {});
+    }
+    const v = V1117.pcTurnVerdict({ now, deadline: p.deadline, offlineAt: p.offlineAt, offlineMs: offlineMs() });
+    if (!p.warned && p.warnAt > p.start && now >= p.warnAt && now < p.deadline && Number.isFinite(p.deadline)) {
       p.warned = true;
       const left = Math.ceil((p.deadline - now) / 1000);
       const users = pcTurnOwners(c, p.tokenId);
       ext.net?.push?.("dg.notice", { userIds: users.map((u) => u.id), level: "warn", text: `${p.name}: te quedan ${left} s de turno. Si no actúas, el turno pasa solo.` });
       addEvent({ type: "pc-turn-warning", combat: combatId, pc: p.name, leftSec: left, via });
     }
-    if (now >= p.deadline) {
+    if (v.pass) {
       state.pcTurn.delete(combatId);
-      addEvent({ type: "pc-turn-timeout", combat: combatId, pc: p.name, sec: Math.round((now - p.start) / 1000), lateMs: now - p.deadline, via });
-      say(sceneOfCombat(c), `<p><i>${esc(p.name)} no ha terminado su turno a tiempo: el turno pasa.</i></p>`).catch(() => {});
+      addEvent({ type: "pc-turn-timeout", combat: combatId, pc: p.name, sec: Math.round((now - p.start) / 1000), why: v.why, lateMs: v.why === "plazo" ? now - p.deadline : now - p.offlineAt - offlineMs(), via });
+      say(sceneOfCombat(c), `<p><i>${esc(p.name)} ${v.why === "plazo" ? "no ha terminado su turno a tiempo" : "sigue sin jugador conectado"}: el turno pasa.</i></p>`).catch(() => {});
       passPcTurn(c, p.key);
       continue;
     }
-    next = Math.min(next, p.warned || p.warnAt <= p.start ? p.deadline : p.warnAt);
+    next = Math.min(next, v.nextAt, p.warned || p.warnAt <= p.start ? Infinity : p.warnAt);
   }
   if (Number.isFinite(next)) {
     clearTimeout(state.pcTurnTimer);
@@ -3243,6 +3328,17 @@ async function npcTurn(combat, cbt, key) {
   const pcsIn = scene.tokens.filter((t) => isPC(t) && isAlive(t) && !t.hidden && combat.combatants.some((c) => c.tokenId === t.id));
   const resolved = resolvePlan(actor, attacks, step, { since: (a) => abilitySince(token, a, turnNo),
     ready: (a) => pcsIn.some((p) => abilityUseful(a, p)) });
+  // v1.1.17 (#21): pegado a un PJ, no se aparta para disparar (decisión del 13/10: cuerpo a cuerpo). Antes se miraba después de moverse.
+  {
+    const w = moveWalls(scene, token.level ?? null), swap = resolved.plan.find((a) => a.mode === "ranged" && a.meleeSwap)?.meleeSwap;
+    const adj = swap ? pcsIn.find((p) => !isEscondido(p) && !INCAP.some((st) => p.actor?.statuses?.has?.(st)) && targetForAttack(scene, grid, token, swap, p, [p], w)) : null;
+    const free = !!adj && !!V1114.noProvokeTrait(listOf(actor.items).map((i) => ({ name: i.name, identifier: i.system?.identifier })), moveActionOf(actor));
+    const r = V1117.meleeWhenAdjacent(resolved.plan, { adjacent: !!adj, provokes: !free });
+    if (r.swapped) {
+      await addEvent({ type: "ai-melee-swap", npc: token.name, from: resolved.plan.map((a) => a.label).join(", "), to: r.plan.map((a) => a.label).join(", "), target: adj.name, why: "pegado a un PJ: no se aparta para disparar" });
+      resolved.plan = r.plan;
+    }
+  }
   // v1.1.0: sin ataques ejecutables puede tener áreas o curaciones (se miran antes de rendirse).
   const noPlan = !resolved.plan.length;
   const pref = step?.objetivo && TARGET_PREFS.includes(step.objetivo) ? step.objetivo : "cercano";
@@ -3347,7 +3443,8 @@ async function npcTurn(combat, cbt, key) {
     if (!path) {
       const here = V118.attackFromHere({ ranged: primary.mode === "ranged", sees: !!v.seen, distFt: tokenDistFt(scene, token, pc),
         reachFt: primary.mode === "melee" ? (Number(primary.reachFt) || 5) : (Number(primary.rangeFt) || 5), longFt: Number(primary.longFt) || null });
-      if (here.ok) path = { cells: [start], costFt: 0, reached: true, here: true };
+      // v1.1.17 (#16): y que de verdad pueda atacarle: con un muro en medio se quedaba «en posición» sin objetivo (Gárgola D, 16/12 22:42).
+      if (here.ok && targetForAttack(scene, grid, token, { ...primary, reachFt: Number(primary.reachFt) || 5 }, pc, [pc], walls)) path = { cells: [start], costFt: 0, reached: true, here: true };
     }
     // v0.5.0: ventaja o desventaja que tendría contra él (cuerpo a cuerpo: desde 5 ft; distancia: desde lejos).
     const m = combinedMods(scene, token, pc, primary.mode === "melee" ? 5 : 30);
@@ -6248,6 +6345,7 @@ async function onPcRollMessage(msg) {
         if (def) { hit = false; state.parried.set(`${actor.id}|${tTok.id}`, Date.now()); }
       }
       const cm = aTok && tTok ? combinedMods(scn, aTok, tTok) : null;
+      if (cm) applyRangedEdge(cm, scn, aTok, tTok, actDoc, msg.system?.mode ?? roll.options?.attackMode ?? null); // v1.1.17
       const autoCrit = hit && !roll.isCritical && !!cm?.autoCrit;
       state.pcAttacks.set(`${actUuid}|${t.uuid}`, { hit, crit: !!roll.isCritical || autoCrit, autoCrit, at: Date.now(), used: false, total: roll.total, ac });
       // v0.7.0: último ataque del PJ a ese objetivo (para el daño extra tirado aparte: Hex, Marca del cazador…).
@@ -6310,6 +6408,8 @@ async function onPcRollMessage(msg) {
   if (!parts.length) return;
   // v0.7.0: tipo de la actividad del daño (para el daño extra o directo sin tirada de ataque).
   const dmgActivity = d.activity?.uuid ? await fromUuid(d.activity.uuid).catch(() => null) : null;
+  const pushes = []; // v1.1.17 (#7): los que fallan la salvación de un conjuro que empuja; se mueven al final
+  try {
   for (const t of targets) {
     const doc = await fromUuid(t.uuid).catch(() => null);
     const tActor = doc instanceof Actor ? doc : doc?.actor ?? null;
@@ -6318,14 +6418,14 @@ async function onPcRollMessage(msg) {
     if (tActor?.type === "character" && saveAct?.target?.template?.type) {
       const key = `${msg.id}|${t.uuid}`;
       const pcTok = tToken ?? tokensOfActor(tActor)[0] ?? null;
-      if (!state.saveSeen.has(key) && pcTok && raw > 0) { state.saveSeen.add(key); await pcUse.saveDamageOnPc(saveAct, actor, { actor: tActor, token: pcTok }, damages, formulas); }
+      if (!state.saveSeen.has(key) && pcTok && raw > 0) { state.saveSeen.add(key); if (await pcUse.saveDamageOnPc(saveAct, actor, { actor: tActor, token: pcTok }, damages, formulas) === false) pushes.push({ act: saveAct, token: pcTok }); }
       continue;
     }
     if (!tActor || tActor.type === "character") { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, why: "objetivo no es un NPC" }); continue; }
     const inEncounter = tToken && game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken.id));
     if (!inEncounter) { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, why: "fuera de un encuentro de la mazmorra" }); continue; }
     if (saveAct && mode !== "off") {
-      await applySaveDamage(msg, actor, saveAct, tActor, tToken, t, damages, raw, formulas);
+      await applySaveDamage(msg, actor, saveAct, tActor, tToken, t, damages, raw, formulas, pushes);
       continue;
     }
     const key = `${actUuid}|${t.uuid}`;
@@ -6396,8 +6496,23 @@ async function onPcRollMessage(msg) {
       ...(atk?.autoCrit && !critRolled ? { warning: "se esperaba crítico automático y el daño no es crítico" } : {}) });
     if (bonusWhy) await say(tToken?.parent, `<p><i>${actor.name}: ${bonusWhy} → ${raw + extra} de daño a ${t.name}${extraDice ? ` (crítico: +${extraDice} = ${extra})` : ""}.</i></p>`);
     if (after !== null && after <= 0) await markDefeated(tToken);
-    if (tToken) (state.pcDamageAt ??= new Map()).set(tToken.id, Date.now()); // v1.1.16 (#5)
+    if (tToken) { (state.pcDamageAt ??= new Map()).set(tToken.id, Date.now()); (state.pcDamageHp ??= new Map()).set(tToken.id, { before, after, at: Date.now() }); } // v1.1.16 (#5), v1.1.17 (#17)
     for (const c of game.combats) if (c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken?.id)) await checkCombatEnd(c, "daño-jugador");
+  }
+  } finally { if (pushes.length) await pushAll(actor, pushes).catch((err) => addEvent({ type: "error", where: "pc-push", msg: err.message })); }
+}
+
+/** v1.1.17 (#7): empuje de un conjuro al fallar la salvación (Ola atronadora). Primero el más lejano, para que no se estorben. */
+async function pushAll(actor, pushes) {
+  const from = tokensOfActor(actor)[0];
+  if (!from) return;
+  const scene = from.parent, gridFt = Number(scene.grid?.distance) || 5;
+  for (const { act, token } of pushes.sort((a, b) => tokenDistFt(scene, from, b.token) - tokenDistFt(scene, from, a.token))) {
+    const ft = V1117.pushFeet(describeItem(act.item).text);
+    if (!ft || token.parent?.id !== scene.id || !isAlive(token)) continue;
+    const r = await pushToken(scene, from, token, Math.max(1, Math.round(ft / gridFt)));
+    await addEvent({ type: "pc-push", pc: actor.name, target: token.name, spell: act.item?.name ?? null, ft, moved: r.cells * gridFt, why: r.why });
+    await say(scene, `<p><i>${esc(act.item?.name ?? "El conjuro")} empuja a ${esc(token.name)}: ${r.cells ? `${r.cells * gridFt} ft` : `no se mueve (${esc(r.why)})`}.</i></p>`);
   }
 }
 
@@ -6545,6 +6660,16 @@ function bestMeleePick(actor) {
  * tenía a su alcance, lo ve, tiene la reacción y el PJ salió de su alcance le hace un ataque de oportunidad. El
  * teletransporte no provoca. Simplificación: el movimiento del PJ ya ha ocurrido (no se interrumpe).
  */
+function teleportPending(combat, doc, from) {
+  const cbt = combat.combatants.find((c) => c.tokenId === doc.id), eco = cbt?.getFlag?.(MOD, "economy"), g = gridInfo(doc.parent);
+  if (!(Number(eco?.teleportFt) > 0) || eco.turnKey !== turnKey(combat) || !g.ok) return false;
+  const a = { c: Math.round(from.x / g.size), r: Math.round(from.y / g.size) };
+  if (cellDistFt(a, cellOf(doc, g), g) > Number(eco.teleportFt) + 0.01) return false;
+  // Si el navegador del jugador no lo gasta, se gasta aquí: el siguiente movimiento es a pie.
+  setTimeout(() => { const now = cbt.getFlag?.(MOD, "economy"); if (Number(now?.teleportFt) > 0 && now.turnKey === eco.turnKey) cbt.setFlag(MOD, "economy", { ...now, teleportFt: 0 })?.catch?.(() => {}); }, 1500);
+  return true;
+}
+
 async function oaAgainstPc(doc, from, options) {
   if (!S1("oaNpcToPc", true) || !state.executor || isSetup(options)) return;
   const scene = doc.parent;
@@ -6554,7 +6679,9 @@ async function oaAgainstPc(doc, from, options) {
   const acts = [...(mv?.waypoints ?? []).map((w) => w?.action), mv?.method].filter(Boolean);
   if (acts.some((a) => ["teleport", "blink", "displace"].includes(a))) return;
   // v1.1.2 (punto 27): movimiento tras un teletransporte (Paso brumoso) marcado por el cliente del PJ: no provoca.
-  if (options?.[MOD]?.teleport) { await addEvent({ type: "ai-oa-skip", target: doc.name, why: "teletransporte" }); return; }
+  // v1.1.17 (#3): o con el permiso del conjuro aún sin gastar (lo mueve una animación, y la acción no llega hasta aquí).
+  const tele = options?.[MOD]?.teleport ? "teletransporte" : teleportPending(combat, doc, from) ? "teletransporte (permiso del conjuro)" : null;
+  if (tele) { await addEvent({ type: "ai-oa-skip", target: doc.name, why: tele }); return; }
   if (combatApi?.pcDisengaged?.(doc)) return;
   const g = gridInfo(scene);
   if (!g.ok) return;
@@ -6745,9 +6872,9 @@ function ownerOf(actor) {
 /** v1.1.15: uso de una actividad de un PJ sin tirada de ataque (combat/pc-use.mjs). */
 const pcUse = initPcUse({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), hpOf: (t) => hpOf(t), npcSave: (a, t, x) => npcSave(a, t, x),
   onPcDamaged: (...a) => onPcDamaged(...a), tokensOfActor: (a) => tokensOfActor(a), combatApi: () => combatApi, v111: () => v111, sceneOfActor: (a) => dungeonSceneOfActor(a, game.scenes), isDungeon: (sc) => inInstance(sc),
-  inEncounter: (t) => game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t.id)), S: (k, d) => S1(k, d) });
+  inEncounter: (t) => game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t.id)), S: (k, d) => S1(k, d), pushAll: (a, list) => pushAll(a, list) });
 
-async function applySaveDamage(msg, pcActor, act, tActor, tToken, t, damages, raw, formulas) {
+async function applySaveDamage(msg, pcActor, act, tActor, tToken, t, damages, raw, formulas, pushes = []) {
   const key = `${msg.id}|${t.uuid}`;
   if (state.saveSeen.has(key)) { await addEvent({ type: "pc-damage-ignored", pc: pcActor.name, target: t.name, why: "daño de ese conjuro ya aplicado" }); return; }
   state.saveSeen.add(key);
@@ -6769,13 +6896,15 @@ async function applySaveDamage(msg, pcActor, act, tActor, tToken, t, damages, ra
   await creature?.settle(tActor); // v1.1.15 (P1)
   const after = tActor.system?.attributes?.hp?.value ?? null;
   state.counters.pcDamage += 1;
+  if (tToken) (state.pcDamageHp ??= new Map()).set(tToken.id, { before, after, at: Date.now() }); // v1.1.17 (#17)
   await addEvent({ type: "pc-save-damage", pc: pcActor.name, target: t.name, spell, ability: sv.ability, dc: sv.dc, total: sv.total, success: sv.success, auto: sv.auto ?? null, advMode: sv.advMode ?? null, onSave, multiplier: mult, raw, applied: before !== null && after !== null ? before - after : null, formulas, hpBefore: before, hpAfter: after });
   await say(tToken?.parent, `<p><b>${t.name}</b> (salvación de ${abil}, ${saveTxt}) recibe ${mult === 1 ? "todo el daño" : "la mitad del daño"} de ${spell}: ${before} → ${after} PG.</p>`);
   // v0.7.0 (plan B): efectos de la actividad (con la salvación fallada, o los marcados "también si salva").
   if (combatApi && game.settings.get(MOD, "pcSaveEffects") && after > 0) {
-    const effs = await combatApi.activityEffects(act, tActor, { success: sv.success, why: `${pcActor.name}: ${spell}` }).catch(() => []);
+    const effs = await pcUse.effectsOn(act, tActor, { success: sv.success, why: `${pcActor.name}: ${spell}` }); // v1.1.17 (#11): con el vínculo a la concentración
     if (effs.length) await say(tToken?.parent, `<p><i>${t.name}: ${effs.join(", ")}.</i></p>`);
   }
+  if (!sv.success && after > 0 && tToken) pushes.push({ act, token: tToken }); // v1.1.17 (#7)
   if (after !== null && after <= 0 && tToken) await markDefeated(tToken);
   for (const c of game.combats) if (c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken?.id)) await checkCombatEnd(c, "daño-jugador");
 }
@@ -6839,7 +6968,7 @@ async function onPcSaveUsage(msg) {
     const inEncounter = game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken.id));
     if (!inEncounter) continue;
     const sv = await npcSave(tActor, tToken, act);
-    const effs = await combatApi.activityEffects(act, tActor, { success: sv.success, why: `${actor.name}: ${spell}` }).catch(() => []);
+    const effs = await pcUse.effectsOn(act, tActor, { success: sv.success, why: `${actor.name}: ${spell}` }); // v1.1.17 (#11): con el vínculo a la concentración
     const abil = CONFIG.DND5E?.abilities?.[sv.ability]?.abbreviation ?? sv.ability;
     const saveTxt = sv.auto ? sv.auto : `${sv.total} vs CD ${sv.dc ?? "?"}: ${sv.success ? "salva" : "falla"}`;
     await addEvent({ type: "pc-save-effects", pc: actor.name, target: t.name, spell, ability: sv.ability, dc: sv.dc, total: sv.total, success: sv.success, effects: effs });
@@ -6972,7 +7101,8 @@ async function pcDownedTurn(combat, cbt) {
   if (isDeadActor(actor)) { outcome = "muerto"; text = "está muerto"; }
   else if (isStableActor(actor)) { outcome = "estable"; text = "está estable (inconsciente)"; }
   else {
-    const before = deathOf(actor);
+    const count = () => { const d = deathOf(actor); return { success: Number(d.success) || 0, failure: Number(d.failure) || 0 }; }; // v1.1.17 (#17): solo los números (el registro lo veía como dos eventos)
+    const before = count();
     let roll = null;
     try {
       const r = await actor.rollDeathSave({}, { configure: false }, {});
@@ -6996,7 +7126,7 @@ async function pcDownedTurn(combat, cbt) {
       outcome = ok ? "éxito" : "fallo";
       text = `${roll.total}: ${ok ? "éxito" : roll.isFumble ? "1 natural, dos fallos" : "fallo"} (éxitos ${Number(after.success) || 0}, fallos ${Number(after.failure) || 0})`;
     }
-    await addEvent({ type: "pc-death-save", pc: actor.name, total: roll?.total ?? null, nat20: !!roll?.isCritical, nat1: !!roll?.isFumble, before, after: deathOf(actor), hp: hpNow, outcome });
+    await addEvent({ type: "pc-death-save", pc: actor.name, total: roll?.total ?? null, nat20: !!roll?.isCritical, nat1: !!roll?.isFumble, before, after: count(), hp: hpNow, outcome });
   }
   await say(scene, `<p><b>${actor.name}</b> está a 0 PG. Salvación contra la muerte: ${text}.${keepTurn ? "" : " Se pasa su turno."}</p>`);
   if (!keepTurn) await passTurnIf(combat, key, `pj-0pg:${outcome}`);
@@ -7280,6 +7410,8 @@ function registerHooks() {
   });
   Hooks.on("userConnected", (user, connected) => {
     refreshExecutor();
+    setTimeout(() => checkPcTurns("conexión"), 250); // v1.1.17 (#5)
+    if (connected && user?.isGM) noteLostSession(user); // v1.1.17 (#22)
     if (user?.isGM && user.id !== game.user.id) noteGmAuthority("otro GM", user, connected); // v1.1.9 (#11)
   });
   // v1.1.9 (#11): cambios en una mazmorra hechos por otro GM.
@@ -7647,6 +7779,7 @@ let v114 = null; // v1.1.4
 let v115 = null; // v1.1.5
 let v117 = null; // v1.1.7 (#22)
 let v118 = null; // v1.1.8 (#7, #13, #14)
+let v1117 = null; // v1.1.17
 let v119 = null; // v1.1.9 (#4, #8, #13, #17)
 let v1110 = null; // v1.1.10 (#6, #16, #19)
 let v1111 = null; // v1.1.11 (#4: reacciones)
@@ -7897,7 +8030,8 @@ if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, a
   getV118: () => v118, getV114: () => v114, getV117: () => v117, findPath, dangerCells, startInSightWarnings, llmChat, fleeTurn, // v1.1.8
   passTurnIf, checkStalledNpcTurns, noteTurnChange, getV119: () => v119, getV1110: () => v1110, approachAlly, // v1.1.10
   npcTurnStartRecover, // v1.1.13
-  startInstanceEncounters, getWindows: () => windows, combatCtx }; // v1.1.16
+  startInstanceEncounters, getWindows: () => windows, combatCtx, // v1.1.16
+  turnKey, getV1117: () => v1117, getPcUse: () => pcUse, hasActed, onPreRollAttack, startByAttack, playableHere, noteLostSession }; // v1.1.17
 
 /* ======================= Init ======================= */
 
@@ -7977,6 +8111,7 @@ Hooks.once("init", () => {
     name: "Plazo del turno de un PJ (s, 0 = sin plazo)", hint: "Sin GM nadie pasa el turno de un jugador ausente. Al vencer, el turno pasa solo y queda en el chat.",
     config: true, type: Number, default: 180
   });
+  reg("pcTurnOfflineSec", { name: "Turno de un jugador desconectado (s, 0 = como los demás)", hint: "Si el jugador al que le toca está desconectado, su turno pasa a estos segundos. Si vuelve antes, recupera el plazo normal.", config: true, type: Number, default: 30 }); // v1.1.17
   reg("pcTurnWarnSec", { name: "Aviso al jugador a los (s)", hint: "Aviso en pantalla con el tiempo que le queda. 0 = sin aviso.", config: true, type: Number, default: 120 });
   reg("autoSkipNpcTurns", {
     name: "Sin IA: pasar solos los turnos de los hostiles", hint: "Solo si la IA está desactivada. Desactiva ambos para que el GM los juegue a mano.",
@@ -8031,7 +8166,7 @@ Hooks.once("init", () => {
   // v0.7.0: combate (Midi-QOL, economía de acciones, maestrías, daño directo…). Ajustes aquí; hooks del cliente en ready.
   combatApi = initCombat(combatCtx);
   windows = initWindows({ MOD, addEvent: (e) => addEvent(e), isExecutor: () => state.executor, net: () => ext.net, charmersOf: (a) => v111?.charmersOf(a) ?? [] }); // v1.1.16
-  ext.combatRequest = (userId, data) => (data?.op === "pc-use" ? pcUse.handle(game.users.get(userId), data) : data?.op === "pc-area-end" ? pcUse.endAreas(game.users.get(userId), data) : data?.op === "detach" && v113 ? v113.handleRequest(userId, data)
+  ext.combatRequest = (userId, data) => (data?.op === "preserve-life" ? v1117.handlePreserve(game.users.get(userId), data) : data?.op === "pc-use" ? pcUse.handle(game.users.get(userId), data) : data?.op === "pc-area-end" ? pcUse.endAreas(game.users.get(userId), data) : data?.op === "detach" && v113 ? v113.handleRequest(userId, data)
     : v114?.OPS?.has(data?.op) ? v114.handleRequest(userId, data) : combatApi.handleRequest(userId, data)); // v1.1.3, v1.1.4
   abilities = initAbilities({ MOD, addEvent: (e) => addEvent(e), useMidi: () => !!combatApi?.useMidi?.() }); // v1.1.12 (#11), v1.1.14
   aiActions = initAiActions({
@@ -8045,6 +8180,7 @@ Hooks.once("init", () => {
     tokensOfActor: (a) => tokensOfActor(a), isExecutor: () => state.executor, net: () => ext.net, combatApi: () => combatApi, aiActions: () => aiActions,
     tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b),
     onTurnEnd: (t) => creature?.onTurnEnd(t), // v1.1.15 (P1): cabezas de la Hidra
+    pcDamageBefore: (t) => { const x = state.pcDamageHp?.get(t?.id); return x && Date.now() - x.at < 3000 && x.after === hpOf(t).value ? x.before : null; }, // v1.1.17 (#17)
     onPcAttack: (a) => v114?.onPcAttack(a), onPcHeal: (a) => v114?.onPcHeal(a), // v1.1.4
     advWhy: (a, t, d) => v115?.advWhy(a, t, d) ?? null, // v1.1.5 (#6)
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
@@ -8054,7 +8190,8 @@ Hooks.once("init", () => {
     isExecutor: () => state.executor, tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), onPcDamaged: (...a) => onPcDamaged(...a), markPcDead: (a, why) => markPcDead?.(a, why) });
   v113.executorHooks();
   // v1.1.2: usos por turno, efectos duplicados, marcas movibles, librarse de estados, Desviar ataques.
-  v112 = initV112({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), hpOf: (t) => hpOf(t),
+  v112 = initV112({ npcSave: (a, t, x) => npcSave(a, t, x), isAlive: (t) => isAlive(t), MOD, // v1.1.17 (#12)
+    addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), hpOf: (t) => hpOf(t),
     isExecutor: () => state.executor, net: () => ext.net, combatApi: () => combatApi, v111: () => v111, turnKey: (c) => turnKey(c),
     tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), tokensOfActor: (a) => tokensOfActor(a), extendAiDeadline: (id, ms) => (id ? extendAiDeadline(id, ms) : null),
     canSee: (sc, a, b) => canSee(sc, a, b), markDefeated: (t) => markDefeated(t),
@@ -8102,6 +8239,12 @@ Hooks.once("init", () => {
   v118 = initV118({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t),
     tokensOfActor: (a) => tokensOfActor(a), isExecutor: () => state.executor, castLevelOf: (id) => v117?.castLevelOf?.(id) ?? null });
   v118.executorHooks();
+  // v1.1.17: reloj del mundo, regiones de conjuro, rasgos de un turno y Preservar vida.
+  v1117 = initV1117({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), hpOf: (t) => hpOf(t), isDead: (a) => isDeadActor(a),
+    tokensOfActor: (a) => tokensOfActor(a), isExecutor: () => state.executor, net: () => ext.net, turnKey: (c) => turnKey(c), tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), v111: () => v111,
+    clockOf: (sc) => v118.clockOf(sc), effectStart: (e) => v118.effectStart(e),
+    combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
+  v1117.executorHooks();
   // v1.1.15 (lote 1): rasgos de criatura que tocan las tiradas y el daño recibido.
   creature = initCreature({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), hpOf: (t) => hpOf(t),
     isExecutor: () => state.executor, tokensOfActor: (a) => tokensOfActor(a), tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), inSun: (sc, t) => inSun(sc, t), inBright: (sc, t) => inBright(sc, t),
@@ -8278,6 +8421,7 @@ Hooks.once("ready", () => {
     if (game.user.isGM) ui.notifications.warn(`Mazmorras diarias: esta versión de Midi-QOL no se puede apartar dentro de la mazmorra. Las criaturas que dependen del motor propio no entrarán en combate. Desactiva Midi-QOL o usa la 14.7.`, { permanent: true });
   }
   windows?.clientInitFirst(); // v1.1.16: antes que la munición y la economía
+  v1117?.clientInitFirst(); // v1.1.17
   windows?.executorInit();
   combatApi?.clientInit(ext.net);
   v111?.clientInit(ext.net); // v1.1.1

@@ -24,6 +24,7 @@ import * as V113 from "../rules/v113.mjs"; // v1.1.3
 import * as V114 from "../rules/v114.mjs"; // v1.1.4
 import { ownerUserOf } from "./prompt.mjs";
 import { charmEndsOnDamage } from "../rules/v1116.mjs";
+import * as V1117 from "../rules/v1117.mjs";
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -168,8 +169,9 @@ export function initV111(ctx) {
     if (src.actor && markMoves.has(src.actor.id) && Date.now() - markMoves.get(src.actor.id) < 15000 && effect.origin) {
       const removed = [];
       for (const t of info.token.parent.tokens) {
-        if (!t.actor || t.actor.id === actor.id) continue;
-        const ids = list(t.actor.effects).filter((e) => e.origin === effect.origin).map((e) => e.id);
+        // v1.1.17 (#2): ni quien la lanza ni su concentración, que sale del mismo objeto (se borraba y la marca nueva moría con ella).
+        if (!t.actor || t.actor.id === actor.id || t.actor.id === src.actor.id) continue;
+        const ids = list(t.actor.effects).filter((e) => e.origin === effect.origin && !effStatuses(e).includes("concentrating")).map((e) => e.id);
         if (ids.length) { await t.actor.deleteEmbeddedDocuments("ActiveEffect", ids, { [MOD]: { v111: true } }).catch(() => {}); removed.push(`${t.name} (${ids.length})`); }
       }
       // v1.1.9 (#10): un registro por movimiento (antes, uno por cada efecto «Maleficio: …» del nuevo objetivo).
@@ -330,6 +332,21 @@ export function initV111(ctx) {
     }
   }
 
+  /**
+   * v1.1.17 (#11, #12): borra efectos y, con ellos, los estados que dnd5e añadió por su cuenta (Paralizado trae Incapacitado en un
+   * efecto aparte, sin origen), si ningún otro efecto los sostiene.
+   */
+  async function dropEffects(actor, effects) {
+    const ids = new Set(effects.map((e) => e.id)), defs = list(globalThis.CONFIG?.statusEffects);
+    const wide = new Set(effects.flatMap(effStatuses));
+    if ([...wide].some((s) => INCAP.includes(s))) wide.add("incapacitated");
+    const standard = (e) => !e.origin && defs.some((d) => d?._id === e.id && wide.has(d.id));
+    const held = new Set(list(actor.effects).filter((e) => !ids.has(e.id) && !standard(e)).flatMap(effStatuses));
+    for (const e of list(actor.effects)) if (!ids.has(e.id) && standard(e) && !held.has(defs.find((d) => d._id === e.id).id) && !effStatuses(e).some((s) => held.has(s))) ids.add(e.id);
+    await actor.deleteEmbeddedDocuments("ActiveEffect", [...ids].filter((id) => actor.effects.get(id)), { [MOD]: { v111: true } }).catch((err) => ctx.addEvent({ type: "error", where: "drop-effects", msg: err.message }));
+    for (const s of wide) if (!held.has(s) && actor.statuses?.has?.(s) && !list(actor.effects).some((e) => effStatuses(e).includes(s))) await actor.toggleStatusEffect?.(s, { active: false }).catch(() => {});
+  }
+
   /** Fin de una concentración: marcas y efectos vinculados (punto 21). */
   async function onConcentrationEnded(actor, concEffect) {
     if (!isExec()) return;
@@ -337,9 +354,12 @@ export function initV111(ctx) {
     if (!t) return;
     await fire(t.parent, { type: "concentrationEnded", sourceId: t.id });
     const removed = [];
+    // v1.1.17 (#11): por el vínculo o, si falta, por el objeto que lo puso.
+    const itemId = concEffect?.flags?.dnd5e?.item?.id ?? V1117.itemRef(concEffect?.origin)?.itemId ?? null;
+    const conc = { uuid: concEffect?.uuid, actorUuid: actor.uuid, itemUuid: itemId ? `${actor.uuid}.Item.${itemId}` : null };
     for (const tok of t.parent.tokens) {
-      const ids = list(tok.actor?.effects).filter((e) => e.flags?.[MOD]?.concOf && (e.flags[MOD].concOf === concEffect?.uuid || e.flags[MOD].concOf === `${actor.uuid}`)).map((e) => e.id);
-      if (ids.length) { await tok.actor.deleteEmbeddedDocuments("ActiveEffect", ids, { [MOD]: { v111: true } }).catch(() => {}); removed.push(`${tok.name} (${ids.length})`); }
+      const gone = list(tok.actor?.effects).filter((e) => V1117.endsWithConcentration({ concentrating: effStatuses(e).includes("concentrating"), concOf: e.flags?.[MOD]?.concOf, applied: !!e.flags?.[MOD]?.applied, origin: e.origin }, conc));
+      if (gone.length) { await dropEffects(tok.actor, gone); removed.push(`${tok.name} (${gone.length})`); }
     }
     for (const [k] of choices) if (k.startsWith(`${actor.id}|`)) choices.delete(k);
     if (removed.length) await ctx.addEvent({ type: "concentration-dependents", actor: actor.name, removed });
@@ -513,7 +533,9 @@ export function initV111(ctx) {
           d20: data.d20 ?? null, formula: data.formula ? String(data.formula).slice(0, 80) : null, execId: data.execId ?? null,
           ...(data.attackMode ? { attackMode: data.attackMode } : {}), ...(data.itemId ? { itemId: data.itemId } : {}), ...(data.critImmune ? { critCancelled: data.critImmune } : {}),
           ...(() => { const w = ctx.advWhy?.(atk, tok, data); return Array.isArray(w) ? { advWhy: w } : {}; })() }); // v1.1.5 (#6)
-        await onAttackResolved({ attacker: atk, target: tok, hit });
+        // v1.1.17 (#14): con el motor propio lo resuelve la tarjeta del ataque (main.mjs). Aquí sería la segunda vez, y gastaba la marca
+        // de Hostigar que ese mismo ataque acababa de poner.
+        if (ctx.combatApi?.()?.useMidi?.()) await onAttackResolved({ attacker: atk, target: tok, hit });
         // v1.1.4 (#5, #6, #25, #27): fin del Escondido, impactos del turno (daños acompañantes), trucos de hoja y maniobras.
         await ctx.onPcAttack?.({ attacker: atk, target: tok, hit, crit: !!data.crit, data }).catch?.((err) => ctx.addEvent({ type: "error", where: "v114-pc-attack", msg: err.message }));
       }
@@ -524,7 +546,7 @@ export function initV111(ctx) {
         if (ctx.isPC(tok)) continue;
         const k = `${atk.id}|${tok.id}`;
         let b = breakdowns.get(k);
-        if (!b) { b = { parts: [], scene: tok.parent, attacker: atk, target: tok, hpBefore: ctx.hpOf(tok).value, execIds: [], tries: 0 }; breakdowns.set(k, b); }
+        if (!b) { b = { parts: [], scene: tok.parent, attacker: atk, target: tok, hpBefore: ctx.pcDamageBefore?.(tok) ?? ctx.hpOf(tok).value, execIds: [], tries: 0 }; breakdowns.set(k, b); }
         if (data.execId) b.execIds.push(data.execId);
         for (const p of (data.parts ?? []).slice(0, 10)) b.parts.push({ source: data.item ?? "?", formula: String(p.formula ?? "").replace(/\[[^\]]*\]/g, "").replace(/\s+/g, "").slice(0, 40), total: Number(p.total) || 0, type: p.type ?? null });
         clearTimeout(b.timer);
@@ -694,7 +716,7 @@ export function initV111(ctx) {
     Hooks.on("createActiveEffect", (effect, options) => { onCreateEffect(effect, options).catch((err) => ctx.addEvent({ type: "error", where: "v111-createEffect", msg: err.message })); });
     Hooks.on("deleteActiveEffect", (effect) => {
       if (!isExec()) return;
-      if (effStatuses(effect).includes("concentrating")) { const a = actorOfEffect(effect); forgetChoices(effect.id); if (a) onConcentrationEnded(a, effect).catch(() => {}); }
+      if (effStatuses(effect).includes("concentrating")) { const a = actorOfEffect(effect); forgetChoices(effect.id); if (a) onConcentrationEnded(a, effect).catch((err) => ctx.addEvent({ type: "error", where: "concentration-end", msg: err.message })); }
       starts.delete(effect.uuid);
     });
     Hooks.on("combatTurnChange", (combat, prior, current) => { onTurnChange(combat, prior, current).catch((err) => ctx.addEvent({ type: "error", where: "v111-turn", msg: err.message })); });
@@ -717,6 +739,6 @@ export function initV111(ctx) {
   function noteMarkMove(actor) { if (actor) markMoves.set(actor.id, Date.now()); }
   // v1.1.2 (punto 18): al terminar una concentración se olvidan sus elecciones y su "mover la marca".
 
-  return { V, clientInit, executorHooks, onPreCreateEffect, removeStatus, marksFor, addMark, onAttackResolved, handlePcRoll, noteMarkMove, concentrationOf, forgetChoices, originOf,
+  return { V, clientInit, executorHooks, onPreCreateEffect, removeStatus, dropEffects, marksFor, addMark, onAttackResolved, handlePcRoll, noteMarkMove, concentrationOf, forgetChoices, originOf,
     charmersOf, immunitiesOf, saveRulesOf, releaseGrapplesBy, onHostileDeath, fire, starts };
 }

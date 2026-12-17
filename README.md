@@ -107,7 +107,8 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   - **cuerpo a cuerpo** si el objetivo está al alcance;
   - **lanzada** si está más lejos y el arma es arrojadiza;
   - **mano torpe** en el ataque extra de arma ligera.
-- **Usar un rasgo, objeto o conjuro tampoco pregunta (1.1.16)** si no hay nada que elegir. Siguen las ventanas para el nivel del espacio,
+- **Usar un rasgo, objeto o conjuro tampoco pregunta (1.1.16)** si no hay nada que elegir. Siguen las ventanas para el nivel del espacio (1.1.17:
+  solo si tienes más de un nivel disponible),
   el tipo de daño, cambiar de concentración, Atacante salvaje, cobertura y ataques de oportunidad.
 - **Sin objetivo marcado o sin munición, el ataque no se hace y no gasta nada (1.1.16).**
 - **Hechizado (1.1.16):** no puedes atacar ni dañar a quien te hechizó. El hechizo acaba al recibir daño si el conjuro lo dice.
@@ -197,7 +198,8 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   Slayer* y las maniobras solo se pueden usar contra un objetivo al que **has impactado este turno** (tira primero el
   ataque). Los de "una vez por turno", una vez. Nunca contra tu propio token ni un aliado.
   **Ataque furtivo (1.1.5):** además, necesitas ventaja en esa tirada, o un aliado a 5 ft del objetivo y no tener
-  desventaja, con un arma Sutil o a distancia. Su daño es del tipo de tu arma.
+  desventaja, con un arma Sutil o a distancia. Su daño es del tipo de tu arma. Va siempre a la criatura que recibió el impacto, aunque
+  hayas marcado otra (1.1.17).
 - **Acción sin tirada (1.1.5):** si usas un ataque y al final no se tira (sin objetivo marcado, ventana cerrada…), a
   los 10 s se te devuelve la acción. Si la tirada llega más tarde, se vuelve a anotar. Cuando la economía no te deja
   hacer algo, siempre sale un aviso.
@@ -245,8 +247,20 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
 - **Reglas 2024 (1.1.10):** *Uncanny Metabolism* se ofrece al tirar la iniciativa (no se puede usar en otro momento);
   *Open Hand Technique* solo tras golpear con *Flurry of Blows* en tu turno; una poción cuenta como acción adicional
   aunque la ficha diga otra cosa.
-- **Iniciativa (1.1.7):** se tira sola para todos (PJ y criaturas). Ventaja solo si estás **escondido** (Sigilo) al
-  empezar el combate; si no, tirada normal. Nunca hay desventaja.
+- **Iniciativa (1.1.7):** se tira sola para todos (PJ y criaturas). Tienes ventaja si estás **escondido** (Sigilo) al
+  empezar el combate o si te la da un rasgo, como *Assassinate* (1.1.17). Un PJ nunca tiene desventaja.
+- **Enemigos sorprendidos (1.1.17):** si empiezas el combate atacando, los enemigos de ese encuentro que no te ven tiran la
+  iniciativa con desventaja.
+- **Asesino (1.1.17):** en la primera ronda, ventaja contra quien aún no ha tenido turno, y el *Ataque furtivo* suma tu nivel de
+  pícaro.
+- **Puntería firme (1.1.17):** solo en tu turno y sin haberte movido. Da ventaja en el siguiente ataque y te deja sin velocidad hasta
+  el final de ese turno.
+- **Preservar vida (1.1.17):** abre una ventana para repartir 5 PG por nivel de clérigo entre los PJ a 30 ft, con los botones
+  −, + y Máx. Cura como mucho hasta la mitad del máximo de cada uno.
+- **Ataques a distancia (1.1.17):** con desventaja si tienes pegado a un enemigo que te ve, o si disparas a alcance largo. Las
+  dotes que lo evitan cuentan.
+- **Empujes (1.1.17):** los conjuros que empujan al fallar la salvación (*Ola atronadora*) mueven al objetivo hasta que choque con un
+  muro u otra criatura.
 - **Ficha limpia al entrar (1.1.7):** al llegar a INICIO se quitan los estados y los efectos temporales que traigas de
   fuera (veneno, cansancio, conjuros…). Lo quitado no vuelve al salir.
 - **Concentración:** la salvación la pide siempre el módulo, una por golpe (1.1.15).
@@ -261,6 +275,7 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
 - **Versión (1.1.6):** si tu navegador tiene otra versión del módulo que el servidor, no podrás crear ni unirte a una
   partida hasta recargar la página (Ctrl+F5).
 - Tu turno tiene un límite (por defecto 180 s, con aviso a los 120 s). Si se agota, pasa al siguiente.
+  Si te desconectas en tu turno, pasa a los 30 s, salvo que vuelvas antes (1.1.17).
 - Algunos encuentros tienen un **jefe**, que se anuncia al empezar. Derrotarlo no completa la mazmorra.
 
 ### Jefes y loot de las plantillas (GM)
@@ -369,7 +384,7 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
   - *salvaciones de los PJ en el navegador del jugador* y su plazo (30 s);
   - *mantener la concentración al volver a usar un conjuro*;
   - *ataques de oportunidad* hostil → PJ y PJ → hostil, con el plazo para decidir (30 s);
-  - *turno de un PJ* (180 s) y *aviso al jugador* (120 s);
+  - *turno de un PJ* (180 s), *turno de un jugador desconectado* (30 s) y *aviso al jugador* (120 s);
   - *regla opcional de flanqueo* (desactivada).
 - **Encuentros (opcionales, 1.1.1):**
   - *factor de presupuesto por tamaño del grupo* (1,1,1,1,1 = sin cambios);

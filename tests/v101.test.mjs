@@ -13,9 +13,10 @@ t("W2 velocidad: el Fantasma (andar 5, volar 40, flotar) y el Espectro (0 / 50) 
   assert.deepEqual(P.bestSpeed({ walk: 5, fly: 40, hover: true }), { ft: 40, action: "fly", hover: true });
   assert.equal(P.bestSpeed({ walk: 0, fly: 50 }).ft, 50);
 });
-t("W3 velocidad: andar si es la mayor; trepar o nadar si es la única; sin datos, 30", () => {
+t("W3 velocidad: andar si es la mayor; nunca trepar ni nadar (v1.1.17); sin datos, 30", () => {
   assert.deepEqual(P.bestSpeed({ walk: 30, climb: 30 }), { ft: 30, action: "walk", hover: false });
-  assert.equal(P.bestSpeed({ walk: 10, climb: 30 }).action, "climb");
+  assert.deepEqual(P.bestSpeed({ walk: 30, swim: 40, climb: 40 }), { ft: 30, action: "walk", hover: false });
+  assert.equal(P.bestSpeed({ walk: 0, swim: 40 }).ft, 0);
   assert.equal(P.bestSpeed({}).ft, 30);
 });
 t("W4 velocidad: agarrado o apresado = 0", () => {

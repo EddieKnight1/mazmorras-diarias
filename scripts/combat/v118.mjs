@@ -231,5 +231,8 @@ export function initV118(ctx) {
     return { clocks: Object.fromEntries([...clocks].map(([k, v]) => [game.scenes?.get(k)?.name ?? k, v])), marks: [...overrides.values()], cloakOff: [...cloakOff.keys()] };
   }
 
-  return { executorHooks, displacementMods, clockOf, advance, sweep, report };
+  /** v1.1.17 (#6): segundo de la instancia en que empezó un efecto, o null. */
+  const effectStart = (effect) => starts.get(effect?.uuid) ?? null;
+
+  return { executorHooks, effectStart, displacementMods, clockOf, advance, sweep, report };
 }

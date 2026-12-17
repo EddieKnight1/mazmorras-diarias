@@ -363,7 +363,7 @@ export function untiePlan(combatants, rnd = Math.random) {
 /* ======================= v1.0.1 ======================= */
 
 /**
- * Velocidad de movimiento de la IA: la mayor entre andar, volar, trepar y nadar (en ese orden de preferencia si empatan).
+ * Velocidad de movimiento de la IA: la mayor entre andar y volar (si empatan, andar).
  * Antes solo se leía `walk`, y el Manto oscuro o la Avispa gigante (andar 10 ft, volar 30–50 ft) avanzaban 10 ft.
  * Agarrado o apresado = 0. `action` es la acción de movimiento de Foundry v14 que corresponde ("walk", "fly"…). Pura.
  */
@@ -373,8 +373,9 @@ export function bestSpeed(movement = {}, statuses = new Set()) {
   const n = (k) => { const v = Number(movement?.[k]); return Number.isFinite(v) && v > 0 ? v : 0; };
   const walkRaw = Number(movement?.walk);
   const walk = Number.isFinite(walkRaw) ? Math.max(0, walkRaw) : (n("fly") || n("climb") || n("swim") ? 0 : 30);
+  // v1.1.17 (#20): nadar y trepar no sirven en suelo firme (los sahuagin corrían 40 ft en vez de 30). Solo volar.
   let best = { ft: walk, action: "walk" };
-  for (const [k, action] of [["fly", "fly"], ["climb", "climb"], ["swim", "swim"]]) if (n(k) > best.ft) best = { ft: n(k), action };
+  if (n("fly") > best.ft) best = { ft: n("fly"), action: "fly" };
   return { ...best, hover: !!movement?.hover };
 }
 

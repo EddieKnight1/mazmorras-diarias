@@ -35,6 +35,8 @@ import * as V118 from "../rules/v118.mjs"; // v1.1.8 (#12, #13, #16)
 import * as V119 from "../rules/v119.mjs"; // v1.1.9
 import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#6, #14)
 import * as Refunds from "./refunds.mjs"; // v1.1.9 (#1)
+import * as V1117 from "../rules/v1117.mjs";
+import { classLevel, hasAssassinate } from "./v1117.mjs";
 import { isSpiritGuardians } from "./v117.mjs"; // v1.1.7 (#22)
 import { ownerUserOf } from "./prompt.mjs";
 
@@ -259,6 +261,28 @@ export function initV114(ctx) {
       const blade = item?.type === "spell" && kind !== "attack" ? V114.bladeCantripOf({ identifier: item.system?.identifier ?? "", text: textOf(item), level: charLevel(actor) }) : null;
       if (blade) return bladeStart(activity, item, actor, tok, targets, blade);
 
+      // v1.1.17 (#19): el Ataque furtivo y los demás daños «del ataque que impactó» van a quien recibió el impacto, esté marcado o no.
+      if (kind === "damage" && S("riderDamageNeedsHit", true) && !activity.target?.template?.type) {
+        const rule = V114.riderDamageRule({ identifier: item?.system?.identifier ?? "", name: item?.name ?? "", originalName: originalName(item), text: textOf(item), itemType: item?.type ?? "" });
+        const tk = turnKeyOf(tok), marked = targets.map((t) => t.id);
+        const hits = !rule ? [] : [...lastHits].filter(([k]) => k.startsWith(`${actor.id}|`)).map(([k, last]) => {
+          const t = scene.tokens.get(k.slice(actor.id.length + 1));
+          const dec = t && ctx.isAlive(t) && !ctx.isPC(t) ? V114.riderDamageDecision(rule, { last, turnKey: tk, usedThisTurn: riderUsed.has(`${tk}|${actor.id}|${rule.id ?? item.id}`), markActive: rule.needsMark ? markActiveOn(actor, t, item) : true }) : null;
+          const ok = dec?.action === "apply" && (rule.id !== "sneak-attack" || V115.sneakAttackDecision({ advMode: last.advMode ?? null, allyNear: !!last.allyNear, weaponOk: last.weaponOk !== false }).ok);
+          return { id: t?.id ?? null, name: t?.name ?? null, at: last.at, ok };
+        });
+        const to = V1117.riderTarget(hits, marked);
+        if (to && !marked.includes(to)) {
+          const name = hits.find((h) => h.id === to).name;
+          if (targetOnly(to)) {
+            ui.notifications.info(`${item.name}: se aplica a ${name}, que es quien recibió el impacto.`);
+            note("rider-retarget", { pc: actor.name, item: item.name, from: targets.map((t) => t.name), to: name });
+            relaunch(activity);
+            return false;
+          }
+        }
+      }
+
       // 6 y 29: daños sueltos que acompañan a un impacto.
       if (kind === "damage" && targets.length && S("riderDamageNeedsHit", true)) {
         const rule = V114.riderDamageRule({ identifier: item?.system?.identifier ?? "", name: item?.name ?? "", originalName: originalName(item), text: textOf(item), itemType: item?.type ?? "" });
@@ -302,7 +326,8 @@ export function initV114(ctx) {
    * `game.user.updateTokenTargets` no cambió nada (en un try sin registro) y la poción curó a la serpiente.
    * @returns {boolean} true si el único objetivo del usuario es ese token
    */
-  function targetOnlySelf(tok) {
+  const targetOnlySelf = (tok) => targetOnly(tok.id, tok);
+  function targetOnly(id, tok = { id }) {
     const ids = () => [...(game.user?.targets ?? [])].map((t) => t.id ?? t.document?.id);
     const tries = [
       () => canvas?.tokens?.setTargets?.([tok.id], { mode: "replace" }),
@@ -574,13 +599,15 @@ export function initV114(ctx) {
         && ch.paths.every((p) => Number(detail.after?.[p]) < Number(detail.before?.[p]));
       if (slotDown && !ch.graceDone) {
         const spentAt = Date.now();
+        // v1.1.17 (#17): con una actividad en marcha, el espacio se gasta antes de colocar el área; la nota llega al soltarla.
+        const graceMs = viaActivity(actor) ? 60000 : 5000;
         const castBefore = recentCast.get(actor.id) ?? null;
         if (V117.slotChangeVerdict({ spentAt, castAt: castBefore, direction: "down", now: spentAt }) === "auto") return;
         setTimeout(() => {
           const castAt = recentCast.get(actor.id) ?? null;
-          if (V117.slotChangeVerdict({ spentAt, castAt, direction: "down", now: Date.now() }) === "auto") return;
+          if (V117.slotChangeVerdict({ spentAt, castAt, graceMs, direction: "down", now: Date.now() }) === "auto") return;
           integritySend(actor, { ...ch, graceDone: true }, detail);
-        }, 5200);
+        }, graceMs + 200);
         return;
       }
       const lc = recentCast.get(actor.id);
@@ -836,6 +863,13 @@ export function initV114(ctx) {
         if (!actor?.isOwner || actor.type !== "character" || !inDungeon(canvas?.scene)) return;
         const rule = V114.riderDamageRule({ identifier: item?.system?.identifier ?? "", name: item?.name ?? "", originalName: originalName(item), text: textOf(item), itemType: item?.type ?? "" });
         if (rule?.damageType !== "weapon") return;
+        // v1.1.17 (#10): Assassinate: en la primera ronda, el furtivo suma el nivel de pícaro (no se dobla con un crítico).
+        const combat = rule.id === "sneak-attack" && hasAssassinate(actor) ? ctx.combatOfToken(tokenOfActor(actor)) : null;
+        const extra = V1117.assassinDamage({ has: !!combat?.started, round: combat?.round, rogueLevel: classLevel(actor, "rogue") });
+        if (extra && config.rolls?.[0] && !config.rolls[0].options?.dgAssassin) {
+          config.rolls[0].parts = [...(config.rolls[0].parts ?? []), String(extra)];
+          config.rolls[0].options = { ...(config.rolls[0].options ?? {}), dgAssassin: true };
+        }
         const t = [...(game.user?.targets ?? [])][0]?.document;
         const type = t ? lastHits.get(`${actor.id}|${t.id}`)?.damageType : null;
         if (!type) return;

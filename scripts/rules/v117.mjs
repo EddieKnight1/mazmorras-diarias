@@ -462,31 +462,6 @@ export function slotChangeVerdict({ spentAt, castAt = null, graceMs = 5000, dire
   return "alert";
 }
 
-/* ======================= 6: iniciativa ======================= */
-
-/**
- * Modo de la iniciativa. Decisión del usuario (08/12 18:57): automática para PJ y criaturas; ventaja **solo** si está
- * escondido por Sigilo al empezar el combate; si no, normal; **nunca** desventaja (ni por sorpresa ni por estados).
- * @param {{ hidden: boolean }} o
- * @returns {{ mode: "ventaja"|"normal", why: string, formula: string }}
- *   `formula`: el d20 de la tirada ("2d20kh" o "1d20").
- */
-export function initiativeMode({ hidden = false } = {}) {
-  return hidden ? { mode: "ventaja", why: "escondido (Sigilo)", formula: "2d20kh" } : { mode: "normal", why: "regla de la mazmorra", formula: "1d20" };
-}
-
-/**
- * Fórmula de iniciativa con el d20 sustituido. Quita cualquier ventaja o desventaja que traiga la fórmula de dnd5e.
- * @param {string} formula p. ej. "1d20 + 3 + 2" o "2d20kl + 3"
- * @param {{ hidden: boolean }} o
- * @returns {string}
- */
-export function initiativeFormula(formula, { hidden = false } = {}) {
-  const d20 = initiativeMode({ hidden }).formula;
-  const s = String(formula || "1d20");
-  return /\d*d20(?:k[hl]\d*|d[hl]?\d*|min\d+|max\d+)?/i.test(s) ? s.replace(/\d*d20(?:k[hl]\d*|d[hl]?\d*)?/i, d20) : `${d20} + ${s}`;
-}
-
 /* ======================= 15: munición ======================= */
 
 /**
