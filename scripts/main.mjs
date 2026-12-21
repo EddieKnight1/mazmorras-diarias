@@ -118,6 +118,8 @@ import * as V1117 from "./rules/v1117.mjs"; // v1.1.17
 import { initV1117, hasAssassinate, describe as describeItem } from "./combat/v1117.mjs"; // v1.1.17
 import { damageTaken } from "./rules/v1118.mjs"; // v1.1.18
 import { initV1118 } from "./combat/v1118.mjs"; // v1.1.18
+import * as V1119 from "./rules/v1119.mjs"; // v1.1.19
+import { initV1119 } from "./combat/v1119.mjs"; // v1.1.19
 import { installEngine, silenceConcentration, setOwner } from "./combat/engine.mjs"; // v1.1.15: motor propio
 import { initPcUse } from "./combat/pc-use.mjs"; // v1.1.15
 import { initV117 } from "./combat/v117.mjs"; // v1.1.7 (#22)
@@ -140,7 +142,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.18";
+const VERSION = "1.1.19";
 
 const state = {
   startedAt: Date.now(),
@@ -3175,12 +3177,14 @@ function checkStalledNpcTurns(via, { now = Date.now() } = {}) {
       const k = turnKey(c);
       let ts = state.turnSince.get(c.id);
       if (!ts || ts.key !== k) { ts = { key: k, at: now, fixAt: null }; state.turnSince.set(c.id, ts); }
+      // v1.1.19 (#7): jugado el turno, el plazo cuenta desde que acabó. Con pausas y ventanas, un turno normal ya pasa de 20 s.
+      if (state.aiDone.has(k)) ts.doneAt ??= now;
       const v = V1110.stalledTurn({ isNpc: !cbt.hasPlayerOwner, aiDone: state.aiDone.has(k), aiBusy: state.aiBusy.get(c.id) === k,
-        sinceMs: now - ts.at, sinceFixMs: ts.fixAt == null ? null : now - ts.fixAt });
+        sinceMs: now - (ts.doneAt ?? ts.at), sinceFixMs: ts.fixAt == null ? null : now - ts.fixAt });
       if (!v.stalled) continue;
       ts.fixAt = now;
       out.push({ combat: c.id, npc: cbt.name, action: v.action });
-      addEvent({ type: "combat-stall-fixed", combat: c.id, scene: sceneOfCombat(c)?.name ?? null, now: cbt.name, round: c.round, stalledSec: Math.round((now - ts.at) / 1000), action: v.action, why: v.why, via });
+      addEvent({ type: "combat-stall-fixed", combat: c.id, scene: sceneOfCombat(c)?.name ?? null, now: cbt.name, round: c.round, stalledSec: Math.round((now - (ts.doneAt ?? ts.at)) / 1000), action: v.action, why: v.why, via });
       if (v.action === "pasar") { state.aiDone.add(k); passTurnIf(c, k, "atascado"); }
       else driveTurn(c, "vigilante");
     } catch (err) { addEvent({ type: "error", where: "stall-check", msg: err.message }); }
@@ -4592,7 +4596,7 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   // v1.1.3 (backlog 1.1.3 #4): crítico contra un portador de armadura adamantina → impacto normal.
   const critImm = V113.applyCritImmunity({ crit: !!roll.isCritical, autoCrit: hit && !roll.isCritical && cond.autoCrit }, hit ? v113?.critImmunityOf(tActor) : null);
   const autoCrit = critImm.autoCrit;
-  const crit = critImm.crit || autoCrit;
+  let crit = critImm.crit || autoCrit; // v1.1.19 (#19): Púas plateadas puede quitarlo
   if (isInvisible(token)) await endInvisibility(token, "ataca");
   state.counters.aiAttacks += 1;
   if (hit) state.counters.aiHits += 1;
@@ -4616,6 +4620,11 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
       await planB?.done();
       await say(scene, `<p>${token.name} ataca a <b>${targetToken.name}</b> con ${pick.name}${dis} (${rh.total} vs CA ${rh.ac}): <b>falla</b> (reacción).</p>`);
       return "falla";
+    }
+    // v1.1.19 (#19, log del 18/12 21:21:31): Púas plateadas cambia el d20; si ya no es un 20, el daño no es crítico.
+    if (rh?.used?.includes?.("silvery-barbs") && crit) {
+      const still = V1119.critAfterReroll({ hit: rh.hit, natural: rh.natural, critRange: Number(activity?.attack?.critical?.threshold) || 20, autoCrit: !!autoCrit });
+      if (!still) { crit = false; await addEvent({ type: "crit-cancelled", npc: token.name, target: targetToken.name, why: `Púas plateadas: d20 ${rh.natural}` }); await say(scene, `<p><i>El d20 de ${token.name} pasa a ${rh.natural}: ya no es crítico.</i></p>`); }
     }
   }
   // v1.1.2 (punto 26): Desviar ataques al impactar, antes de tirar el daño (plan B; con Midi lo hacen sus hooks).
@@ -4641,7 +4650,7 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   if (game.settings.get(MOD, "applyNpcDamageToPcs") && damages.length) {
     // v1.1.4 (#18): la salvación de concentración de los PJ la pide el módulo (una sola fuente).
     if (isPC(targetToken)) v114?.holdConcentration(tActor); // v1.1.15: la pide afterNpcHit
-    try { await tActor.applyDamage(damages, { noConcentrationCheck: true }); }
+    try { await tActor.applyDamage(damages, { noConcentrationCheck: true, [MOD]: { attack: true } }); } // v1.1.19 (#10): es un ataque
     catch (err) { v114?.releaseConcentration(tActor); throw err; }
     applied = true;
   }
@@ -4650,8 +4659,10 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   const slain = applied && isPC(targetToken) && Number(before) > 0 && Number(after) <= 0 && CR.killsAtZero(CR.originalText(activity.item));
   if (slain) await markPcDead(tActor, `${token.name}: ${pick.name}`).catch((err) => addEvent({ type: "error", where: "kills-at-zero", msg: err.message }));
   else if (applied && isPC(targetToken)) await onPcDamaged(tActor, before, after, raw, crit).catch((err) => addEvent({ type: "error", where: "onPcDamaged", msg: err.message }));
+  const ham = applied ? v1119?.heavyArmorLast(tActor) : null; // v1.1.19 (#10)
   await addEvent({ type: "ai-damage", npc: token.name, target: targetToken.name, raw, types: damages.map((d) => d.type), formulas: (dmg ?? []).map((r) => `${r.formula} = ${r.total}`), applied, hpBefore: before, hpAfter: after, crit, autoCrit,
-    ...(dmods?.mods?.length ? { mods: dmods.mods } : {}) });
+    ...(dmods?.mods?.length ? { mods: dmods.mods } : {}), ...(ham ? { heavyArmor: { reduced: ham.reduced, why: ham.why } } : {}) });
+  if (ham?.reduced) await say(scene, `<p><i>${esc(targetToken.name)}: Maestro en armaduras pesadas reduce el daño en ${ham.reduced}.</i></p>`);
   if (applied) await v114?.afterNpcHit({ scene, attacker: token, target: targetToken, activity, before, after, raw, lost, melee: pick.mode === "melee", via: "planB" }).catch((err) => addEvent({ type: "error", where: "v114-after-hit", msg: err.message }));
   // v1.1.7 (backlog 1.1.7 #24): sin Midi nadie ofrece la reacción al recibir daño (Hellish Rebuke): la ofrece el módulo.
   if (applied && isPC(targetToken) && (Number(after) || 0) > 0 && before !== null && after !== null && lost > 0) {
@@ -6353,6 +6364,7 @@ async function onPcRollMessage(msg) {
     const scn = game.scenes.get(sp.scene);
     const aTok = scn?.tokens.get(sp.token) ?? null;
     const resolved = []; // v0.7.0: [{ token, hit }] para las maestrías
+    const hitAt = Date.now();
     const actDoc = await fromUuid(d.activity?.uuid ?? "").catch(() => null);
     const meleeAtk = (actDoc?.attack?.type?.value ?? "melee") === "melee";
     for (const t of targets) {
@@ -6362,6 +6374,8 @@ async function onPcRollMessage(msg) {
       const tDoc = await fromUuid(t.uuid).catch(() => null);
       const tAct = tDoc instanceof Actor ? tDoc : tDoc?.actor ?? null;
       const tTok = (tDoc instanceof Actor ? null : scn?.tokens.get(tDoc?.id)) ?? tAct?.token ?? scn?.tokens.find((x) => x.actor?.id === tAct?.id) ?? null;
+      // v1.1.19 (H): marcas (Marca del cazador, Maleficio) que ya llevaba el objetivo al atacarle. Una puesta después no cuenta.
+      const marks = hit && aTok && tTok && !isPC(tTok) ? v1119?.marksOn(actor, tTok) ?? [] : [];
       // v1.1.15 (T1): Resistencia mágica superior: los ataques de conjuro siempre fallan.
       const immune = hit && !!tAct && !!creature?.spellMisses(tAct, actDoc);
       if (immune) { hit = false; if (tTok) state.parried.set(`${actor.id}|${tTok.id}`, Date.now()); await say(scn, `<p><i>${esc(t.name)} es inmune a los ataques de conjuro: ${esc(actor.name)} falla.</i></p>`).catch(() => {}); }
@@ -6373,10 +6387,13 @@ async function onPcRollMessage(msg) {
       const cm = aTok && tTok ? combinedMods(scn, aTok, tTok) : null;
       if (cm) applyRangedEdge(cm, scn, aTok, tTok, actDoc, msg.system?.mode ?? roll.options?.attackMode ?? null); // v1.1.17
       const autoCrit = hit && !roll.isCritical && !!cm?.autoCrit;
-      state.pcAttacks.set(`${actUuid}|${t.uuid}`, { hit, crit: !!roll.isCritical || autoCrit, autoCrit, at: Date.now(), used: false, total: roll.total, ac });
+      state.pcAttacks.set(`${actUuid}|${t.uuid}`, { hit, crit: !!roll.isCritical || autoCrit, autoCrit, at: Date.now(), used: false, total: roll.total, ac, marks });
       // v0.7.0: último ataque del PJ a ese objetivo (para el daño extra tirado aparte: Hex, Marca del cazador…).
       { const cbx = aTok ? game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === aTok.id)) : null;
-        state.pcLastAttack.set(`${actor.id}|${t.uuid}`, { id: msg.id, hit, crit: !!roll.isCritical || autoCrit, at: Date.now(), actUuid, turnKey: cbx ? turnKey(cbx) : null }); } // v1.1.4 (#6)
+        state.pcLastAttack.set(`${actor.id}|${t.uuid}`, { id: msg.id, hit, crit: !!roll.isCritical || autoCrit, at: Date.now(), actUuid, turnKey: cbx ? turnKey(cbx) : null }); // v1.1.4 (#6)
+        // v1.1.19 (#2): todos los ataques del turno, para los daños extra.
+        const hk = `${actor.id}|${t.uuid}`; state.pcTurnHits ??= new Map();
+        state.pcTurnHits.set(hk, V1119.rememberHit(state.pcTurnHits.get(hk), { id: msg.id, hit, crit: hit && (!!roll.isCritical || autoCrit), at: hitAt, turnKey: cbx ? turnKey(cbx) : null, total: roll.total, ac })); }
       if (tTok) resolved.push({ token: tTok, hit, target: t, crit: !!roll.isCritical || autoCrit });
       const am = roll.options?.advantageMode;
       const advMode = roll.hasAdvantage || am === 1 ? "ventaja" : roll.hasDisadvantage || am === -1 ? "desventaja" : "normal";
@@ -6459,7 +6476,7 @@ async function onPcRollMessage(msg) {
     // v0.7.0: daño sin tirada de ataque propia (Hex, Marca del cazador, Castigo divino tirados aparte, o el daño de
     // Booming Blade al moverse): si hay un ataque reciente del PJ a ese objetivo, va con él (solo si impactó; si fue
     // crítico, se duplican sus dados). Si no, una actividad de solo daño se aplica como daño directo.
-    let extraDice = null, bonusWhy = null;
+    let extraDice = null, bonusWhy = null, riderEntry = null;
     if (mode === "hit" && !atk) {
       const last = state.pcLastAttack.get(`${actor.id}|${t.uuid}`) ?? null;
       // v1.1.4 (#6, #27): daños acompañantes (tabla, nombre o texto): solo con un impacto del mismo turno; una vez por turno
@@ -6478,17 +6495,21 @@ async function onPcRollMessage(msg) {
           // v1.1.4 (#29): Hex y Marca del cazador solo con su concentración viva (por identificador: puede haber dos objetos).
           const concs = actor.effects.filter((e) => e.statuses?.has?.("concentrating")).map((e) => { const m = String(e.origin ?? "").match(/Item\.([^.]+)/); const it = m ? actor.items.get(m[1]) : null; return { identifier: it?.system?.identifier ?? "", originItemId: it?.id ?? null }; });
           const markActive = !rr.needsMark || V114.markConcentrationAlive({ concentrations: concs, identifier: idn, itemId: dItem.id });
-          const dec4 = V114.riderDamageDecision(rr, { last, turnKey: tkNow, usedThisTurn: state.riderUsed.has(uk), markActive });
+          if (rr.needsMark) { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, item: dItem.name, why: "se suma solo en cada impacto", formulas }); continue; } // v1.1.19 (H)
+          const pk = V1119.pickHit(state.pcTurnHits?.get(`${actor.id}|${t.uuid}`) ?? [], { ruleId: rr.id ?? dItem.id, turnKey: tkNow }); // v1.1.19 (#2)
+          const dec4 = rr.oncePerTurn && state.riderUsed.has(uk) ? { action: "ignore", why: "ya usado este turno" } : pk.entry ? { action: "apply" } : { action: pk.code === "none" ? "wait" : "ignore", why: pk.why };
           if (dec4.action !== "apply") {
             await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, item: dItem.name, why: dec4.action === "wait" ? "sin ataque acertado este turno" : dec4.why, formulas });
             await say(tToken?.parent, `<p><i>${esc(actor.name)}: ${esc(dItem.name)} no se aplica (${esc(dec4.action === "wait" ? "sin ataque acertado este turno" : dec4.why)}).</i></p>`);
             continue;
           }
           if (rr.oncePerTurn) state.riderUsed.add(uk);
+          pk.entry.used.add(rr.id ?? dItem.id);
+          riderEntry = pk.entry;
         }
       }
-      const usedKey = `${actUuid}|${last?.id}`;
-      const dec = bonusDamageDecision(last, { activityType: dmgActivity?.type ?? d.activity?.type ?? null, used: state.bonusUsed.has(usedKey) });
+      const usedKey = `${actUuid}|${(riderEntry ?? last)?.id}`;
+      const dec = riderEntry ? { action: "apply", crit: riderEntry.crit, why: `daño extra del ataque ${riderEntry.crit ? "crítico " : ""}que impactó` } : bonusDamageDecision(last, { activityType: dmgActivity?.type ?? d.activity?.type ?? null, used: state.bonusUsed.has(usedKey) });
       if (dec.action === "ignore") { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: t.name, why: dec.why }); continue; }
       bonusWhy = dec.why;
       if (dec.action === "apply") {
@@ -6512,6 +6533,9 @@ async function onPcRollMessage(msg) {
       extra = Math.max(0, xr.total);
       toApply = [...damages, { value: extra, type: damages[0]?.type, properties: damages[0]?.properties ?? new Set() }];
     }
+    // v1.1.19 (H): Marca del cazador y Maleficio, en el mismo golpe. Solo si el ataque impactó con la marca ya puesta.
+    const marked = atk?.hit && atk.marks?.length && dmgActivity?.type === "attack" ? await v1119.rollMarks(actor, atk.marks, atk.crit) : [];
+    if (marked.length) toApply = [...toApply, ...marked.map(({ text, ...x }) => x)];
     await tActor.applyDamage(toApply, { dgCritical: !!atk?.crit || parts.some((r) => r.isCritical || r.options?.isCritical) });
     await creature?.settle(tActor); // v1.1.15 (P1): Fortaleza de no muerto
     const after = tActor.system?.attributes?.hp?.value ?? null;
@@ -6521,7 +6545,24 @@ async function onPcRollMessage(msg) {
       ...(bonusWhy ? { linked: bonusWhy } : {}), ...(extraDice ? { critExtra: `${extraDice} = ${extra}` } : {}),
       ...(atk?.autoCrit && !critRolled ? { warning: "se esperaba crítico automático y el daño no es crítico" } : {}) });
     if (bonusWhy) await say(tToken?.parent, `<p><i>${actor.name}: ${bonusWhy} → ${raw + extra} de daño a ${t.name}${extraDice ? ` (crítico: +${extraDice} = ${extra})` : ""}.</i></p>`);
+    if (marked.length) {
+      await addEvent({ type: "pc-mark-damage", pc: actor.name, target: t.name, marks: marked.map((x) => `${x.text} ${x.type}`), crit: !!atk.crit, hpBefore: before, hpAfter: after });
+      await say(tToken?.parent, `<p><i>${esc(actor.name)} contra ${esc(t.name)}: ${marked.map((x) => `<b>+${x.value}</b> (${esc(x.text)})`).join(", ")}.</i></p>`);
+    }
     if (after !== null && after <= 0) await markDefeated(tToken);
+    else if (atk?.hit && tToken && dmgActivity?.item && V1119.itemPushFeet(describeItem(dmgActivity.item))) {
+      // v1.1.19 (Anillo del carnero, usuario 21/12): si impacta, el objetivo se desplaza 5 ft.
+      const from = tokensOfActor(actor)[0], ft = V1119.itemPushFeet(describeItem(dmgActivity.item)), gridFt = Number(tToken.parent?.grid?.distance) || 5;
+      if (from && isAlive(tToken)) {
+        const r = await pushToken(tToken.parent, from, tToken, Math.max(1, Math.round(ft / gridFt))).catch(() => ({ cells: 0, why: "error" }));
+        await addEvent({ type: "pc-push", pc: actor.name, target: t.name, spell: dmgActivity.item.name, ft, moved: r.cells * gridFt, why: r.why });
+        await say(tToken.parent, `<p><i>${esc(dmgActivity.item.name)} empuja a ${esc(t.name)}: ${r.cells ? `${r.cells * gridFt} ft` : `no se mueve (${esc(r.why)})`}.</i></p>`);
+      }
+    }
+    // v1.1.19 (#8): Látigo de espinas. No se espera la respuesta: la cola de tiradas sigue.
+    else if (atk?.hit && tToken && dmgActivity?.item) v1119.offerPull({ actor, item: dmgActivity.item, target: tToken }).catch((err) => addEvent({ type: "error", where: "pc-pull", msg: err.message }));
+    // v1.1.19 (#9, decisión L): golpe de escudo de Shield Master. Tampoco se espera.
+    if (atk?.hit && tToken && !(after !== null && after <= 0) && dmgActivity?.item?.type === "weapon") v1119.offerShieldBash({ actor, item: dmgActivity.item, target: tToken }).catch((err) => addEvent({ type: "error", where: "pc-shield-bash", msg: err.message }));
     if (tToken) { (state.pcDamageAt ??= new Map()).set(tToken.id, Date.now()); (state.pcDamageHp ??= new Map()).set(tToken.id, { before, after, at: Date.now() }); } // v1.1.16 (#5), v1.1.17 (#17)
     for (const c of game.combats) if (c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken?.id)) await checkCombatEnd(c, "daño-jugador");
   }
@@ -6573,7 +6614,21 @@ const reactionKey = (combatId, tokenId) => `${combatId}|${tokenId}`;
 /** ¿Le queda la reacción a este combatiente en esta ronda? (se recupera al empezar su turno). */
 function reactionFree(combat, tokenId) { return !!combat && !state.reactionUsed?.has(reactionKey(combat.id, tokenId)); }
 function spendReaction(combat, tokenId) { (state.reactionUsed ??= new Set()).add(reactionKey(combat.id, tokenId)); }
-const canReact = (t) => !!t?.actor && isAlive(t) && !INCAP.some((st) => t.actor?.statuses?.has?.(st));
+const canReact = (t) => !!t?.actor && isAlive(t) && !INCAP.some((st) => t.actor?.statuses?.has?.(st)) && !reactionBlockOf(t).noReactions;
+/**
+ * v1.1.19 (#23, Elian Gris 19/12): efectos que quitan los ataques de oportunidad (Shocking Grasp 2024) o todas las reacciones
+ * (2014). Por el efecto (nombre, estados, cambios) y el texto del conjuro que lo puso. → { noOpportunity, noReactions, why }
+ */
+function reactionBlockOf(t) {
+  for (const e of listOf(t?.actor?.effects)) {
+    if (e.disabled) continue;
+    let src = null;
+    try { src = e.origin ? fromUuidSync(String(e.origin).replace(/\.ActiveEffect\..*$/, "")) : null; } catch (err) { src = null; }
+    const b = V1119.reactionBlock({ name: e.name, statuses: [...(e.statuses ?? [])], changes: listOf(e.changes ?? e.system?.changes), sourceText: describeItem(src?.documentName === "Item" ? src : null).text });
+    if (b.noOpportunity || b.noReactions) return { ...b, why: e.name };
+  }
+  return { noOpportunity: false, noReactions: false, why: null };
+}
 
 /** Punto 9: Resistencia legendaria de un hostil (system.resources.legres). */
 async function legendaryResistance(tActor, tToken, act, info = {}) {
@@ -6717,6 +6772,7 @@ async function oaAgainstPc(doc, from, options) {
   for (const c of combat.combatants) {
     const h = scene.tokens.get(c.tokenId);
     if (!h || isPC(h) || h.hidden || c.hidden || !canReact(h) || !reactionFree(combat, h.id)) continue;
+    { const rb = reactionBlockOf(h); if (rb.noOpportunity) { await addEvent({ type: "ai-oa-skip", npc: h.name, target: doc.name, why: `no puede hacer ataques de oportunidad (${rb.why})` }); continue; } } // v1.1.19 (#23)
     const pick = bestMeleePick(h.actor);
     if (!pick) continue;
     const reach = Number(pick.reachFt) || 5;
@@ -6895,9 +6951,16 @@ function ownerOf(actor) {
     ?? game.users.find((u) => !u.isGM && u.active && actor?.testUserPermission?.(u, "OWNER")) ?? null;
 }
 
+/** v1.1.19 (#1): daño a un PJ que no viene de un ataque ni de un conjuro de la IA (veneno añadido, adherirse, área de otro PJ): también se ofrece reaccionar. */
+async function pcDamagedElsewhere(actor, before, after, raw, crit) {
+  await onPcDamaged(actor, before, after, raw, crit);
+  const tok = tokensOfActor(actor).find((t) => inDungeon(t.parent)) ?? null;
+  if (tok && Number(before) > Number(after)) await v1111?.afterDamaged({ scene: tok.parent, attacker: null, target: tok, before, after, via: "otro" }).catch((err) => addEvent({ type: "error", where: "v1111-elsewhere", msg: err.message }));
+}
+
 /** v1.1.15: uso de una actividad de un PJ sin tirada de ataque (combat/pc-use.mjs). */
 const pcUse = initPcUse({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), hpOf: (t) => hpOf(t), npcSave: (a, t, x) => npcSave(a, t, x),
-  onPcDamaged: (...a) => onPcDamaged(...a), tokensOfActor: (a) => tokensOfActor(a), combatApi: () => combatApi, v111: () => v111, sceneOfActor: (a) => dungeonSceneOfActor(a, game.scenes), isDungeon: (sc) => inInstance(sc),
+  onPcDamaged: (...a) => pcDamagedElsewhere(...a), tokensOfActor: (a) => tokensOfActor(a), combatApi: () => combatApi, v111: () => v111, sceneOfActor: (a) => dungeonSceneOfActor(a, game.scenes), isDungeon: (sc) => inInstance(sc),
   inEncounter: (t) => game.combats.some((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t.id)), S: (k, d) => S1(k, d), pushAll: (a, list) => pushAll(a, list) });
 
 async function applySaveDamage(msg, pcActor, act, tActor, tToken, t, damages, raw, formulas, pushes = []) {
@@ -6907,7 +6970,17 @@ async function applySaveDamage(msg, pcActor, act, tActor, tToken, t, damages, ra
   const before = tActor.system?.attributes?.hp?.value ?? null;
   if ((before !== null && before <= 0) || tActor.statuses?.has("dead")) { await addEvent({ type: "pc-damage-ignored", pc: pcActor.name, target: t.name, why: "el objetivo ya está derrotado", formulas }); return; }
   if (raw <= 0) { await addEvent({ type: "pc-damage-ignored", pc: pcActor.name, target: t.name, why: `daño total ${raw} (≤ 0)`, formulas }); return; }
-  const sv = await npcSave(tActor, tToken, act);
+  // v1.1.19: Enjambre reunido. La ficha junta su daño con la salvación de mover al objetivo; la regla no da salvación contra el daño.
+  const swarm = V1119.isGatheredSwarm(describeItem(act.item));
+  if (swarm) {
+    const cbx = game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken?.id)) ?? null, tk = cbx ? turnKey(cbx) : null, uk = `${tk}|${pcActor.id}|gathered-swarm`;
+    state.riderUsed ??= new Set();
+    const pk = V1119.pickHit(state.pcTurnHits?.get(`${pcActor.id}|${t.uuid}`) ?? [], { ruleId: "gathered-swarm", turnKey: tk });
+    const why = state.riderUsed.has(uk) ? "ya usado este turno" : pk.why;
+    if (why) { await addEvent({ type: "pc-damage-ignored", pc: pcActor.name, target: t.name, item: act.item?.name ?? null, why, formulas }); await say(tToken?.parent, `<p><i>${esc(pcActor.name)}: ${esc(act.item?.name)} no se aplica (${esc(why)}).</i></p>`); return; }
+    state.riderUsed.add(uk); pk.entry.used.add("gathered-swarm");
+  }
+  const sv = swarm ? { success: false, auto: "sin salvación", ability: "str", dc: null, total: null } : await npcSave(tActor, tToken, act);
   const onSave = act.damage?.onSave ?? "half";
   const mult = CR.saveMultiplier({ success: sv.success, onSave, ability: sv.ability, evasion: !!creature?.evades(tToken) }); // v1.1.15 (T1): Evasión
   const abil = CONFIG.DND5E?.abilities?.[sv.ability]?.abbreviation ?? sv.ability;
@@ -6931,6 +7004,8 @@ async function applySaveDamage(msg, pcActor, act, tActor, tToken, t, damages, ra
     if (effs.length) await say(tToken?.parent, `<p><i>${t.name}: ${effs.join(", ")}.</i></p>`);
   }
   if (!sv.success && after > 0 && tToken) pushes.push({ act, token: tToken }); // v1.1.17 (#7)
+  // v1.1.19 (#25, Gumersindo 18/12): si salva, decirlo, para que no parezca que el empujón falla.
+  else if (sv.success && after > 0 && tToken && V1117.pushFeet(describeItem(act.item).text)) await say(tToken.parent, `<p><i>${esc(V1119.pushSkippedText(t.name, "save"))}</i></p>`);
   if (after !== null && after <= 0 && tToken) await markDefeated(tToken);
   for (const c of game.combats) if (c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken?.id)) await checkCombatEnd(c, "daño-jugador");
 }
@@ -7195,14 +7270,16 @@ const hasAny = (changes, keys) => keys.some((k) => k in (changes ?? {}));
  * del origen (opciones de la actualización: dnd5e, Midi, restauración del módulo…).
  */
 /** v1.1.18 (#4): de dónde viene una subida de PG: la última tarjeta de un objeto en los 10 s anteriores. */
-function hpSource() {
+function hpSource({ options = null, byExecutor = false } = {}) {
+  if (options?.[MOD]?.source) return options[MOD].source;
   const now = Date.now(), msgs = game.messages?.contents ?? [];
   for (let i = msgs.length - 1; i >= 0 && i > msgs.length - 12; i--) {
-    const m = msgs[i], it = m.flags?.dnd5e?.item;
+    const m = msgs[i], it = V1115.cardData(m).item; // v1.1.19 (#6): en dnd5e 6 el objeto está en `system`
     if (now - (Number(m.timestamp) || 0) > 10000) break;
-    if (it?.uuid) return `${m.speaker?.alias ?? "?"}: ${globalThis.fromUuidSync?.(it.uuid)?.name ?? it.uuid}`;
+    if (it?.uuid) return `${m.speaker?.alias ?? "?"}: ${globalThis.fromUuidSync?.(it.uuid)?.name ?? it.name ?? it.uuid}`;
+    if (/hit.?die/i.test(`${m.type ?? ""} ${m.flags?.dnd5e?.roll?.type ?? ""} ${m.system?.type ?? ""}`)) return `${m.speaker?.alias ?? "?"}: dado de golpe`;
   }
-  return "desconocido";
+  return byExecutor ? "el módulo (sin tarjeta)" : "desconocido";
 }
 
 function pcHpChanged(actor, options, userId) {
@@ -7220,7 +7297,7 @@ function pcHpChanged(actor, options, userId) {
     const tok = scene?.tokens?.find?.((t) => t.actorLink && t.actorId === actor.id);
     addEvent({ type: "pc-hp", actor: actor.name, before: `${prev.value}${prev.temp ? `+${prev.temp}` : ""}`, after: `${now.value}${now.temp ? `+${now.temp}` : ""}`, max: now.max,
       delta: (now.value + now.temp) - (prev.value + prev.temp), user: game.users.get(userId)?.name ?? null, hints,
-      ...(now.value + now.temp > prev.value + prev.temp ? { source: hpSource() } : {}), // v1.1.18 (#4)
+      ...(now.value + now.temp > prev.value + prev.temp ? { source: hpSource({ options, byExecutor: userId === designatedExecutor()?.id }) } : {}), // v1.1.18 (#4)
       combat: game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.actorId === actor.id))?.id ?? null,
       regions: tok ? [...(tok.regions ?? [])].map((r) => r.name).slice(0, 4) : [] });
   } catch (err) { /* diagnóstico: nunca rompe el juego */ }
@@ -7819,15 +7896,16 @@ let v117 = null; // v1.1.7 (#22)
 let v118 = null; // v1.1.8 (#7, #13, #14)
 let v1117 = null; // v1.1.17
 let v1118 = null; // v1.1.18
+let v1119 = null; // v1.1.19
 let v119 = null; // v1.1.9 (#4, #8, #13, #17)
 let v1110 = null; // v1.1.10 (#6, #16, #19)
 let v1111 = null; // v1.1.11 (#4: reacciones)
 
 /** v0.7.0: empuja un token N casillas alejándolo del atacante (maestría Empujar), sin cruzar muros ni criaturas. */
-async function pushToken(scene, fromTok, tok, cells = 2) {
+async function pushToken(scene, fromTok, tok, cells = 2, { pull = false } = {}) {
   const g = gridInfo(scene);
   if (!g.ok) return { cells: 0, why: g.why };
-  const steps = pushSteps(tokenCenter(fromTok, scene), tokenCenter(tok, scene), cells);
+  const steps = pull ? pushSteps(tokenCenter(tok, scene), tokenCenter(fromTok, scene), cells) : pushSteps(tokenCenter(fromTok, scene), tokenCenter(tok, scene), cells); // v1.1.19: acercar
   const occ = occupancy(scene, tok);
   const walls = moveWalls(scene, tok.level ?? null);
   const c0 = cellOf(tok, g);
@@ -7838,9 +7916,9 @@ async function pushToken(scene, fromTok, tok, cells = 2) {
     const cell = { c: c0.c + st.dc, r: c0.r + st.dr };
     const body = [];
     for (let i = 0; i < w; i++) for (let j = 0; j < h; j++) body.push(ckey(cell.c + i, cell.r + j));
-    if (body.some((k) => occ.blockEnd.has(k))) { why = "otra criatura detrás"; break; }
+    if (body.some((k) => occ.blockEnd.has(k))) { why = pull ? "hay otra criatura en medio" : "otra criatura detrás"; break; }
     const next = cellCenter(cell, g);
-    if (wallsBlock(scene, "move", prev, next, null, walls).blocked) { why = "un muro detrás"; break; }
+    if (wallsBlock(scene, "move", prev, next, null, walls).blocked) { why = pull ? "hay un muro en medio" : "un muro detrás"; break; }
     ok += 1;
     prev = next;
   }
@@ -7908,7 +7986,7 @@ const combatCtx = {
   addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html),
   isPC: (t) => isPC(t), hpOf: (t) => hpOf(t), isAlive: (t) => isAlive(t), hasStatus: (t, st) => hasStatus(t, st),
   isDead: (a) => isDeadActor(a), get SAVE_AUTOFAIL() { return SAVE_AUTOFAIL_STR_DEX; },
-  onPcDamaged: (...a) => onPcDamaged(...a), markPcDead: (...a) => markPcDead(...a), markDefeated: (t) => markDefeated(t),
+  onPcDamaged: (...a) => pcDamagedElsewhere(...a), markPcDead: (...a) => markPcDead(...a), markDefeated: (t) => markDefeated(t),
   checkCombatEnd: (c, via) => checkCombatEnd(c, via), turnKey: (c) => turnKey(c), extendAiDeadline: (id, ms) => extendAiDeadline(id, ms),
   unstickCombat: (c, who) => unstickCombat(c, who), // v1.1.7 (#20)
   pushToken: (...a) => pushToken(...a), net: () => ext.net,
@@ -8071,7 +8149,7 @@ if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, a
   passTurnIf, checkStalledNpcTurns, noteTurnChange, getV119: () => v119, getV1110: () => v1110, approachAlly, // v1.1.10
   npcTurnStartRecover, // v1.1.13
   startInstanceEncounters, getWindows: () => windows, combatCtx, // v1.1.16
-  turnKey, getV1117: () => v1117, getV1118: () => v1118, resolveHeldAttacks, runAttacks, npcTurn, checkStealth, getPcUse: () => pcUse, hasActed, onPreRollAttack, startByAttack, playableHere, noteLostSession }; // v1.1.17
+  turnKey, getV1117: () => v1117, getV1118: () => v1118, getV1119: () => v1119, getV1111: () => v1111, hpSource, checkStalledNpcTurns, pushToken, resolveHeldAttacks, runAttacks, npcTurn, checkStealth, getPcUse: () => pcUse, hasActed, onPreRollAttack, startByAttack, playableHere, noteLostSession }; // v1.1.17
 
 /* ======================= Init ======================= */
 
@@ -8246,7 +8324,7 @@ Hooks.once("init", () => {
   v111.executorHooks();
   // v1.1.3 (antes que la 1.1.2: el crítico se anula antes de que Desviar ataques lo lea): críticos anulados (adamantina), criaturas que se adhieren, Sigilo con dnd5e 6.
   v113 = initV113({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), hpOf: (t) => hpOf(t), isAlive: (t) => isAlive(t),
-    isExecutor: () => state.executor, tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), onPcDamaged: (...a) => onPcDamaged(...a), markPcDead: (a, why) => markPcDead?.(a, why) });
+    isExecutor: () => state.executor, tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), onPcDamaged: (...a) => pcDamagedElsewhere(...a), markPcDead: (a, why) => markPcDead?.(a, why) });
   v113.executorHooks();
   // v1.1.2: usos por turno, efectos duplicados, marcas movibles, librarse de estados, Desviar ataques.
   v112 = initV112({ npcSave: (a, t, x) => npcSave(a, t, x), isAlive: (t) => isAlive(t), MOD, // v1.1.17 (#12)
@@ -8308,6 +8386,13 @@ Hooks.once("init", () => {
     tokensOfActor: (a) => tokensOfActor(a), isEscondido: (t) => isEscondido(t), v111: () => v111, stillMyTurn: (c, k) => stillMyTurn(c, k), extendAiDeadline: (id, ms) => extendAiDeadline(id, ms),
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   v1118.executorHooks();
+  // v1.1.19: coste y objetivos de Marca del cazador, daño de las marcas en cada impacto, Enjambre reunido, Látigo de espinas.
+  v1119 = initV1119({ MOD, S: (k, d) => S1(k, d), addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), net: () => ext.net, isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), isExecutor: () => state.executor,
+    tokensOfActor: (a) => tokensOfActor(a), v114: () => v114, prompts: () => combatApi?.prompts ?? null,
+    reactionFree: (t) => { const c = game.combats.find((x) => x.getFlag(MOD, "encounter") && x.combatants.some((y) => y.tokenId === t?.id)); return !!c && reactionFree(c, t.id) && canReact(t); },
+    distFt: (a, b) => tokenDistFt(a.parent, a, b), pushToken: (sc, from, t, n) => pushToken(sc, from, t, n),
+    spendReaction: (t) => { const c = game.combats.find((x) => x.getFlag(MOD, "encounter") && x.combatants.some((y) => y.tokenId === t?.id)); if (c) spendReaction(c, t.id); }, ownerOf: (a) => ownerOf(a), pullToken: (sc, from, t, n) => pushToken(sc, from, t, n, { pull: true }),
+    combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   // v1.1.15 (lote 1): rasgos de criatura que tocan las tiradas y el daño recibido.
   creature = initCreature({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), hpOf: (t) => hpOf(t),
     isExecutor: () => state.executor, tokensOfActor: (a) => tokensOfActor(a), tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), inSun: (sc, t) => inSun(sc, t), inBright: (sc, t) => inBright(sc, t),
@@ -8486,6 +8571,7 @@ Hooks.once("ready", () => {
   windows?.clientInitFirst(); // v1.1.16: antes que la munición y la economía
   v1117?.clientInitFirst(); // v1.1.17
   v1118?.clientInit(ext.net); // v1.1.18
+  v1119?.clientInitFirst(); // v1.1.19
   windows?.executorInit();
   combatApi?.clientInit(ext.net);
   v111?.clientInit(ext.net); // v1.1.1
@@ -8498,6 +8584,7 @@ Hooks.once("ready", () => {
   v1111?.clientInit(); // v1.1.11 (#4)
   v1112?.clientInit(); // v1.1.12 (#8)
   creature?.clientInit(); // v1.1.15 (lote 1)
+  v1119?.clientInit(); // v1.1.19 (#4): tras la economía y antes de decidir si sale la ventana de uso
   windows?.clientInitLast(); // v1.1.16
   trackTokenMoves(); // v1.1.9 (#16)
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).

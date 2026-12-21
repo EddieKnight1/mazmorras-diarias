@@ -21,6 +21,7 @@
 //
 // Lo que NO se restaura (porque ninguna regla lo toca): cantidades de consumibles (pociones, pergaminos), munición,
 // usos o cargas de equipo, armas y objetos mágicos (tipos consumable, weapon, equipment, tool, loot, container).
+// Los usos propios de los conjuros (tipo spell) sí se restauran desde la 1.1.19 (regla «conjurosConUsos»).
 
 export default [
   { id: "efectos", kind: "effects", mode: "removeNew" },
@@ -31,6 +32,9 @@ export default [
   { id: "conjuros", kind: "spellSlots", levels: [1, 2, 3, 4, 5, 6, 7, 8, 9], pact: true },
   // Rasgos de clase, subclase, dotes y especie: en dnd5e 5.x son objetos de tipo "feat".
   { id: "rasgos", kind: "itemUses", itemTypes: ["feat"], periods: ["sr", "lr"], excludeFlag: "flee" },
+  // v1.1.19 (#16, decisión del usuario 21/12): lanzamientos gratuitos guardados en el propio conjuro (dotes, invocaciones,
+  // Hex de Shadowmoor Hexer, Healing Word, Shield de iniciado en la magia). Las cargas de objetos mágicos siguen sin tocarse.
+  { id: "conjurosConUsos", kind: "itemUses", itemTypes: ["spell"], periods: ["sr", "lr"] },
   { id: "dadosDeGolpe", kind: "snapshot", what: "hitDice" },
   { id: "agotamiento", kind: "snapshot", path: "system.attributes.exhaustion" }
 ];

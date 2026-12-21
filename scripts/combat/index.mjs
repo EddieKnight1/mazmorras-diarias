@@ -14,6 +14,7 @@
 
 import * as V1118 from "../rules/v1118.mjs";
 import * as V1113 from "../rules/v1113.mjs"; // v1.1.13
+import * as V1119 from "../rules/v1119.mjs"; // v1.1.19
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
 import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#15)
 import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#5)
@@ -34,6 +35,7 @@ import * as V117 from "../rules/v117.mjs"; // v1.1.7
 import * as V119 from "../rules/v119.mjs"; // v1.1.9
 import * as Refunds from "./refunds.mjs"; // v1.1.9 (#1)
 import { penaltyOfText } from "../rules/creature-rules.mjs"; // v1.1.15
+import { interposeShieldOn } from "./v1119.mjs"; // v1.1.19 (#9)
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -205,7 +207,7 @@ export function initCombat(ctx) {
     return npcAttackMidi({
       MOD, addEvent: ctx.addEvent,
       extendAiDeadline: (ms) => ctx.extendAiDeadline(combat?.id, ms),
-      applyFallback: (damages) => targetToken.actor.applyDamage(damages)
+      applyFallback: (damages) => targetToken.actor.applyDamage(damages, { [MOD]: { attack: true } }) // v1.1.19 (#10)
     }, { token, targetToken, activity: pick.activity, advantage, disadvantage, attackMode });
   }
 
@@ -329,12 +331,15 @@ export function initCombat(ctx) {
     const hasDamage = (act.damage?.parts?.length ?? 0) > 0;
     if (hasDamage) {
       const onSave = act.damage?.onSave ?? "half";
-      const mult = !success ? 1 : onSave === "full" ? 1 : onSave === "none" ? 0 : 0.5;
+      let mult = !success ? 1 : onSave === "full" ? 1 : onSave === "none" ? 0 : 0.5;
       if (mult > 0) {
         const rolls = await act.rollDamage({}, { configure: false }, { create: true });
+        // v1.1.19 (#9): Shield Master (Interpose Shield).
+        const rawPre = (rolls ?? []).reduce((s, r) => s + Math.max(0, Number(r.total) || 0), 0);
+        mult = await interposeShieldOn({ token: tToken, ability, success, onSave, mult, damage: rawPre, what: act.item?.name ?? act.name ?? "efecto" });
         const damages = (rolls ?? []).map((r) => ({ value: Math.max(0, Number(r.total) || 0), type: r.options?.type, properties: new Set(r.options?.properties ?? []) }));
         const before = ctx.hpOf(tToken).value;
-        await tActor.applyDamage(damages, { multiplier: mult });
+        if (mult > 0) await tActor.applyDamage(damages, { multiplier: mult });
         const after = ctx.hpOf(tToken).value;
         const raw = damages.reduce((s, d) => s + d.value, 0);
         if (ctx.isPC(tToken)) await ctx.onPcDamaged(tActor, before, after, Math.round(raw * mult), false).catch(() => {});
@@ -632,7 +637,8 @@ export function initCombat(ctx) {
         "feature-denied": "pc-feature-denied", // v1.1.10 (#6, #16)
         "ammo-auto": "pc-ammo-auto", "target-confirm": "pc-target-confirm", "reaction-denied": "pc-reaction-denied", // v1.1.11 (#4, #14)
         "usage-dialog": "pc-usage-dialog", "charmed-denied": "pc-charmed-denied", // v1.1.16
-        "foreign-dialog": "pc-foreign-dialog", "rider-retarget": "pc-rider-retarget" }; // v1.1.17
+        "foreign-dialog": "pc-foreign-dialog", "rider-retarget": "pc-rider-retarget", // v1.1.17
+        "cast-cost": "pc-cast-cost", "use-no-charges": "pc-use-no-charges", "use-warning": "pc-use-warning", "damage-type": "pc-damage-type" }; // v1.1.19
       // v1.1.6 (#3): una nota desconocida se registra (antes se descartaba sin rastro).
       const type = KINDS[data.kind] ?? "pc-note-unknown";
       const clean = {};
@@ -907,6 +913,8 @@ export function initCombat(ctx) {
       const use = { activation: V1110.economyActivation({ activation: activity.activation?.type, itemType: item?.type, consumableType: item?.system?.type?.value }),
         isWeaponAttack: isWeaponAttack(activity, item) || !!V1111.unarmedOption({ itemIdentifier: identifierOf(item), itemName: `${item?.name ?? ""} ${item?.flags?.babele?.originalName ?? ""}`, activityName: activity?.name, activityIdentifier: activity?.identifier }), // v1.1.11 (#7)
         isLight: isLight(item), identifier: identifierOf(item) };
+      // v1.1.19: el Arma de aliento 2024 sustituye a uno de los ataques de la acción de Atacar, no a la acción entera.
+      if (use.activation === "action" && V1119.replacesAttack({ identifier: identifierOf(item), text: `${item?.flags?.babele?.originalPayload?.description ?? ""} ${item?.system?.description?.value ?? ""}` })) use.isWeaponAttack = true;
       // v1.1.2 (punto 4): concesiones (Ráfaga de golpes: dos golpes por una acción adicional y un punto).
       const classLevels = Object.fromEntries(Object.entries(actor.classes ?? {}).map(([k, c]) => [k, Number(c?.system?.levels) || 0]));
       // v1.1.4 (#23, #30): Hoja sedienta da Ataque extra solo con el arma del pacto (también si la importación añadió un
@@ -1067,7 +1075,8 @@ export function initCombat(ctx) {
       const targets = [...(game.user.targets ?? [])].map((t) => t.document?.actor?.uuid ?? t.actor?.uuid).filter(Boolean);
       if (!actor || targets.length !== 1) return;
       const last = lastAttack.get(`${actor.id}|${targets[0]}`);
-      if (!last || Date.now() - last.at > P.BONUS_WINDOW_MS || !last.crit) return;
+      const rider = ctx.v114?.()?.riderCrit?.(act) ?? null; // v1.1.19 (#2): el crítico del impacto al que va, no el del último ataque
+      if (rider === null ? !last || Date.now() - last.at > P.BONUS_WINDOW_MS || !last.crit : !rider) return;
       config.isCritical = true;
       for (const r of config.rolls ?? []) { r.options ??= {}; r.options.isCritical = true; }
       if (dialog) dialog.options = { ...(dialog.options ?? {}), defaultButton: "critical" };
@@ -1536,7 +1545,7 @@ export function initCombat(ctx) {
   // v1.1.18 (#10): lo que se pregunta al impactar espera a que el ejecutor confirme el impacto (la Parada puede convertirlo en fallo).
   const onConfirmed = new Map(); // uuid de la actividad → función
   const engineClient = initEngineClient({ MOD, own: () => !useMidi(MOD), isWaiting: (id) => savageAsking.get(id) ?? null,
-    onResolved: (uuid, hit) => { const fn = onConfirmed.get(uuid); onConfirmed.delete(uuid); if (hit) fn?.(); }, send: (data) => netRef?.request?.("dg.combat", data, 45000).catch(() => {}) });
+    onResolved: (uuid, hit, msg) => { try { ctx.v114?.()?.onAttackConfirmed?.(msg); } catch (err) { /* solo memoria */ } const fn = onConfirmed.get(uuid); onConfirmed.delete(uuid); if (hit) fn?.(); }, send: (data) => netRef?.request?.("dg.combat", data, 45000).catch(() => {}) });
 
   function clientInit(net) {
     netRef = net; // v1.1.2 (punto 3)
@@ -1713,7 +1722,7 @@ export function initCombat(ctx) {
           if (!hits) return true;
           const feat = savageFeat(actor);
           const ec = economyContext(actor);
-          if (!feat || !ec?.isTurn) return true;
+          if (!feat || !ec) return true; // v1.1.19 (#15): también en un ataque de reacción
           const tgt = [...(wf.hitTargets ?? [])][0];
           await savageOffer(actor, act, ec.turnKey, feat, tgt?.name ?? tgt?.document?.name ?? null);
         } catch (err) { console.warn(`${MOD} | Atacante salvaje (Midi)`, err); }
@@ -1762,7 +1771,9 @@ export function initCombat(ctx) {
         const actor = act?.actor ?? item?.actor;
         if (!actor?.isOwner || actor.type !== "character" || game.user.isGM) return;
         const ec = economyContext(actor);
-        if (!ec?.isTurn) return;
+        // v1.1.19 (#15): Atacante salvaje es «una vez por turno», también en el de otro (reacciones). Los demás rasgos al
+        // impactar siguen siendo solo de su turno (más abajo).
+        if (!ec) return;
         const r = rolls?.[0];
         const tgt = [...(game.user.targets ?? [])][0]?.document;
         const ac = Number(tgt?.actor?.system?.attributes?.ac?.value) || null;
@@ -1775,6 +1786,7 @@ export function initCombat(ctx) {
           const asking = savageOffer(actor, act, ec.turnKey, savage, tgt.name).catch(() => {}).finally(() => { if (savageAsking.get(actor.id) === asking) savageAsking.delete(actor.id); });
           savageAsking.set(actor.id, asking);
         }
+        if (!ec.isTurn) return;
         const feats = list(actor.items).filter((i) => i.type === "feat" && list(i.system?.activities).length && i !== savage
           && ONHIT_RE.test(`${i.flags?.babele?.originalPayload?.description ?? ""} ${i.system?.description?.value ?? ""}`.replace(/<[^>]+>/g, " ")));
         for (const f of feats) {

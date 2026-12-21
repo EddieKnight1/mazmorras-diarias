@@ -2,6 +2,40 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.19] - 2026-12-21
+
+Backlog 1.1.19 (`claude/backlog-1.1.19.md`). Arreglos de las partidas del 17 al 20/12 con la 1.1.18. **Sin probar en Foundry.**
+
+### Changed
+- **Pociones de reacción:** si la ficha la trae como reacción, se bebe como reacción (también al recibir un ataque y desde la ficha fuera
+  de tu turno). Gasta siempre la reacción, también en tu turno.
+- ***Hunter's Mark* y *Hex*:** su daño se suma solo en cada impacto contra la criatura marcada (dados dobles con crítico). La actividad
+  suelta de daño se para con un aviso. *Favored Enemy* paga el conjuro sin espacio mientras le queden usos: no hay que quitarlos a mano.
+- ***Hold Person*** a quien no es humanoide: avisa, pero se lanza.
+- **Tipo de daño de las armas de varios tipos:** el que eliges queda por defecto, con 5 s para cambiarlo. La primera vez: 10 s en una
+  reacción y sin límite en tu turno; si se agota, se usa el tipo base sin recordarlo.
+- ***Breath Weapon* 2024** sustituye a un solo ataque de la acción de Atacar.
+
+### Added
+- ***Shield Master*:** *Interpose Shield* (pregunta antes de gastar la reacción) y golpe de escudo tras un impacto cuerpo a cuerpo en tu
+  turno: empujar 5 ft o derribar, salvación de Fuerza CD 8 + Fuerza + competencia. La actividad de la ficha se para con un aviso.
+- ***Heavy Armor Master*:** solo contra ataques, con armadura pesada y una vez por golpe. El registro guarda la reducción.
+- **Anillo del carnero:** si impacta, empuja 5 ft. Sin cargas no se usa ni gasta la acción.
+- ***Shocking Grasp*:** la criatura afectada no hace ataques de oportunidad.
+- ***Savage Attacker*** también en los ataques de reacción (una vez por turno).
+- ***Thorn Whip*** acerca 10 ft; *Gathered Swarm* abre su ventana de tres opciones tras impactar.
+
+### Fixed
+- **Concentración:** cambiar de conjuro dejaba al PJ sin ninguna.
+- Daño extra (Ataque furtivo, marcas) con «el ataque falló» si el último ataque del turno fallaba.
+- Efectos «hasta el inicio o el final del turno» creados por el ejecutor terminaban en el primer cambio de turno (*Shield*, *Ray of Frost*).
+- Salvaciones repetidas sin estado de dnd5e (Aliento debilitador) nunca se repetían.
+- Estados cortos que quedaban tras el combate o el descanso corto.
+- ***Silvery Barbs*** sobre un crítico: si el dado nuevo no es crítico, ya no lo es.
+- Los conjuros con usos propios se recuperan al salir.
+- **Registro:** al recuperarse de un fallo, ya no se borra lo guardado mientras tanto (se mueve en trozos de 500).
+- Origen de las curaciones, falso «combate atascado», y aviso de empuje cuando el objetivo salva.
+
 ## [1.1.18] - 2026-12-17
 
 Backlog 1.1.18 (`claude/backlog-1.1.18.md`). Arreglos de las partidas del 17/12 con la 1.1.17. **Sin probar en Foundry.**

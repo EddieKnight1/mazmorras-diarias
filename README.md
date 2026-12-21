@@ -252,6 +252,9 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   aunque la ficha diga otra cosa.
 - **Iniciativa (1.1.7):** se tira sola para todos (PJ y criaturas). Tienes ventaja si estás **escondido** (Sigilo) al
   empezar el combate, si lo empiezas atacando (1.1.18) o si te la da un rasgo, como *Assassinate* (1.1.17). Un PJ nunca tiene desventaja.
+- **Novedades 1.1.19:** pociones de reacción como reacción; *Hunter's Mark* y *Hex* suman su daño solas en cada impacto; tipo de daño
+  recordado con 5 s para cambiarlo; *Shield Master* (*Interpose Shield* y golpe de escudo); *Heavy Armor Master* solo contra ataques con
+  armadura pesada; Anillo del carnero empuja 5 ft; sin cargas no se usa nada; *Shocking Grasp* quita los ataques de oportunidad.
 - **Pausas de las criaturas (1.1.18):** 5 s antes del turno de cada una y 2 s entre sus ataques. Se cambian en los ajustes del módulo
   (*Pausa antes del turno de una criatura* y *Pausa entre los ataques de una criatura*); con 0 se quitan.
 - **Concentración (1.1.18):** *War Caster* y los rasgos que dan ventaja cuentan en la salvación.

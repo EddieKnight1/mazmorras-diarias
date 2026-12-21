@@ -191,9 +191,12 @@ export function manualItemVerdict({ doc = "", op = "", qtyBefore = null, qtyAfte
 
 /* ======================= 15: pociones ======================= */
 
-/** Activación para la economía: una poción es una acción adicional (2024), diga lo que diga la ficha. */
+/**
+ * Activación para la economía: una poción es una acción adicional (2024). v1.1.19 (#1, decisión del usuario 18/12): si la ficha dice
+ * reacción (efecto «De reflejo» del módulo de elaborar pociones), gasta la reacción.
+ */
 export function economyActivation({ activation = "", itemType = "", consumableType = "" } = {}) {
-  if (itemType === "consumable" && lc(consumableType) === "potion" && ["action", "bonus", "reaction", ""].includes(lc(activation))) return "bonus";
+  if (itemType === "consumable" && lc(consumableType) === "potion" && ["action", "bonus", ""].includes(lc(activation))) return "bonus";
   return activation;
 }
 

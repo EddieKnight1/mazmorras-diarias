@@ -18,6 +18,7 @@ import * as V117 from "../rules/v117.mjs";
 import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#11)
 import * as V1112 from "../rules/v1112.mjs"; // v1.1.12 (#9)
 import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#3)
+import * as V1119 from "../rules/v1119.mjs"; // v1.1.19 (#21)
 
 const SUMMARY_CAP = 300;
 const SETTING_CAP = 4000;
@@ -158,6 +159,28 @@ export class LogStore {
     this.stats.chunks++;
   }
 
+  /**
+   * v1.1.19 (#21): pasa a archivos los eventos guardados en el ajuste desde el último `log-fallback` y los quita del ajuste
+   * solo si se han escrito todos. Si falla, no se borra nada y se reintenta en el siguiente volcado.
+   * @returns {Promise<number>} eventos movidos
+   */
+  async moveFallbackToFiles() {
+    const { keep, move } = V1119.fallbackSplit(this.d.get("events") ?? []);
+    if (!move.length) { this.settingChecked = true; return 0; }
+    try {
+      for (const part of V1119.chunks(move, 500)) await this.writeChunk(part);
+    } catch (err) {
+      this.recent.push({ t: Date.now(), iso: new Date().toISOString(), type: "log-move-failed", events: move.length, why: String(err?.message ?? err).slice(0, 200) });
+      return 0;
+    }
+    await this.d.set("events", keep);
+    this.settingChecked = true;
+    const e = { t: Date.now(), iso: new Date().toISOString(), type: "log-moved", events: move.length, from: move[0]?.iso ?? null, to: move.at(-1)?.iso ?? null, note: "registro guardado en el ajuste durante la caída, pasado a archivos" };
+    this.recent.push(e);
+    this.pending.push(e);
+    return move.length;
+  }
+
   async appendSetting(batch, cap) {
     const arr = [...(this.d.get("events") ?? []), ...batch];
     if (arr.length > cap) arr.splice(0, arr.length - cap);
@@ -182,6 +205,7 @@ export class LogStore {
           this.fallbackWhy = null;
           this.uploadFails = 0;
           this.recent.push({ t: t0, iso: new Date(t0).toISOString(), type: "log-restored", note: "se vuelve a guardar en archivos" });
+          this.settingChecked = false; // v1.1.19 (#21): lo guardado en el ajuste durante la caída pasa a archivos
         } catch (err) {
           // v1.1.11 (#3, log del 13/12: 3 h en el ajuste sin saber por qué): cada intento fallido se anota.
           const e = { t: Date.now(), iso: new Date().toISOString(), type: "log-restore-failed", why: String(err?.message ?? err).slice(0, 200), status: this.lastFailure?.status ?? null };
@@ -189,6 +213,9 @@ export class LogStore {
           batchExtra.push(e);
         }
       }
+      // v1.1.19 (#21, log del 19/12): al volver a los archivos (o al arrancar con archivos), lo que se guardó en el ajuste
+      // durante una caída se escribe primero en archivos. Antes, el resumen de 300 avisos lo recortaba y se perdía.
+      if (mode === "files" && !this.settingChecked) await this.moveFallbackToFiles();
       const batch = [...this.pending.splice(0), ...batchExtra];
       try {
         if (mode === "files") {

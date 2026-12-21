@@ -36,6 +36,7 @@ import * as V119 from "../rules/v119.mjs"; // v1.1.9
 import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#6, #14)
 import * as Refunds from "./refunds.mjs"; // v1.1.9 (#1)
 import * as V1117 from "../rules/v1117.mjs";
+import * as V1119 from "../rules/v1119.mjs"; // v1.1.19 (#2)
 import { classLevel, hasAssassinate } from "./v1117.mjs";
 import { isSpiritGuardians } from "./v117.mjs"; // v1.1.7 (#22)
 import { ownerUserOf } from "./prompt.mjs";
@@ -95,7 +96,9 @@ export function initV114(ctx) {
    * ================================================================================================================= */
 
   const bypass = new Set(); // activity.uuid relanzadas por este módulo
-  const lastHits = new Map(); // `${actorId}|${targetTokenId}` → { hit, crit, turnKey, at, damageType }
+  // v1.1.19 (#2): TODOS los ataques del turno, no solo el último: acertar y después fallar perdía el daño extra.
+  const turnHits = new Map(); // `${actorId}|${targetTokenId}` → [{ id, hit, crit, turnKey, at, damageType, activityUuid, total, used… }]
+  const pendingRider = new Map(); // activity.uuid → { entry, rule }: daño extra que se está usando
   const riderUsed = new Set(); // `${turnKey}|${actorId}|${ruleId}`
   const zeroDamage = new Set(); // activity.uuid cuyo daño no se aplica (maniobras con el dado en el siguiente impacto)
   const bladePending = new Map(); // actorId → { blade, cantrip, targetId, turnKey, at, spellMod }
@@ -156,6 +159,46 @@ export function initV114(ctx) {
       if (marked) out.push({ name: t.name, hp: Number(t.actor.system?.attributes?.hp?.value ?? 0), alive: ctx.isAlive(t) });
     }
     return out;
+  }
+
+  /* ---------- v1.1.19 (#2): a qué ataque del turno se suma un daño extra ---------- */
+  const sneakOf = (e) => V115.sneakAttackDecision({ advMode: e.advMode ?? null, allyNear: !!e.allyNear, weaponOk: e.weaponOk !== false });
+  /** Ataque del turno que lo recibe (rules/v1119.mjs, pickHit), o el motivo para no aplicarlo. rule: { id, oncePerTurn, needsMark } */
+  function pickFor(actor, target, rule, item = null) {
+    const tk = turnKeyOf(tokenOfActor(actor)), ruleId = rule.id ?? item?.id;
+    if (rule.needsMark && !markActiveOn(actor, target, item)) return { entry: null, code: "mark", why: "sin marca activa (el conjuro terminó)" };
+    if (rule.oncePerTurn && riderUsed.has(`${tk}|${actor.id}|${ruleId}`)) return { entry: null, code: "used", why: "ya usado este turno" };
+    const pick = V1119.pickHit(turnHits.get(`${actor.id}|${target.id}`) ?? [], { ruleId, turnKey: tk, ok: rule.id === "sneak-attack" ? (e) => sneakOf(e).ok : undefined });
+    return pick.code === "unfit" ? { ...pick, why: sneakOf(pick.best).why } : pick;
+  }
+  function spendRider(actor, entry, rule) {
+    entry.used.add(rule.id);
+    if (rule.oncePerTurn) riderUsed.add(`${entry.turnKey}|${actor.id}|${rule.id}`);
+  }
+  /** Ataques del turno contra ese objetivo, para el registro. */
+  const attacksText = (actor, target) => (turnHits.get(`${actor.id}|${target.id}`) ?? []).map((e) => `${e.total ?? "?"} ${e.hit ? (e.crit ? "crítico" : "impacta") : "falla"}${e.used.size ? ` (${[...e.used].join(", ")})` : ""}`);
+  /** ¿Va con un crítico el daño extra que se está usando? null si esa actividad no es un daño extra (combat/index.mjs). */
+  const riderCrit = (activity) => { const p = pendingRider.get(activity?.uuid); return p && Date.now() - p.at < 60000 ? !!p.entry.crit : null; };
+  /** El ejecutor ha resuelto un ataque de este jugador: manda su resultado (Parada, CA real, crítico automático). */
+  function onAttackConfirmed({ activityUuid, hits = [], crit = false } = {}) {
+    const won = new Set(list(hits).flatMap((h) => [h?.uuid, h?.token, h?.actor]).filter(Boolean));
+    for (const es of turnHits.values()) {
+      const e = es.find((x) => x.activityUuid === activityUuid && !x.confirmed);
+      if (!e) continue;
+      e.confirmed = true;
+      e.hit = won.has(e.tokenUuid) || won.has(e.actorUuid);
+      e.crit = e.hit && !!crit;
+    }
+  }
+  /** Conjuros de marca (Marca del cazador, Maleficio) de ese PJ que lleva vivos el objetivo. → [{ item, rule }] */
+  function marksOn(actor, target) {
+    const out = new Map();
+    for (const { item } of concentrationsOf(actor)) {
+      if (!item || out.has(item.id) || !isMarkSpell(item) || !markActiveOn(actor, target, item)) continue;
+      const rule = V114.riderDamageRule({ identifier: item.system?.identifier ?? "", name: item.name ?? "", originalName: originalName(item), itemType: item.type ?? "" });
+      if (rule?.needsMark) out.set(item.id, { item, rule });
+    }
+    return [...out.values()];
   }
 
   function warn(text) { try { ui.notifications.warn(text); } catch (err) { /* nada */ } }
@@ -265,12 +308,11 @@ export function initV114(ctx) {
       // v1.1.17 (#19): el Ataque furtivo y los demás daños «del ataque que impactó» van a quien recibió el impacto, esté marcado o no.
       if (kind === "damage" && S("riderDamageNeedsHit", true) && !activity.target?.template?.type) {
         const rule = V114.riderDamageRule({ identifier: item?.system?.identifier ?? "", name: item?.name ?? "", originalName: originalName(item), text: textOf(item), itemType: item?.type ?? "" });
-        const tk = turnKeyOf(tok), marked = targets.map((t) => t.id);
-        const hits = !rule ? [] : [...lastHits].filter(([k]) => k.startsWith(`${actor.id}|`)).map(([k, last]) => {
+        const marked = targets.map((t) => t.id);
+        const hits = !rule ? [] : [...turnHits].filter(([k, es]) => k.startsWith(`${actor.id}|`) && es.length).map(([k, es]) => {
           const t = scene.tokens.get(k.slice(actor.id.length + 1));
-          const dec = t && ctx.isAlive(t) && !ctx.isPC(t) ? V114.riderDamageDecision(rule, { last, turnKey: tk, usedThisTurn: riderUsed.has(`${tk}|${actor.id}|${rule.id ?? item.id}`), markActive: rule.needsMark ? markActiveOn(actor, t, item) : true }) : null;
-          const ok = dec?.action === "apply" && (rule.id !== "sneak-attack" || V115.sneakAttackDecision({ advMode: last.advMode ?? null, allyNear: !!last.allyNear, weaponOk: last.weaponOk !== false }).ok);
-          return { id: t?.id ?? null, name: t?.name ?? null, at: last.at, ok };
+          const pick = t && ctx.isAlive(t) && !ctx.isPC(t) ? pickFor(actor, t, rule, item) : null;
+          return { id: t?.id ?? null, name: t?.name ?? null, at: pick?.entry?.at ?? es.at(-1).at, ok: !!pick?.entry };
         });
         const to = V1117.riderTarget(hits, marked);
         if (to && !marked.includes(to)) {
@@ -278,6 +320,9 @@ export function initV114(ctx) {
           if (targetOnly(to)) {
             ui.notifications.info(`${item.name}: se aplica a ${name}, que es quien recibió el impacto.`);
             note("rider-retarget", { pc: actor.name, item: item.name, from: targets.map((t) => t.name), to: name });
+            // El relanzamiento no vuelve a pasar por aquí: se apunta ya a qué impacto va (v1.1.19).
+            const p = pickFor(actor, scene.tokens.get(to), rule, item);
+            if (p.entry) pendingRider.set(activity.uuid, { actorId: actor.id, entry: p.entry, rule: { ...rule, id: rule.id ?? item.id }, turnKey: turnKeyOf(tok), at: Date.now() });
             relaunch(activity);
             return false;
           }
@@ -288,29 +333,19 @@ export function initV114(ctx) {
       if (kind === "damage" && targets.length && S("riderDamageNeedsHit", true)) {
         const rule = V114.riderDamageRule({ identifier: item?.system?.identifier ?? "", name: item?.name ?? "", originalName: originalName(item), text: textOf(item), itemType: item?.type ?? "" });
         if (rule) {
-          const tk = turnKeyOf(tok);
           for (const t of targets) {
-            const last = lastHits.get(`${actor.id}|${t.id}`) ?? null;
-            const dec = V114.riderDamageDecision(rule, { last, turnKey: tk, usedThisTurn: riderUsed.has(`${tk}|${actor.id}|${rule.id ?? item.id}`),
-              markActive: rule.needsMark ? markActiveOn(actor, t, item) : true, selfOrAlly: t.id === tok.id || ctx.isPC(t) });
-            if (dec.action === "ignore" || dec.action === "wait") {
-              const why = dec.action === "wait" ? "tira primero el ataque: se aplica si impacta en este turno" : dec.why;
+            const pick = t.id === tok.id || ctx.isPC(t) ? { entry: null, why: "objetivo propio o aliado" } : pickFor(actor, t, rule, item);
+            // v1.1.5 (#4): Ataque furtivo: ventaja, o aliado a 5 ft del objetivo sin desventaja; arma Sutil o a distancia.
+            const seen = pick.entry ?? pick.best;
+            if (rule.id === "sneak-attack" && seen) note("sneak-check", { pc: actor.name, item: item.name, target: t.name, ok: !!pick.entry, why: pick.entry ? sneakOf(pick.entry).why ?? null : pick.why, advMode: seen.advMode ?? null, allyNear: !!seen.allyNear, weaponOk: seen.weaponOk !== false }); // v1.1.6 (#7)
+            if (!pick.entry) {
+              const why = pick.code === "none" ? "tira primero el ataque: se aplica si impacta en este turno" : pick.why;
               warn(`${item.name}: ${why}.`);
-              note("damage-ignored", { pc: actor.name, item: item.name, target: t.name, why, client: true });
+              note("damage-ignored", { pc: actor.name, item: item.name, target: t.name, why: pick.code === "unfit" ? `furtivo sin requisitos: ${pick.why}` : why, attacks: attacksText(actor, t), client: true });
               return false;
             }
-            // v1.1.5 (#4): Ataque furtivo: ventaja, o aliado a 5 ft del objetivo sin desventaja; arma Sutil o a distancia.
-            if (rule.id === "sneak-attack" && last) {
-              const sd = V115.sneakAttackDecision({ advMode: last.advMode ?? null, allyNear: !!last.allyNear, weaponOk: last.weaponOk !== false });
-              note("sneak-check", { pc: actor.name, item: item.name, target: t.name, ok: !!sd.ok, why: sd.why ?? null, advMode: last.advMode ?? null, allyNear: !!last.allyNear, weaponOk: last.weaponOk !== false }); // v1.1.6 (#7)
-              if (!sd.ok) {
-                warn(`${item.name}: no se cumplen sus requisitos (${sd.why}).`);
-                note("damage-ignored", { pc: actor.name, item: item.name, target: t.name, why: `furtivo sin requisitos: ${sd.why}`, advMode: last.advMode ?? null, allyNear: !!last.allyNear, client: true });
-                return false;
-              }
-            }
+            pendingRider.set(activity.uuid, { actorId: actor.id, entry: pick.entry, rule: { ...rule, id: rule.id ?? item.id }, turnKey: turnKeyOf(tok), at: Date.now() });
           }
-          if (rule.oncePerTurn) riderUsed.add(`${tk}|${actor.id}|${rule.id ?? item.id}`);
         } else if (targets.some((t) => t.id === tok.id || ctx.isPC(t)) && !activity.target?.template?.type) {
           warn("Has marcado tu propio token o el de un aliado: el daño no se aplica.");
           note("damage-ignored", { pc: actor.name, item: item?.name ?? null, target: targets.map((t) => t.name).join(", "), why: "objetivo propio o aliado", client: true });
@@ -383,9 +418,9 @@ export function initV114(ctx) {
     const t = targets.find((x) => !ctx.isPC(x)) ?? null;
     if (man.trigger === "onHit") {
       if (!t) { warn(`${item.name}: marca al objetivo al que has impactado.`); return false; }
-      const last = lastHits.get(`${actor.id}|${t.id}`) ?? null;
-      const dec = V114.riderDamageDecision({ id: man.id, oncePerTurn: false }, { last, turnKey: tk });
-      if (dec.action !== "apply") { warn(`${item.name}: solo al impactar (${dec.action === "wait" ? "aún no has impactado este turno" : dec.why}).`); note("damage-ignored", { pc: actor.name, item: item.name, target: t.name, why: dec.why, client: true }); return false; }
+      const dec = pickFor(actor, t, { id: man.id, oncePerTurn: false }, item);
+      if (dec.entry) pendingRider.set(activity.uuid, { actorId: actor.id, entry: dec.entry, rule: { id: man.id, oncePerTurn: false }, turnKey: tk, at: Date.now() });
+      if (!dec.entry) { warn(`${item.name}: solo al impactar (${dec.code === "none" ? "aún no has impactado este turno" : dec.why}).`); note("damage-ignored", { pc: actor.name, item: item.name, target: t.name, why: dec.why, client: true }); return false; }
     }
     if (man.id === "feinting-attack") {
       if (!t || (ctx.tokenDistFt(tok.parent, tok, t) ?? 99) > 5.01) { warn(`${item.name}: elige una criatura a 5 ft.`); return false; }
@@ -456,7 +491,7 @@ export function initV114(ctx) {
   }
 
   /** Resultado de un ataque del PJ en su cliente: impactos del turno, truco de hoja pendiente y munición. */
-  async function onClientAttack({ actor, item, targets, hit, crit, advMode = null, rangeType = null, attackMode = null }) {
+  async function onClientAttack({ actor, item, targets, hit, crit, advMode = null, rangeType = null, attackMode = null, activityUuid = null, total = null }) {
     const tok = tokenOfActor(actor);
     const tk = turnKeyOf(tok);
     // v1.1.5 (#4): modo final de la tirada, aliado a 5 ft del objetivo y arma (Sutil o a distancia), para el Ataque furtivo.
@@ -464,8 +499,11 @@ export function initV114(ctx) {
     const allyNearOf = (t) => !!t?.parent && t.parent.tokens.some((x) => x.id !== tok?.id && x.id !== t.id && x.actor && !x.hidden && ctx.isAlive(x)
       && (ctx.isPC(x) || x.disposition === CONST.TOKEN_DISPOSITIONS.FRIENDLY) && !INCAP.some((st) => x.actor?.statuses?.has?.(st))
       && (ctx.tokenDistFt(t.parent, x, t) ?? 99) <= 5.01);
-    for (const t of targets) lastHits.set(`${actor.id}|${t.id}`, { hit: !!hit.get(t.id), crit: !!crit, turnKey: tk, at: Date.now(), damageType: weaponDamageType(item),
-      advMode, allyNear: allyNearOf(t), weaponOk });
+    for (const t of targets) {
+      const key = `${actor.id}|${t.id}`;
+      turnHits.set(key, V1119.rememberHit(turnHits.get(key), { id: foundry.utils.randomID(), hit: !!hit.get(t.id), crit: !!crit && !!hit.get(t.id), turnKey: tk, at: Date.now(), damageType: weaponDamageType(item),
+        advMode, allyNear: allyNearOf(t), weaponOk, activityUuid, total, tokenUuid: t.uuid, actorUuid: t.actor?.uuid ?? null }));
+    }
     const bp = bladePending.get(actor.id);
     if (bp && item?.type === "weapon" && Date.now() - bp.at < 120000) {
       bladePending.delete(actor.id);
@@ -824,8 +862,13 @@ export function initV114(ctx) {
         const hit = new Map(targets.map((t) => [t.id, !!r && !r.isFumble && (!!r.isCritical || r.total >= (Number(t.actor?.system?.attributes?.ac?.value) || 99))]));
         const am = Number(r?.options?.advantageMode ?? 0);
         onClientAttack({ actor, item, targets, hit, crit: !!r?.isCritical, advMode: V116.rollAdvMode({ formula: r?.formula ?? "", advantageMode: am }) ?? "normal",
-          rangeType: act?.attack?.type?.value ?? null, attackMode: r?.options?.attackMode ?? data?.attackMode ?? null }).catch?.(() => {});
+          rangeType: act?.attack?.type?.value ?? null, attackMode: r?.options?.attackMode ?? data?.attackMode ?? null, activityUuid: act?.uuid ?? null, total: r?.total ?? null }).catch?.(() => {});
       } catch (err) { /* nada */ }
+    });
+    // v1.1.19 (#2): el daño extra se da por sumado cuando el uso sigue adelante, no al pedirlo.
+    Hooks.on("dnd5e.postUseActivity", (activity) => {
+      const p = pendingRider.get(activity?.uuid), actor = p ? game.actors.get(p.actorId) ?? activity.actor ?? itemOf(activity)?.actor : null;
+      if (actor && !p.spent) { p.spent = true; spendRider(actor, p.entry, p.rule); }
     });
     if (midi) {
       Hooks.on("midi-qol.AttackRollComplete", (wf) => {
@@ -872,7 +915,8 @@ export function initV114(ctx) {
           config.rolls[0].options = { ...(config.rolls[0].options ?? {}), dgAssassin: true };
         }
         const t = [...(game.user?.targets ?? [])][0]?.document;
-        const type = t ? lastHits.get(`${actor.id}|${t.id}`)?.damageType : null;
+        const es = t ? turnHits.get(`${actor.id}|${t.id}`) ?? [] : [];
+        const type = (pendingRider.get(act?.uuid)?.entry ?? es.findLast((e) => e.hit) ?? es.at(-1))?.damageType ?? null;
         if (!type) return;
         for (const r of config.rolls ?? []) {
           r.options ??= {};
@@ -1284,14 +1328,16 @@ export function initV114(ctx) {
       // 8: estados "hasta el final de su siguiente turno".
       for (const t of scene.tokens) for (const e of list(t.actor?.effects)) {
         const x = e.flags?.[MOD]?.v114Expiry;
-        if (!x || !V114.nextTurnEndExpired(x, { endedTokenId: prevTok, round: prev.round, turn: prev.turn })) continue;
+        // v1.1.19 (#22): con el combate. En otro combate termina en el primer final de turno del portador (antes comparaba la
+        // ronda con la del combate viejo: Laker siguió envenenada en la ronda 4 del siguiente).
+        if (!x || !V1119.shortEffectEnds(x, { kind: "turnEnd", combatId: combat.id, endedTokenId: prevTok, round: prev.round, turn: prev.turn })) continue;
         await t.actor.deleteEmbeddedDocuments("ActiveEffect", [e.id], { [MOD]: { v114: "expiry", why: `fin del turno de ${t.name}` } }).catch(() => {});
         await ctx.addEvent({ type: "effect-expired", actor: t.name, effect: e.name, why: `fin del turno de ${t.name}` });
       }
       // 15: salvación de seguimiento al final del siguiente turno del portador.
       for (const t of scene.tokens) for (const e of list(t.actor?.effects)) {
         const f = e.flags?.[MOD]?.followUp;
-        if (!f || !V114.nextTurnEndExpired(f, { endedTokenId: prevTok, round: prev.round, turn: prev.turn })) continue;
+        if (!f || !V1119.shortEffectEnds(f, { kind: "turnEnd", combatId: combat.id, endedTokenId: prevTok, round: prev.round, turn: prev.turn })) continue;
         await followUpSave(t, e, f).catch((err) => ctx.addEvent({ type: "error", where: "follow-up", msg: err.message }));
       }
       // 27: Provocado y Desmoralizado: hasta el final del siguiente turno de quien los puso.
@@ -1616,7 +1662,35 @@ export function initV114(ctx) {
   }
 
   /* ---------- hooks del ejecutor ---------- */
+  /**
+   * v1.1.19 (#22, Laker 18/12): lo que dura «hasta el final de su siguiente turno» no sobrevive al combate ni a un descanso
+   * corto. Al acabar el combate (o al descansar) se quita; la segunda salvación pendiente se tira, no se perdona.
+   * @param {Scene} scene  escena de la mazmorra
+   * @param {{ kind: "combatEnd"|"shortRest", combatId?: string }} ev
+   */
+  async function endShortEffects(scene, ev) {
+    if (!scene || !inDungeon(scene)) return;
+    for (const t of scene.tokens ?? []) for (const e of list(t.actor?.effects)) {
+      const x = e.flags?.[MOD]?.v114Expiry, f = e.flags?.[MOD]?.followUp;
+      const mine = (info) => info && (ev.kind === "shortRest" || !info.combatId || info.combatId === ev.combatId);
+      if (mine(x) && V1119.shortEffectEnds(x, ev)) {
+        await t.actor.deleteEmbeddedDocuments("ActiveEffect", [e.id], { [MOD]: { v114: "expiry", why: ev.kind } }).catch(() => {});
+        await ctx.addEvent({ type: "effect-expired", actor: t.name, effect: e.name, why: ev.kind === "shortRest" ? "descanso corto" : "fin del combate" });
+      } else if (mine(f) && V1119.shortEffectEnds(f, ev) && ctx.isAlive(t)) {
+        await followUpSave(t, e, f).catch((err) => ctx.addEvent({ type: "error", where: "follow-up-end", msg: err.message }));
+      }
+    }
+  }
+
   function executorHooks() {
+    Hooks.on("deleteCombat", (combat) => {
+      if (!isExec() || !combat?.getFlag?.(MOD, "encounter")) return;
+      endShortEffects(sceneOfCombat(combat), { kind: "combatEnd", combatId: combat.id }).catch((err) => ctx.addEvent({ type: "error", where: "v114-short-end", msg: err.message }));
+    });
+    Hooks.on(`${MOD}.instanceTime`, ({ scene, why } = {}) => {
+      if (!isExec() || why !== "descanso corto") return;
+      endShortEffects(scene, { kind: "shortRest" }).catch((err) => ctx.addEvent({ type: "error", where: "v114-short-rest", msg: err.message }));
+    });
     Hooks.on("createChatMessage", (msg) => { if (isExec()) noteConcentrationMessage(msg); }); // v1.1.7 (#17)
     Hooks.on("updateActor", (actor, changes, options) => { onHpLoss(actor, options).catch((err) => ctx.addEvent({ type: "error", where: "v114-concentration", msg: err.message })); }); // v1.1.15
     Hooks.on("updateCombat", (combat, changed) => { onTurnChange(combat, changed ?? {}).catch((err) => ctx.addEvent({ type: "error", where: "v114-turn", msg: err.message })); });
@@ -1678,7 +1752,7 @@ export function initV114(ctx) {
         const tok = fu ? ctx.tokensOfActor(actor)?.[0] : null;
         const c = tok ? ctx.combatOfToken(tok) : null;
         if (fu && c) {
-          actor.updateEmbeddedDocuments("ActiveEffect", [{ _id: effect.id, ...V114.noCoreExpiry(), [`flags.${MOD}.followUp`]: { itemUuid: src.uuid, activityId: fu.id, dc: saveDcOf(fu, { item: src }).dc, ability: [...(fu.save?.ability ?? [])][0] ?? "con", bearerId: tok.id, createdRound: c.round, createdTurn: c.turn } }], { [MOD]: { v114: "follow-up" } })
+          actor.updateEmbeddedDocuments("ActiveEffect", [{ _id: effect.id, ...V114.noCoreExpiry(), [`flags.${MOD}.followUp`]: { itemUuid: src.uuid, activityId: fu.id, dc: saveDcOf(fu, { item: src }).dc, ability: [...(fu.save?.ability ?? [])][0] ?? "con", bearerId: tok.id, createdRound: c.round, createdTurn: c.turn, combatId: c.id } }], { [MOD]: { v114: "follow-up" } })
             .then(() => ctx.addEvent({ type: "follow-up-scheduled", actor: actor.name, effect: effect.name, item: src.name, activity: fu.name ?? fu.id, rule: "repite la salvación al final de su siguiente turno" })).catch(() => {});
           return;
         }
@@ -1688,7 +1762,7 @@ export function initV114(ctx) {
         const tok = ctx.tokensOfActor(actor)?.[0];
         const c = tok ? ctx.combatOfToken(tok) : null;
         if (!c) return;
-        actor.updateEmbeddedDocuments("ActiveEffect", [{ _id: effect.id, ...V114.noCoreExpiry(), [`flags.${MOD}.v114Expiry`]: { bearerId: tok.id, createdRound: c.round, createdTurn: c.turn } }], { [MOD]: { v114: "expiry" } })
+        actor.updateEmbeddedDocuments("ActiveEffect", [{ _id: effect.id, ...V114.noCoreExpiry(), [`flags.${MOD}.v114Expiry`]: { bearerId: tok.id, createdRound: c.round, createdTurn: c.turn, combatId: c.id } }], { [MOD]: { v114: "expiry" } })
           .then(() => ctx.addEvent({ type: "effect-duration", actor: actor.name, effect: effect.name, rule: "hasta el final de su siguiente turno (lo caduca el módulo)" })).catch(() => {});
       }
     });
@@ -1752,5 +1826,5 @@ export function initV114(ctx) {
   function guardConcentration(tok, ms = 60000) { if (tok?.actor && ctx.isPC(tok)) concGuard.set(tok.actor.id, Date.now() + ms); }
 
   return { registerSettings, clientInit, guardConcentration, executorHooks, handleRequest, OPS, onPcAttack, onPcHeal, afterNpcHit, holdConcentration, releaseConcentration, npcDamageMods, edgeMods, npcTurnStart,
-    reload, report: reportIssue, shortRest, zones, markActiveOn, isMarkSpell, bladeForOa, bladeForOaStart };
+    reload, report: reportIssue, shortRest, zones, markActiveOn, isMarkSpell, pickFor, spendRider, riderCrit, onAttackConfirmed, marksOn, attacksText, bladeForOa, bladeForOaStart };
 }

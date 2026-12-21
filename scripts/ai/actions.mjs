@@ -20,6 +20,8 @@ import * as V1112 from "../rules/v1112.mjs"; // v1.1.12 (#11: habilidades por da
 import { raysOf } from "../rules/v1115.mjs"; // v1.1.15
 import { charmEndsOnDamage } from "../rules/v1116.mjs";
 import * as V1113 from "../rules/v1113.mjs"; // v1.1.13 (CD única, recarga, uso de habilidades)
+import { interposeShieldOn } from "../combat/v1119.mjs"; // v1.1.19 (#9)
+const MODID = "mazmorras-diarias"; // v1.1.19 (#10): marca de daño de ataque
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -429,10 +431,12 @@ export function initAiActions(ctx) {
       let dmg = 0;
       if (hasDamage) {
         dmg = pick.kind === "save" ? (ctx.creature?.()?.evades(t) ? Math.floor(total * saveMultiplier({ success, onSave: pick.onSave, ability, evasion: true })) : saveDamage(total, success, pick.onSave)) : total;
+        // v1.1.19 (#9): Shield Master (Interpose Shield) tras superar la salvación de Destreza.
+        if (pick.kind === "save" && dmg > 0 && ctx.isPC(t) && (await interposeShieldOn({ token: t, ability, success, onSave: pick.onSave, mult: total ? dmg / total : 1, damage: total, what: pick.name })) === 0) dmg = 0;
         if (dmg > 0) {
           const before = ctx.hpOf(t).value, hp0 = { ...(t.actor.system?.attributes?.hp ?? {}) };
           const parts = (rolls ?? []).map((r) => ({ value: Number(r.total) || 0, type: r.options?.type, properties: new Set(r.options?.properties ?? []) }));
-          await t.actor.applyDamage(parts, { multiplier: total ? dmg / total : 1 });
+          await t.actor.applyDamage(parts, { multiplier: total ? dmg / total : 1, ...(pick.kind !== "save" ? { [MODID]: { attack: true } } : {}) }); // v1.1.19 (#10)
           const after = ctx.hpOf(t).value;
           // v1.1.9 (#16): el máximo de PG baja lo mismo que el daño recibido (efecto en el PJ; se borra al salir de la mazmorra).
           if (drain?.reducesMax && ctx.isPC(t) && before - after > 0) await reduceMaxHp(t.actor, before - after, `${token.name}: ${pick.name}`).catch(() => {});

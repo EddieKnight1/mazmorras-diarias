@@ -200,10 +200,12 @@ export function initV112(ctx) {
     const v = ctx.v111?.();
     for (const e of list(actor.effects)) {
       const st = [...(e.statuses ?? [])].filter((x) => !V112.ESCAPE_STATUSES.includes(x) && !["concentrating", "dead"].includes(x));
-      if (!st.length) continue;
       if (list(e.changes).some((c) => String(c.key).includes("OverTime"))) continue; // Midi la repite
       if (e.flags?.[MOD]?.followUp || e.flags?.[MOD]?.sleep?.stage === 1) continue; // v1.1.13: ya tiene programada su segunda salvación
       const o = v?.originOf?.(e) ?? {};
+      // v1.1.19 (#13, log del 18/12: Aliento debilitador de un dragón dorado): también los efectos sin estado de dnd5e, si los
+      // puso una criatura con una salvación que se repite. Antes solo se miraban los que llevaban un estado.
+      if (!st.length && (!e.flags?.[MOD]?.applied || o.item?.actor?.type === "character" || o.item?.parent?.type === "character")) continue;
       const dc = saveDcOf(o.doc).dc || Number(e.flags?.[MOD]?.saveDc) || null; // v1.1.13
       const ability = [...(o.doc?.save?.ability ?? [])][0] ?? e.flags?.[MOD]?.saveAbility ?? null;
       if (!dc || !ability || !V112.repeatsSaveFromText(textOf(o.item))) continue;
@@ -221,7 +223,7 @@ export function initV112(ctx) {
     if (ctx.combatApi()?.useMidi?.() || !ctx.isAlive(tok)) return;
     for (const e of list(actor.effects)) {
       const f = e.flags?.[MOD], st = [...(e.statuses ?? [])].filter((x) => !["concentrating", "dead"].includes(x));
-      if (!f?.applied || !st.length || f.followUp || f.sleep) continue;
+      if (!f?.applied || f.followUp || f.sleep) continue; // v1.1.19 (#13): también sin estado de dnd5e
       const { item } = v?.originOf?.(e) ?? {};
       const act = item?.parent?.type === "character" || item?.actor?.type === "character" ? item.system?.activities?.get?.(f.activityId) : null;
       if (act?.type !== "save" || !V112.repeatsSaveFromText(textOf(item))) continue;

@@ -72,7 +72,8 @@ await t("14 manualItemVerdict y 15 economyActivation", () => {
   assert.equal(V.manualItemVerdict({ doc: "item", op: "update", qtyBefore: 0, qtyAfter: 3 }).revert, true);
   assert.equal(V.manualItemVerdict({ doc: "item", op: "update", qtyBefore: 0, qtyAfter: 3, viaActivity: true }).revert, false);
   assert.equal(V.manualItemVerdict({ doc: "item", op: "created" }).action, "delete");
-  assert.equal(V.economyActivation({ activation: "reaction", itemType: "consumable", consumableType: "potion" }), "bonus");
+  assert.equal(V.economyActivation({ activation: "action", itemType: "consumable", consumableType: "potion" }), "bonus");
+  assert.equal(V.economyActivation({ activation: "reaction", itemType: "consumable", consumableType: "potion" }), "reaction"); // v1.1.19 (#1)
   assert.equal(V.economyActivation({ activation: "action", itemType: "weapon" }), "action");
 });
 await t("11 logRetryDelayMs y logTryFilesAgain", () => {

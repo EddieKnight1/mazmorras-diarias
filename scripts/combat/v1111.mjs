@@ -23,6 +23,8 @@
 import { saveDcOf } from "../rules/v1113.mjs"; // v1.1.13
 import { inDungeon } from "../dungeon/scope.mjs";
 import * as V1111 from "../rules/v1111.mjs";
+import * as V1119 from "../rules/v1119.mjs"; // v1.1.19 (#1): pociones de reacción
+import { freeFeat } from "./v1119.mjs"; // v1.1.19 (#4)
 import * as V1112 from "../rules/v1112.mjs"; // v1.1.12
 import * as P from "./pure.mjs";
 import { ownerUserOf } from "./prompt.mjs";
@@ -33,6 +35,8 @@ const docsOf = (set) => (set ? (set.documents ? [...set.documents] : [...set]).m
 const INCAP = ["incapacitated", "unconscious", "paralyzed", "stunned", "petrified"];
 const DMG_ES = { acid: "ácido", cold: "frío", fire: "fuego", lightning: "rayo", thunder: "trueno" };
 const LABEL = { "cutting-words": "Palabras cortantes", "silvery-barbs": "Púas plateadas", shield: "Escudo", "uncanny-dodge": "Esquiva asombrosa", "absorb-elements": "Absorber elementos", "hellish-rebuke": "Reprensión infernal" };
+
+const labelOf = (o) => LABEL[o.rule.id] ?? o.item.name;
 
 /**
  * @param {object} ctx  { MOD, addEvent, say, isPC, hpOf, isExecutor, combatApi(), turnKey(c), tokenDistFt(sc,a,b),
@@ -79,6 +83,11 @@ export function initV1111(ctx) {
 
   /** Recurso disponible para una reacción: { ok, kind: "slot"|"uses"|"bardic"|"none", key?, level?, item? } */
   function resourceFor(actor, item, rule) {
+    if (rule.cost === "potion") {
+      const u = item?.system?.uses ?? {}, hp = actor?.system?.attributes?.hp ?? {};
+      const d = V1119.drinkPotion({ usesMax: u.max, spent: u.spent, quantity: item?.system?.quantity, autoDestroy: u.autoDestroy });
+      return { ok: !!actor?.items?.get?.(item?.id) && d.ok && (Number(hp.value) || 0) < (Number(hp.max) || 0), kind: "potion", item, drink: d };
+    }
     if (rule.cost === "none") return { ok: true, kind: "none" };
     if (rule.cost === "bardic") { const bi = bardicOf(actor); return { ok: !!bi && usesLeft(bi) > 0, kind: "bardic", item: bi }; }
     // Usos propios (p. ej. lanzamiento gratis de una dote); agotados, con espacio si el conjuro está preparado.
@@ -88,6 +97,11 @@ export function initV1111(ctx) {
     return { ok: !!s, kind: "slot", key: s?.key ?? null, level: s?.level ?? null };
   }
   async function spendResource(actor, res) {
+    if (res.kind === "potion") {
+      if (res.drink.remove) await actor.deleteEmbeddedDocuments("Item", [res.item.id], { [MOD]: { v1119: "potion" } });
+      else await res.item.update(res.drink.update, { [MOD]: { v1119: "potion" } });
+      return true;
+    }
     if (res.kind === "bardic" || res.kind === "uses") {
       const it = res.item;
       if (!it || usesLeft(it) < 1) return false;
@@ -121,7 +135,7 @@ export function initV1111(ctx) {
       const incap = INCAP.some((s) => actor.statuses?.has?.(s));
       const options = [];
       for (const item of list(actor.items)) {
-        const rule = V1111.reactionOf({ type: item.type, identifier: item.system?.identifier ?? "", name: item.name, originalName: item.flags?.babele?.originalName ?? "" });
+        const rule = V1111.reactionOf({ type: item.type, identifier: item.system?.identifier ?? "", name: item.name, originalName: item.flags?.babele?.originalName ?? "" }) ?? potionRule(item);
         if (!rule || rule.trigger !== trigger) continue;
         if (options.some((o) => o.rule.id === rule.id)) continue;
         const res = resourceFor(actor, item, rule);
@@ -132,7 +146,7 @@ export function initV1111(ctx) {
         if (attacker?.noToken && rule.id === "hellish-rebuke") { why.push(`${actor.name}: ${LABEL[rule.id]} (atacante sin token)`); continue; }
         const av = V1111.reactionAvailable({ rule, isTarget, reactionFree: free, incapacitated: incap, distFt, seesAttacker, trigger, damage, damageTypes, resourceOk: res.ok });
         if (av.offer) options.push({ rule, item, res });
-        else why.push(`${actor.name}: ${LABEL[rule.id]} (${av.why})`);
+        else why.push(`${actor.name}: ${LABEL[rule.id] ?? item.name} (${av.why})`);
       }
       if (!options.length) continue;
       const user = ownerUserOf(actor, game.users);
@@ -142,13 +156,30 @@ export function initV1111(ctx) {
     return { list: out, why };
   }
 
+  /**
+   * v1.1.19 (#1): poción que la ficha marca como reacción («De reflejo»). Se ofrece al recibir daño, si sigue en pie. Cada una es
+   * una opción más de la misma ventana.
+   */
+  const healOf = (item) => V1119.reactionPotion({ type: item?.type, subtype: item?.system?.type?.value, activities: item?.system?.activities });
+  const potionRule = (item) => (healOf(item) ? { id: `potion-${item.id}`, trigger: "damaged", who: "self", cost: "potion", potion: true } : null);
+  async function drink(r, opt, { attacker, execId, via }) {
+    const actor = r.actor, formula = V1119.partFormula(healOf(opt.item)?.healing) || "0";
+    const roll = await rollAs(actor, formula, `${opt.item.name} (reacción)`);
+    const before = Number(ctx.hpOf(r.token).value) || 0;
+    await actor.applyDamage([{ value: Math.max(0, Number(roll.total) || 0), type: "healing", properties: new Set() }], { [MOD]: { source: `${opt.item.name} (reacción)` } });
+    const after = Number(ctx.hpOf(r.token).value) || 0;
+    await ctx.addEvent({ type: "pc-reaction", pc: actor.name, feature: "potion", item: opt.item.name, used: true, trigger: "dañado", attacker: attacker.name, formula, heal: roll.total, hp: `${before} → ${after}`, via, execId });
+    await ctx.say(r.token.parent, `<p><i>${esc(actor.name)} bebe ${esc(opt.item.name)} como reacción: ${before} → <b>${after}</b> PG.</i></p>`);
+    return { used: "potion", heal: after - before };
+  }
+
   async function ask(r, { title, html, combat }) {
     const p = prompts();
     if (!p) return { answered: false, why: "sin ventanas" };
     if (combat) ctx.extendAiDeadline?.(combat.id, 30000);
     const sec = Math.min(20, Math.max(8, Number(S("reactionPromptSec", 15)) || 15));
     return p.ask({ userId: r.user.id, kind: "reaction11", title, timeoutMs: sec * 1000, html,
-      buttons: [...r.options.map((o) => ({ id: o.rule.id, label: LABEL[o.rule.id] ?? o.item.name })), { id: "no", label: "Nada" }], data: { actorUuid: r.actor.uuid } });
+      buttons: [...r.options.map((o) => ({ id: o.rule.id, label: labelOf(o) })), { id: "no", label: "Nada" }], data: { actorUuid: r.actor.uuid } });
   }
 
   /** v1.1.12 (#5): aviso directo a un jugador (por el socket del módulo). */
@@ -184,7 +215,7 @@ export function initV1111(ctx) {
    */
   async function onHit({ scene, attacker, target, total, ac, natural = null, execId, via = "midi" }) {
     attacker ??= { id: null, name: "el atacante", actor: null, noToken: true }; // v1.1.12 (#3): sin token del atacante, las reacciones del objetivo siguen ofreciéndose
-    let state = { hit: true, total: Number(total) || 0, ac: Number(ac) || 10, used: [] };
+    let state = { hit: true, total: Number(total) || 0, ac: Number(ac) || 10, used: [], natural: natural == null ? null : Number(natural) };
     if (!isExec() || !inDungeon(scene) || !ctx.isPC(target) || S("pcReactions", true) === false) return state;
     const combat = ctx.combatOfToken(target);
     const { list: rs, why } = reactors(scene, attacker, target, "hit");
@@ -193,7 +224,7 @@ export function initV1111(ctx) {
       if (!state.hit) break;
       const isTarget = r.token.id === target.id;
       const html = `<p><b>${esc(attacker.name)}</b> ${isTarget ? "te acierta" : `acierta a <b>${esc(target.name)}</b>`} con un ataque (<b>${state.total}</b> contra CA ${state.ac}).</p><p>¿Usas tu reacción?</p>`
-        + r.options.map((o) => `<p>· <b>${esc(LABEL[o.rule.id])}</b>: ${esc(describe(o, r.actor))}</p>`).join("");
+        + r.options.map((o) => `<p>· <b>${esc(labelOf(o))}</b>: ${esc(describe(o, r.actor))}</p>`).join("");
       await ctx.addEvent({ type: "pc-reaction-offer", trigger: "impacto", pc: r.actor.name, attacker: attacker.name, target: target.name, offered: r.options.map((o) => o.rule.id), execId });
       const ans = await ask(r, { title: "Reacción", html, combat });
       const opt = ans.answered ? r.options.find((o) => o.rule.id === ans.button) : null;
@@ -202,7 +233,7 @@ export function initV1111(ctx) {
       const res = resourceFor(r.actor, opt.item, opt.rule);
       if (!reactionFree(r.token) || !res.ok) { await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, feature: opt.rule.id, used: false, decision: "reacción o recurso ya gastados", execId }); continue; }
       await spendResource(r.actor, res);
-      await spendReaction(r.token, LABEL[opt.rule.id]);
+      await spendReaction(r.token, labelOf(opt));
       const before = state.total;
       let detail = "";
       if (opt.rule.id === "shield") {
@@ -220,6 +251,7 @@ export function initV1111(ctx) {
         const sb = V1111.silveryBarbs({ total: state.total, d20: Number(natural) || 10, reroll });
         state.total = sb.total;
         natural = sb.d20;
+        state.natural = sb.d20; // v1.1.19 (#19): el d20 final decide si sigue siendo crítico
         detail = `d20 ${sb.changed ? `→ ${sb.d20}` : "sin cambio"}`;
         await silveryBarbsAdvantage(scene, r, combat).catch((err) => ctx.addEvent({ type: "error", where: "v1111-barbs-adv", msg: err.message }));
       }
@@ -227,7 +259,7 @@ export function initV1111(ctx) {
       state.used.push(opt.rule.id);
       await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, feature: opt.rule.id, item: opt.item.name, used: true, trigger: "impacto", attacker: attacker.name, target: target.name,
         totalBefore: before, total: state.total, ac: state.ac, hit: state.hit, detail, resource: res.kind === "slot" ? `espacio ${res.key}` : res.kind === "none" ? null : `${res.item?.name ?? "usos"}`, via, execId });
-      await ctx.say(scene, `<p><i>${esc(r.actor.name)} usa ${esc(LABEL[opt.rule.id])} (${esc(detail)}): el ataque de ${esc(attacker.name)} ${state.hit ? "sigue impactando" : "<b>falla</b>"}.</i></p>`);
+      await ctx.say(scene, `<p><i>${esc(r.actor.name)} usa ${esc(labelOf(opt))} (${esc(detail)}): el ataque de ${esc(attacker.name)} ${state.hit ? "sigue impactando" : "<b>falla</b>"}.</i></p>`);
     }
     return state;
   }
@@ -240,7 +272,7 @@ export function initV1111(ctx) {
       case "uncanny-dodge": return "recibes la mitad del daño de este ataque";
       case "absorb-elements": return "resistencia a ese daño y +1d6 de ese tipo en tu siguiente golpe cuerpo a cuerpo" + costText(o);
       case "hellish-rebuke": return "el atacante hace una salvación de Destreza o recibe daño de fuego" + costText(o);
-      default: return "";
+      default: return o.rule.potion ? `recuperas ${V1119.partFormula(healOf(o.item)?.healing)} PG. Gasta la poción` : "";
     }
   }
   function costText(o) {
@@ -297,7 +329,7 @@ export function initV1111(ctx) {
       if (r) {
         const elem = types.filter((t) => V1111.ELEMENTAL.includes(t));
         const html = `<p><b>${esc(attacker.name)}</b> te va a hacer <b>${damage}</b> de daño (${types.map((t) => esc(DMG_ES[t] ?? t)).join(", ")}).</p><p>¿Usas tu reacción?</p>`
-          + r.options.map((o) => `<p>· <b>${esc(LABEL[o.rule.id])}</b>: ${esc(describe(o, r.actor))}</p>`).join("");
+          + r.options.map((o) => `<p>· <b>${esc(labelOf(o))}</b>: ${esc(describe(o, r.actor))}</p>`).join("");
         await ctx.addEvent({ type: "pc-reaction-offer", trigger: "daño", pc: r.actor.name, attacker: attacker.name, offered: r.options.map((o) => o.rule.id), damage, execId });
         const ans = await ask(r, { title: "Reacción", html, combat: ctx.combatOfToken(target) });
         const opt = ans.answered ? r.options.find((o) => o.rule.id === ans.button) : null;
@@ -305,7 +337,7 @@ export function initV1111(ctx) {
           const res = resourceFor(r.actor, opt.item, opt.rule);
           if (reactionFree(r.token) && res.ok) {
             await spendResource(r.actor, res);
-            await spendReaction(r.token, LABEL[opt.rule.id]);
+            await spendReaction(r.token, labelOf(opt));
             if (opt.rule.id === "uncanny-dodge") mods.halveAll = true;
             if (opt.rule.id === "absorb-elements") { mods.resistTypes = elem; await absorbEffect(r.actor, opt.item, elem[0]); }
             used.push(opt.rule.id);
@@ -334,7 +366,7 @@ export function initV1111(ctx) {
 
   /* ----------------------- 3) después del daño ----------------------- */
 
-  /** Hellish Rebuke tras recibir daño (Midi y plan B). */
+  /** Hellish Rebuke y pociones de reacción, tras recibir daño. */
   async function afterDamaged({ scene, attacker, target, before, after, lost = null, execId = null, via = "midi" }) {
     attacker ??= { id: null, name: "el atacante", actor: null, noToken: true }; // v1.1.12 (#3): sin token del atacante, las reacciones del objetivo siguen ofreciéndose
     if (!isExec() || !inDungeon(scene) || !ctx.isPC(target) || S("pcReactions", true) === false) return null;
@@ -345,13 +377,14 @@ export function initV1111(ctx) {
     if (!r) return null;
     await ctx.addEvent({ type: "pc-reaction-offer", trigger: "dañado", pc: r.actor.name, attacker: attacker.name, offered: r.options.map((o) => o.rule.id), damage, execId });
     const ans = await ask(r, { title: "Reacción", combat: ctx.combatOfToken(target),
-      html: `<p><b>${esc(attacker.name)}</b> te ha hecho ${damage} de daño.</p><p>¿Usas tu reacción?</p>` + r.options.map((o) => `<p>· <b>${esc(LABEL[o.rule.id])}</b>: ${esc(describe(o, r.actor))}</p>`).join("") });
+      html: `<p><b>${esc(attacker.name)}</b> te ha hecho ${damage} de daño.</p><p>¿Usas tu reacción?</p>` + r.options.map((o) => `<p>· <b>${esc(labelOf(o))}</b>: ${esc(describe(o, r.actor))}</p>`).join("") });
     const opt = ans.answered ? r.options.find((o) => o.rule.id === ans.button) : null;
     if (!opt) { await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, used: false, decision: ans.answered ? "no" : ans.timedOut ? "sin respuesta" : ans.why ?? "sin jugador", trigger: "dañado", execId }); return null; }
     const res = resourceFor(r.actor, opt.item, opt.rule);
     if (!reactionFree(r.token) || !res.ok) { await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, feature: opt.rule.id, used: false, decision: "reacción o recurso ya gastados", execId }); return null; }
     await spendResource(r.actor, res);
-    await spendReaction(r.token, LABEL[opt.rule.id]);
+    await spendReaction(r.token, labelOf(opt));
+    if (opt.rule.potion) return drink(r, opt, { attacker, execId, via });
     // Hellish Rebuke: salvación de Destreza del atacante contra la CD de conjuros; 2d10 de fuego (+1d10 por nivel), mitad si salva.
     const dc = Number(r.actor.system?.attributes?.spell?.dc) || (8 + (Number(r.actor.system?.attributes?.prof) || 2) + (Number(r.actor.system?.abilities?.[r.actor.system?.attributes?.spellcasting ?? "cha"]?.mod) || 0));
     // v1.1.12 (#5): la salvación del PNJ, visible para todos (antes la tiraba el GM y el jugador no la veía).
@@ -364,9 +397,9 @@ export function initV1111(ctx) {
     if ((Number(ctx.hpOf(attacker).value) || 0) <= 0) await ctx.markDefeated?.(attacker)?.catch?.(() => {});
     await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, feature: opt.rule.id, item: opt.item.name, used: true, trigger: "dañado", attacker: attacker.name, dc, save: sv?.total ?? null, saved, damage: dmg,
       hp: `${hp0} → ${ctx.hpOf(attacker).value}`, resource: res.kind === "slot" ? `espacio ${res.key}` : res.item?.name ?? null, via, execId });
-    await ctx.say(scene, `<p><i>${esc(r.actor.name)} usa ${esc(LABEL[opt.rule.id])} contra ${esc(attacker.name)} (DES ${sv?.total ?? "?"} contra CD ${dc}): ${saved ? "salva a medias" : "falla"}, <b>${dmg}</b> de fuego.</i></p>`);
+    await ctx.say(scene, `<p><i>${esc(r.actor.name)} usa ${esc(labelOf(opt))} contra ${esc(attacker.name)} (DES ${sv?.total ?? "?"} contra CD ${dc}): ${saved ? "salva a medias" : "falla"}, <b>${dmg}</b> de fuego.</i></p>`);
     // v1.1.12 (#5): el resultado, también como aviso al jugador que reaccionó.
-    notifyUser(r.user?.id, `${LABEL[opt.rule.id]}: ${attacker.name} ${saved ? "supera" : "falla"} la salvación de Destreza (${sv?.total ?? "?"} contra CD ${dc}) y recibe ${dmg} de fuego${saved ? " (la mitad)" : ""}.`);
+    notifyUser(r.user?.id, `${labelOf(opt)}: ${attacker.name} ${saved ? "supera" : "falla"} la salvación de Destreza (${sv?.total ?? "?"} contra CD ${dc}) y recibe ${dmg} de fuego${saved ? " (la mitad)" : ""}.`);
     return { used: opt.rule.id, damage: dmg };
   }
 
@@ -467,7 +500,7 @@ export function initV1111(ctx) {
               || (Number(sp.pact?.value) > 0 && Number(sp.pact?.level) >= lv);
             const fc = V1112.freeCastBlocked2({ level: lv, usesMax: hasOwnUses(item) ? Number(item.system.uses.max) : 0, usesLeft: usesLeft(item),
               consumesSlot: !!activity?.consumption?.spellSlot && ["spell", "prepared", "always", "pact"].includes(method), slotAvailable, atWill: ["atwill", "ritual"].includes(method) });
-            if (fc.blocked) {
+            if (fc.blocked && !freeFeat(actor, item)) { // v1.1.19 (#4): Enemigo predilecto paga Marca del cazador sin espacios
               ui.notifications?.warn?.(`${item.name}: ${fc.why} (se recupera con el descanso). No se lanza.`);
               ctx.net?.()?.request?.("dg.trace", { step: "pc-reaction-denied", pc: actor.name, item: item.name, feature: "free-cast", why: fc.why }).catch?.(() => {});
               return false;

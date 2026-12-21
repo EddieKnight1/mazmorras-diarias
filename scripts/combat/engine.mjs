@@ -130,7 +130,7 @@ export function initEngineClient(ctx) {
     const { activityUuid, messageId, hits = [], crit = false, attackMode = null, ability = null, ammunition = null } = msg;
     let damage = null;
     await rollFinished(activityUuid);
-    ctx.onResolved?.(activityUuid, hits.length > 0);
+    ctx.onResolved?.(activityUuid, hits.length > 0, msg);
     if (hits.length && S("autoPcDamage", true)) {
       try {
         const card = game.messages?.get?.(messageId);

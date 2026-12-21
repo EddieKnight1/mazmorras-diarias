@@ -4,6 +4,7 @@
 
 import * as V1115 from "../rules/v1115.mjs";
 import { saveDcOf } from "../rules/v1113.mjs";
+import { interposeShieldOn } from "./v1119.mjs"; // v1.1.19 (#9)
 
 const list = (c) => (c ? (Array.isArray(c) ? c : c.contents ?? [...c]) : []);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
@@ -62,7 +63,9 @@ export function initPcUse(ctx) {
     const spell = act.item?.name ?? "conjuro";
     const sv = await saveOf(act, actor, t);
     const onSave = act.damage?.onSave ?? "half";
-    const mult = !sv.success || onSave === "full" ? 1 : onSave === "none" ? 0 : 0.5;
+    let mult = !sv.success || onSave === "full" ? 1 : onSave === "none" ? 0 : 0.5;
+    // v1.1.19 (#9): Shield Master (Interpose Shield).
+    mult = await interposeShieldOn({ token: t.token, ability: sv.ability, success: sv.success, onSave, mult, damage: damages.reduce((s, d) => s + d.value, 0), what: spell });
     const before = Number(ctx.hpOf(t.token).value) || 0;
     if (mult) await t.actor.applyDamage(damages, { multiplier: mult });
     const after = Number(ctx.hpOf(t.token).value) || 0;

@@ -122,7 +122,7 @@ export function initV111(ctx) {
       }
       // v1.1.3 (backlog 1.1.3 #7b): el efecto estándar de un estado que ya tiene no se crea (antes se creaba sin el estado
       // y con sus cambios, que seguían activos tras quitar el estado).
-      if (statuses.length) {
+      if (statuses.length && !statuses.includes("concentrating")) {
         const statusNames = Object.fromEntries((CONFIG.statusEffects ?? []).map((x) => [x.id, game.i18n?.localize?.(x.name ?? x.label ?? "") ?? x.name]));
         const std = V113.isStandardStatusEffect({ id: data?._id ?? effect.id ?? "", name: effect.name, statuses, statusNames });
         if (V113.skipDuplicateStatusEffect({ newStatuses: statuses, existing: [...(actor.statuses ?? [])], isStatusEffect: std })) {
@@ -427,8 +427,12 @@ export function initV111(ctx) {
   /** v1.1.2 (punto 18): efecto de concentración del actor ligado a un objeto (dnd5e: origin del objeto o flags.dnd5e.item). */
   function concentrationOf(actor, item) {
     if (!actor || !item) return null;
-    return list(actor.effects).find((e) => e.statuses?.has?.("concentrating") && (e.origin === item.uuid || String(e.origin ?? "").startsWith(`${item.uuid}.`)
-      || e.flags?.dnd5e?.item?.id === item.id || e.flags?.dnd5e?.itemData?._id === item.id)) ?? null;
+    const own = (it) => list(actor.effects).find((e) => e.statuses?.has?.("concentrating") && (e.origin === it.uuid || String(e.origin ?? "").startsWith(`${it.uuid}.`)
+      || e.flags?.dnd5e?.item?.id === it.id || e.flags?.dnd5e?.itemData?._id === it.id)) ?? null;
+    // v1.1.19 (#17, log del 18/12: Xandor lanza Hex con la copia gratuita y mueve la marca con la otra): las copias del
+    // mismo conjuro (mismo identificador) comparten la concentración.
+    const id = item.system?.identifier;
+    return own(item) ?? (id ? list(actor.items).filter((i) => i.id !== item.id && i.type === item.type && i.system?.identifier === id).map(own).find(Boolean) ?? null : null);
   }
   /** v1.1.2 (punto 18): olvida las elecciones de una concentración que termina. */
   function forgetChoices(concId) {

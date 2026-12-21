@@ -13,8 +13,11 @@ const asArray = (v) => (v instanceof Set ? [...v] : Array.isArray(v) ? v : v == 
  * Punto 19: estados no apilables (deduplicar al crear, quitar entero al levantarse o soltarse)
  * ========================================================================================================= */
 
-/** Estados que sí se acumulan (no se deduplican). */
-export const STACKABLE_STATUSES = new Set(["exhaustion"]);
+/**
+ * Estados que no se deduplican. v1.1.19 (#3): tampoco la concentración. dnd5e crea la nueva ANTES de borrar la antigua
+ * (`Activity#use`: beginConcentrating, endConcentration): si se impedía crearla, el PJ se quedaba sin ninguna.
+ */
+export const STACKABLE_STATUSES = new Set(["exhaustion", "concentrating"]);
 
 /**
  * ¿Se crea un efecto nuevo? newStatuses: estados que aporta; hasChanges: si trae cambios propios (bonos, flags…);
