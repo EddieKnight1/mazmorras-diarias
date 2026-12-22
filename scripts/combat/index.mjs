@@ -575,6 +575,8 @@ export function initCombat(ctx) {
       return { result: await ctx.unstickCombat(combat, user?.name ?? null) };
     }
     if (data.op === "answer") return prompts.answer(userId, data);
+    if (data.op === "ask-seen") return prompts.seen(userId, data); // v1.1.20 (#10)
+    if (data.op === "turn-clock") return { clock: ctx.clockFor?.(userId) ?? null }; // v1.1.20 (#4)
     // v1.1.1
     if (data.op === "oa-result") {
       const r = { hit: data.hit ?? null, total: data.total ?? null, item: data.item ?? null, error: data.error ?? null };
@@ -638,7 +640,8 @@ export function initCombat(ctx) {
         "ammo-auto": "pc-ammo-auto", "target-confirm": "pc-target-confirm", "reaction-denied": "pc-reaction-denied", // v1.1.11 (#4, #14)
         "usage-dialog": "pc-usage-dialog", "charmed-denied": "pc-charmed-denied", // v1.1.16
         "foreign-dialog": "pc-foreign-dialog", "rider-retarget": "pc-rider-retarget", // v1.1.17
-        "cast-cost": "pc-cast-cost", "use-no-charges": "pc-use-no-charges", "use-warning": "pc-use-warning", "damage-type": "pc-damage-type" }; // v1.1.19
+        "cast-cost": "pc-cast-cost", "use-no-charges": "pc-use-no-charges", "use-warning": "pc-use-warning", "damage-type": "pc-damage-type", // v1.1.19
+        "turn-clock": "pc-turn-clock", disengage: "pc-disengage", "range-warning": "pc-range-warning", "oa-damage-late": "pc-oa-damage-late" }; // v1.1.19
       // v1.1.6 (#3): una nota desconocida se registra (antes se descartaba sin rastro).
       const type = KINDS[data.kind] ?? "pc-note-unknown";
       const clean = {};
@@ -813,7 +816,12 @@ export function initCombat(ctx) {
       const RANK = { none: 0, half: 1, threeQuarters: 2, total: 3 };
       const covers = targets.map((t) => ({ t, c: ctx.coverOf(scene, token, t) })).sort((a, b) => RANK[b.c.level] - RANK[a.c.level]);
       const worst = covers[0];
-      if (!worst || worst.c.level === "none") return undefined;
+      // v1.1.20 (#9): alcance largo (u otro motivo) que anula una ventaja que tendría: se avisa antes de gastar la acción.
+      const edge = targets.length === 1 ? ctx.edgeLost?.(token, targets[0], activity) ?? null : null;
+      const warned = edge?.lost ? `<p>${esc(edge.text)}</p>` : "";
+      if (!worst || (worst.c.level === "none" && !warned)) return undefined;
+      if (warned) clientNote("range-warning", { pc: actor.name, item: item?.name ?? null, target: targets[0].name, why: edge.why.join("; ") });
+      const covered = worst.c.level !== "none";
       const V = ctx.v111?.()?.V;
       const label = V?.COVER_ES?.[worst.c.level] ?? worst.c.level;
       if (worst.c.level === "total") {
@@ -823,14 +831,14 @@ export function initCombat(ctx) {
         netOf()?.request?.("dg.combat", { op: "cover-note", pc: actor.name, target: worst.t.name, level: "total", cause: worst.c.cause ?? null, decision: "cancelar", item: item?.name ?? null }, 10000).catch(() => {});
         return false;
       }
-      foundry.applications.api.DialogV2.wait({ window: { title: "Cobertura" }, rejectClose: false,
-        content: `<p><b>${esc(worst.t.name)}</b> tiene <b>${esc(label)}</b>${worst.c.cause ? ` (${esc(worst.c.cause)})` : ""}: +${worst.c.ac} a su CA (y a sus salvaciones de Destreza).</p><p>¿Atacas igualmente? Si cancelas, no se gasta tu acción.</p>`,
+      foundry.applications.api.DialogV2.wait({ window: { title: covered ? "Cobertura" : "Pierdes la ventaja" }, rejectClose: false,
+        content: `${warned}${!covered ? "<p>¿Atacas igualmente? Si cancelas, no se gasta tu acción.</p>" : `<p><b>${esc(worst.t.name)}</b> tiene <b>${esc(label)}</b>${worst.c.cause ? ` (${esc(worst.c.cause)})` : ""}: +${worst.c.ac} a su CA (y a sus salvaciones de Destreza).</p><p>¿Atacas igualmente? Si cancelas, no se gasta tu acción.</p>`}`,
         buttons: [{ action: "attack", label: "Atacar", default: true }, { action: "cancel", label: "Cancelar" }] })
         .then(async (choice) => {
           const note = { pc: actor.name, target: worst.t.name, level: worst.c.level, cause: worst.c.cause ?? null, decision: choice === "attack" ? "atacar" : "cancelar", item: item?.name ?? null };
-          if (choice !== "attack") { netOf()?.request?.("dg.combat", { op: "cover-note", ...note }, 10000).catch(() => {}); return; }
+          if (choice !== "attack") { if (covered) netOf()?.request?.("dg.combat", { op: "cover-note", ...note }, 10000).catch(() => {}); return; }
           let bonus = null;
-          try { bonus = await netOf()?.request?.("dg.combat", { op: "cover", targetUuid: worst.t.uuid, level: worst.c.level, ac: worst.c.ac }, 10000); } catch (err) { bonus = { ok: false, error: err.message }; }
+          if (covered) try { bonus = await netOf()?.request?.("dg.combat", { op: "cover", targetUuid: worst.t.uuid, level: worst.c.level, ac: worst.c.ac }, 10000); } catch (err) { bonus = { ok: false, error: err.message }; }
           bypass.add(`c:${activity.uuid}`);
           // v1.1.6 (#5): la economía ya se comprobó en este uso (hook anterior): no se vuelve a preguntar al relanzar.
           if (pending.has(activity.uuid)) bypass.add(activity.uuid);
@@ -845,7 +853,7 @@ export function initCombat(ctx) {
             if (bonus?.by === "módulo") netOf()?.request?.("dg.combat", { op: "cover-clear", targetUuid: worst.t.uuid }, 10000).catch(() => {});
             pending.delete(activity.uuid);
           }
-          netOf()?.request?.("dg.combat", { op: "cover-note", ...note, bonusBy: bonus?.by ?? null, launched: r.ok, error: r.error }, 10000).catch(() => {});
+          if (covered) netOf()?.request?.("dg.combat", { op: "cover-note", ...note, bonusBy: bonus?.by ?? null, launched: r.ok, error: r.error }, 10000).catch(() => {});
         }).catch((err) => { console.warn(`${MOD} | cobertura`, err); clientNote("cover-error", { pc: actor.name, error: err?.message ?? String(err) }); });
       return false;
     } catch (err) {
@@ -1544,7 +1552,7 @@ export function initCombat(ctx) {
   const savageAsking = new Map(); // actorId → promesa
   // v1.1.18 (#10): lo que se pregunta al impactar espera a que el ejecutor confirme el impacto (la Parada puede convertirlo en fallo).
   const onConfirmed = new Map(); // uuid de la actividad → función
-  const engineClient = initEngineClient({ MOD, own: () => !useMidi(MOD), isWaiting: (id) => savageAsking.get(id) ?? null,
+  const engineClient = initEngineClient({ MOD, onLateDamage: (act, rolls) => { clientNote("oa-damage-late", { pc: act.actor?.name ?? null, item: itemOf(act)?.name ?? null, total: list(rolls).reduce((s, r) => s + (Number(r.total) || 0), 0) }); ui.notifications.info("Daño de tu reacción tirado con el tipo por defecto."); }, own: () => !useMidi(MOD), isWaiting: (id) => savageAsking.get(id) ?? null,
     onResolved: (uuid, hit, msg) => { try { ctx.v114?.()?.onAttackConfirmed?.(msg); } catch (err) { /* solo memoria */ } const fn = onConfirmed.get(uuid); onConfirmed.delete(uuid); if (hit) fn?.(); }, send: (data) => netRef?.request?.("dg.combat", data, 45000).catch(() => {}) });
 
   function clientInit(net) {
@@ -2040,6 +2048,7 @@ export function initCombat(ctx) {
       } catch (err) { ui.notifications.warn(err.message); return null; }
     },
     dash: (kind = "action") => dash(kind),
+    speedOf: (actor) => speedFor(actor), // v1.1.20 (#3)
     defend: (kind) => ctx.defend?.(kind) ?? null, // v1.1.18 (#13)
     detach: () => detachAttached(), // v1.1.3
     myEconomy() {

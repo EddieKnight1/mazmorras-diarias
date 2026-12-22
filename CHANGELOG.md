@@ -2,6 +2,36 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.20] - 2026-12-22
+
+Backlog 1.1.20 (`claude/backlog-1.1.20.md`). Arreglos de las partidas del 21 y 22/12 con la 1.1.19. **Sin probar en Foundry.**
+
+### Changed
+- **Destrabarse:** la macro *retirarse* pasa a llamarse *Mazmorra: destrabarse (acción)*. Dice los pies que te quedan y sale en el chat.
+- **Fin de turno:** una cuenta atrás en la pantalla del jugador sustituye al aviso fijo. Sale cuando quedan 60 s, se destaca a los 30 s y
+  desaparece con el turno. El ajuste pasa a ser «cuando queden N s» y conserva lo configurado.
+- **Ventanas de decisión:** cerrarlas con la X o Esc cuenta como «no»; antes el grupo esperaba el plazo entero. Se ponen delante, suenan
+  (ajuste de cada jugador) y hacen parpadear el título de la pestaña.
+- **Recarga de las criaturas:** la tirada sale siempre en el chat, también cuando falla.
+- **Alcance largo:** si va a anular tu ventaja, avisa antes de disparar y deja cancelar sin gastar nada. *Sneak Attack* dice el motivo real.
+- **Sala:** al crearla se ve la dificultad final (mapa más sala), con un aviso desde Extrema.
+
+### Added
+- *Mazmorra: destrabarse (acción adicional)*, solo para quien tenga el rasgo.
+- *Evasión* de los PJ en las salvaciones de daño.
+- **Limpieza del chat:** borra los mensajes de mazmorras con más de 7 días (se cambia en los ajustes; 0 la desactiva). Solo los avisos
+  del módulo y las tiradas marcadas desde esta versión.
+- **Registro:** lo pendiente se guarda también en el navegador y se recupera tras una caída (`log-recovered`, `executor-gap`).
+
+### Fixed
+- **Conjuros con usos propios:** se podían lanzar gratis desmarcando el gasto. Ahora cobran el uso o un espacio, nunca los dos ni ninguno.
+- Criaturas a distancia que no veían al objetivo y se quedaban quietas sin atacar.
+- Los PNJ de la campaña que venían de una ficha del compendio salían como criaturas de la mazmorra.
+- Un rasgo con «Recarga 5–6» sin usos en la ficha, o cuyo gasto no se guardaba, se podía repetir sin límite.
+- Daño de un ataque de reacción sin contestar: se tira con el tipo por defecto.
+- *Shocking Grasp* quita los ataques de oportunidad aunque la ficha no traiga el efecto.
+- El chat dice «inmune» cuando el daño no hace nada, y el registro anota quién quita cada efecto.
+
 ## [1.1.19] - 2026-12-21
 
 Backlog 1.1.19 (`claude/backlog-1.1.19.md`). Arreglos de las partidas del 17 al 20/12 con la 1.1.18. **Sin probar en Foundry.**

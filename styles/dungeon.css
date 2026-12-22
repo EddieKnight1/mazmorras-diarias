@@ -42,3 +42,18 @@
   padding: 2px 10px; border-radius: 10px; font-size: 12px; pointer-events: auto;
   background: rgba(0, 0, 0, 0.55); color: #ddd; opacity: 0.85;
 }
+
+/* v1.1.20 (#4): cuenta atrás del turno */
+.dg-turn-clock {
+  position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 90; pointer-events: none;
+  padding: 6px 16px; border-radius: 8px; font-size: 16px; color: #fff; background: rgba(20, 20, 20, 0.8); border: 2px solid #b8860b;
+}
+.dg-turn-clock b { font-size: 22px; font-variant-numeric: tabular-nums; }
+.dg-turn-clock.dg-urgent { background: rgba(120, 20, 20, 0.92); border-color: #ff6b4a; font-size: 18px; }
+/* v1.1.20 (#10): ventanas que esperan una decisión del jugador */
+.dg-ask-window { border: 3px solid #e0a030 !important; box-shadow: 0 0 24px 6px rgba(224, 160, 48, 0.75) !important; }
+.dg-ask-window .dg-ask-left b { font-size: 1.3em; color: #c0392b; }
+@media (prefers-reduced-motion: no-preference) {
+  .dg-ask-window { animation: dg-ask-pulse 1s ease-in-out 4; }
+  @keyframes dg-ask-pulse { 50% { box-shadow: 0 0 36px 14px rgba(255, 120, 40, 0.95); } }
+}

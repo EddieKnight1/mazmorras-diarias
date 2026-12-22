@@ -96,8 +96,9 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   - **Mazmorra: mis acciones** muestra lo que le queda (y, si su velocidad es menor que la de la ficha, por qué: carga,
     armadura pesada sin la Fuerza mínima, estados);
   - **Mazmorra: correr** duplica el movimiento (también las actividades llamadas Correr, Dash o Esprintar);
-  - **Mazmorra: esquivar** y **Mazmorra: retirarse** (1.1.18) gastan la acción: la primera da desventaja a quien te ataque hasta tu
-    siguiente turno; con la segunda, tu movimiento no provoca ataques de oportunidad ese turno;
+  - **Mazmorra: esquivar** y **Mazmorra: destrabarse (acción)** (hasta la 1.1.19, *retirarse*) gastan la acción: la primera da desventaja a quien te ataque hasta tu
+    siguiente turno; con la segunda, tu movimiento no provoca ataques de oportunidad ese turno (te mueves con la velocidad que te quede).
+    **Mazmorra: destrabarse (acción adicional)** es para quien tenga el rasgo, como *Cunning Action* (1.1.20);
   - **teletransporte** (Paso brumoso, Puerta dimensional, Paso feérico…): al lanzar el conjuro, el siguiente movimiento
     del token en línea recta, hasta su alcance, no gasta pies. También vale elegir la acción de movimiento de
     teletransporte del token.
@@ -252,6 +253,8 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   aunque la ficha diga otra cosa.
 - **Iniciativa (1.1.7):** se tira sola para todos (PJ y criaturas). Tienes ventaja si estás **escondido** (Sigilo) al
   empezar el combate, si lo empiezas atacando (1.1.18) o si te la da un rasgo, como *Assassinate* (1.1.17). Un PJ nunca tiene desventaja.
+- **Novedades 1.1.20:** cerrar una ventana de decisión con la X cuenta como «no»; si el alcance largo va a anular tu ventaja, avisa antes
+  de disparar; un conjuro con usos propios gasta el uso o un espacio; la recarga de las criaturas se tira a la vista.
 - **Novedades 1.1.19:** pociones de reacción como reacción; *Hunter's Mark* y *Hex* suman su daño solas en cada impacto; tipo de daño
   recordado con 5 s para cambiarlo; *Shield Master* (*Interpose Shield* y golpe de escudo); *Heavy Armor Master* solo contra ataques con
   armadura pesada; Anillo del carnero empuja 5 ft; sin cargas no se usa nada; *Shocking Grasp* quita los ataques de oportunidad.
@@ -283,7 +286,7 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   derrotadas y ocultas.
 - **Versión (1.1.6):** si tu navegador tiene otra versión del módulo que el servidor, no podrás crear ni unirte a una
   partida hasta recargar la página (Ctrl+F5).
-- Tu turno tiene un límite (por defecto 180 s, con aviso a los 120 s). Si se agota, pasa al siguiente.
+- Tu turno tiene un límite (por defecto 180 s, con una cuenta atrás en pantalla cuando quedan 60 s). Si se agota, pasa al siguiente.
   Si te desconectas en tu turno, pasa a los 30 s, salvo que vuelvas antes (1.1.17).
 - Algunos encuentros tienen un **jefe**, que se anuncia al empezar. Derrotarlo no completa la mazmorra.
 
@@ -334,6 +337,9 @@ ventana de GM-Auto está en su propia ventana (no en una pestaña oculta) o si e
 ## Ajustes principales
 
 *Configurar ajustes → Mazmorras diarias*:
+
+- **Nuevo en la 1.1.20:** segundos que quedan de turno cuando sale la cuenta atrás (60), sonido de las ventanas de decisión (cada jugador
+  el suyo) y días que se guardan los mensajes de chat de las mazmorras (7; 0 no borra nada). La limpieza espera a que no haya partidas.
 
 - **Nuevo en la 1.1.9:** *Tareas de GM de Midi-QOL, DAE y dnd5e en la cuenta ejecutora* (activado) y *Tiradas y
   mensajes de una mazmorra solo para su partida* (activado).

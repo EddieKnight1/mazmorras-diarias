@@ -129,6 +129,7 @@ export function initEngineClient(ctx) {
   async function onAttackResult(msg) {
     const { activityUuid, messageId, hits = [], crit = false, attackMode = null, ability = null, ammunition = null } = msg;
     let damage = null;
+    const job = { late: null };
     await rollFinished(activityUuid);
     ctx.onResolved?.(activityUuid, hits.length > 0, msg);
     if (hits.length && S("autoPcDamage", true)) {
@@ -139,14 +140,24 @@ export function initEngineClient(ctx) {
         // `scaled`: con el nivel del espacio gastado (el daño de un conjuro lanzado a más nivel).
         const activity = use?.getAssociatedActivity?.({ scaled: true }) ?? await fromUuid(activityUuid);
         if (activity && list(activity.damage?.parts).length + (activity.damage?.includeBase ? 1 : 0)) {
+          const roll = (configure) => activity.rollDamage({ isCritical: crit, ...(attackMode ? { attackMode } : {}), ...(ability ? { ability } : {}), ...(ammunition ? { ammunition: activity.actor?.items?.get?.(ammunition) } : {}) },
+            { configure }, { data: V1115.damageCard({ origin: originId, targets: hits, modern: modern(card) }) });
+          // v1.1.20 (1.1.19 #14): si nadie contesta la ventana en una reacción, el daño sale con el tipo por defecto (attackWith).
+          job.late = () => { job.forced ??= (async () => { closeDamageDialogs(); const r = await roll(false); ctx.onLateDamage?.(activity, r); return r; })(); return job.forced; };
+          jobs.set(activityUuid, job);
           await ctx.isWaiting?.(actorOf(activity)?.id);
-          damage = await activity.rollDamage({ isCritical: crit, ...(attackMode ? { attackMode } : {}), ...(ability ? { ability } : {}), ...(ammunition ? { ammunition: activity.actor?.items?.get?.(ammunition) } : {}) },
-            { configure: V1115.damageNeedsDialog(activity) }, { data: V1115.damageCard({ origin: originId, targets: hits, modern: modern(card) }) });
+          if (!job.forced) damage = await roll(V1115.damageNeedsDialog(activity));
+          if (job.forced) damage = await job.forced;
         }
-      } catch (err) { console.error(`${ctx.MOD} | daño tras el impacto`, err); globalThis.ui?.notifications?.warn?.(`No se pudo tirar el daño solo (${err.message}). Púlsalo en la tarjeta.`); }
+      } catch (err) { console.error(`${ctx.MOD} | daño tras el impacto`, err); globalThis.ui?.notifications?.warn?.(`No se pudo tirar el daño solo (${err.message}). Púlsalo en la tarjeta.`); } finally { if (jobs.get(activityUuid) === job) jobs.delete(activityUuid); }
     }
     for (const done of [...(waiters.get(activityUuid) ?? [])]) done({ hit: hits.length > 0, total: msg.total ?? null, damage: list(damage).reduce((s, r) => s + (Number(r.total) || 0), 0) });
     return damage;
+  }
+
+  const jobs = new Map(); // v1.1.20: daño en marcha de cada actividad
+  function closeDamageDialogs() {
+    for (const app of [...(globalThis.foundry?.applications?.instances?.values?.() ?? [])]) if (/DamageRollConfigurationDialog/.test(app?.constructor?.name ?? "")) try { app.close({ force: true }); } catch (err) { /* nada */ }
   }
 
   /**
@@ -158,7 +169,11 @@ export function initEngineClient(ctx) {
     const wait = attackResult(activity.uuid);
     const rolls = await activity.rollAttack({}, { configure: false }, {});
     if (!rolls?.[0]) return { hit: false, total: null };
-    const r = await wait;
+    let r = await wait;
+    if (!r && jobs.get(activity.uuid)?.late) { // impactó y el daño sigue sin tirarse
+      const dmg = await jobs.get(activity.uuid).late().catch(() => null);
+      r = { hit: true, damage: list(dmg).reduce((s, x) => s + (Number(x.total) || 0), 0) };
+    }
     return { hit: r ? r.hit : null, total: rolls[0].total ?? null, ...(r ? { damage: r.damage ?? 0 } : {}) };
   }
 

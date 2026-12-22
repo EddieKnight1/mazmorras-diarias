@@ -420,7 +420,7 @@ await t("22 sesión perdida: mensaje privado a los otros GM, una vez, y a quien 
 await t("23 al poblar se mira la copia del mundo, que es la que juega: si está incompleta, la criatura no se coloca", async () => {
   const [entry] = await pack(["Knight"]);
   assert.equal((await M.playableHere([entry])).playable.length, 1);
-  const old = L.liveCreature(get("Hunter Shark")); old.id = F.nid("w"); old.uuid = `Actor.${old.id}`; old._stats = { compendiumSource: entry.uuid }; old.getFlag = () => null; game.actors.set(old.id, old);
+  const old = L.liveCreature(get("Hunter Shark")); old.id = F.nid("w"); old.uuid = `Actor.${old.id}`; old._stats = { compendiumSource: entry.uuid }; old.getFlag = () => null; old.folder = { name: "Mazmorra – Criaturas" }; game.actors.set(old.id, old);
   const r = await M.playableHere([entry]);
   assert.equal(r.playable.length, 0); assert.match(r.excluded[0].motivos[0], /copia del mundo está incompleta/);
   game.actors.delete(old.id);

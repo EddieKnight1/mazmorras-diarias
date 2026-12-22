@@ -24,6 +24,7 @@
 //        v111(), turnKey(c), canSee(sc,a,b), markDefeated(t), checkCombatEnd(c, via), endStealth(t, why, extra),
 //        rememberAttacker(npc, pc), startByAttack(scene, pcTok, targets, user), tokenInRegion(t, region), notice(userIds, text) }
 
+import { lostEdgeText } from "./v1120.mjs"; // v1.1.20 (#9)
 import * as V1113 from "../rules/v1113.mjs"; // v1.1.13
 import { saveDcOf } from "../rules/v1113.mjs";
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
@@ -339,7 +340,8 @@ export function initV114(ctx) {
             const seen = pick.entry ?? pick.best;
             if (rule.id === "sneak-attack" && seen) note("sneak-check", { pc: actor.name, item: item.name, target: t.name, ok: !!pick.entry, why: pick.entry ? sneakOf(pick.entry).why ?? null : pick.why, advMode: seen.advMode ?? null, allyNear: !!seen.allyNear, weaponOk: seen.weaponOk !== false }); // v1.1.6 (#7)
             if (!pick.entry) {
-              const why = pick.code === "none" ? "tira primero el ataque: se aplica si impacta en este turno" : pick.why;
+              const lost = rule.id === "sneak-attack" && pick.code === "unfit" ? lostEdgeText(t.id) : ""; // v1.1.20 (#9): el motivo real
+              const why = pick.code === "none" ? "tira primero el ataque: se aplica si impacta en este turno" : `${pick.why}${lost ? ` (${lost.replace(/\.$/, "")})` : ""}`;
               warn(`${item.name}: ${why}.`);
               note("damage-ignored", { pc: actor.name, item: item.name, target: t.name, why: pick.code === "unfit" ? `furtivo sin requisitos: ${pick.why}` : why, attacks: attacksText(actor, t), client: true });
               return false;
@@ -1476,6 +1478,7 @@ export function initV114(ctx) {
       const before = ctx.hpOf(t).value;
       await t.actor.applyDamage([{ value: roll.total, type, properties: new Set() }]);
       parts.push(`${roll.formula} ${type} = ${roll.total}`);
+      ctx.noteBlade?.(actor.id, t.id, data.cantrip, roll.total); // v1.1.20
       await ctx.addEvent({ type: "pc-damage", pc: actor.name, target: t.name, parts, linked: `${data.cantrip}: impacto con el arma`, hp: `${before} → ${ctx.hpOf(t).value}` });
     }
     if (data.id === "booming-blade" && Number(data.moveDice) > 0 && ctx.isAlive(t)) {

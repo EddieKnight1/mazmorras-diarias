@@ -228,7 +228,7 @@ export function initV1111(ctx) {
       await ctx.addEvent({ type: "pc-reaction-offer", trigger: "impacto", pc: r.actor.name, attacker: attacker.name, target: target.name, offered: r.options.map((o) => o.rule.id), execId });
       const ans = await ask(r, { title: "Reacción", html, combat });
       const opt = ans.answered ? r.options.find((o) => o.rule.id === ans.button) : null;
-      if (!opt) { await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, used: false, decision: ans.answered ? "no" : ans.timedOut ? "sin respuesta" : ans.why ?? "sin jugador", trigger: "impacto", execId }); continue; }
+      if (!opt) { await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, used: false, decision: ans.answered ? (ans.closed ? "no (cierra la ventana)" : "no") : ans.timedOut ? "sin respuesta" : ans.why ?? "sin jugador", shown: ans.shown ?? null, ms: ans.ms ?? null, trigger: "impacto", execId }); continue; }
       // Autoridad: reacción y recurso siguen libres.
       const res = resourceFor(r.actor, opt.item, opt.rule);
       if (!reactionFree(r.token) || !res.ok) { await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, feature: opt.rule.id, used: false, decision: "reacción o recurso ya gastados", execId }); continue; }
@@ -342,7 +342,7 @@ export function initV1111(ctx) {
             if (opt.rule.id === "absorb-elements") { mods.resistTypes = elem; await absorbEffect(r.actor, opt.item, elem[0]); }
             used.push(opt.rule.id);
           } else await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, feature: opt.rule.id, used: false, decision: "reacción o recurso ya gastados", execId });
-        } else await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, used: false, decision: ans.answered ? "no" : ans.timedOut ? "sin respuesta" : ans.why ?? "sin jugador", trigger: "daño", execId });
+        } else await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, used: false, decision: ans.answered ? (ans.closed ? "no (cierra la ventana)" : "no") : ans.timedOut ? "sin respuesta" : ans.why ?? "sin jugador", shown: ans.shown ?? null, ms: ans.ms ?? null, trigger: "daño", execId });
       }
     }
     if (!mods.halveAll && !mods.resistTypes.length && !mods.subtract) return { parts, changed: false, used };
@@ -379,7 +379,7 @@ export function initV1111(ctx) {
     const ans = await ask(r, { title: "Reacción", combat: ctx.combatOfToken(target),
       html: `<p><b>${esc(attacker.name)}</b> te ha hecho ${damage} de daño.</p><p>¿Usas tu reacción?</p>` + r.options.map((o) => `<p>· <b>${esc(labelOf(o))}</b>: ${esc(describe(o, r.actor))}</p>`).join("") });
     const opt = ans.answered ? r.options.find((o) => o.rule.id === ans.button) : null;
-    if (!opt) { await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, used: false, decision: ans.answered ? "no" : ans.timedOut ? "sin respuesta" : ans.why ?? "sin jugador", trigger: "dañado", execId }); return null; }
+    if (!opt) { await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, used: false, decision: ans.answered ? (ans.closed ? "no (cierra la ventana)" : "no") : ans.timedOut ? "sin respuesta" : ans.why ?? "sin jugador", shown: ans.shown ?? null, ms: ans.ms ?? null, trigger: "dañado", execId }); return null; }
     const res = resourceFor(r.actor, opt.item, opt.rule);
     if (!reactionFree(r.token) || !res.ok) { await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, feature: opt.rule.id, used: false, decision: "reacción o recurso ya gastados", execId }); return null; }
     await spendResource(r.actor, res);

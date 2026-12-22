@@ -211,6 +211,8 @@ export function initV1119(ctx) {
     const m = mine(activity);
     paying.delete(activity?.uuid);
     if (!m || m.item.type !== "spell" || !(Number(m.item.system?.level) > 0) || !usage?.consume?.spellSlot) return;
+    // v1.1.20 (#6): un conjuro con usos propios lo cobra combat/v1120.mjs.
+    if (Number(m.item.system.uses?.max) > 0 && list(activity.consumption?.targets).some((t) => t?.type === "itemUses" && !t.target)) return;
     const feat = freeFeat(m.actor, m.item);
     // El espacio se quita después de la ventana (onPreConsume): antes, la economía y las marcas (combat/v114.mjs) aún
     // tienen que verlo como un lanzamiento, no como mover la marca.

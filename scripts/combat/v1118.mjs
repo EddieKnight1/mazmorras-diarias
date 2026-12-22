@@ -5,6 +5,7 @@
 //   Esquivar y Retirarse (#13)           macros; el estado lo pone y lo quita el ejecutor
 
 import * as V from "../rules/v1118.mjs";
+import { bonusDisengage, feetLeft } from "../rules/v1120.mjs";
 import * as P from "./pure.mjs";
 import { setTargets } from "./engine.mjs";
 import { inDungeon } from "../dungeon/scope.mjs";
@@ -124,22 +125,35 @@ export function initV1118(ctx) {
     await ctx.say(tok.parent, `<p><b>${esc(tok.name)}</b> esquiva hasta el inicio de su siguiente turno.</p>`);
     return { ok: true };
   }
-  /** Macros del jugador. kind: "dodge" | "disengage". Gastan la acción. */
+  const leftOf = (actor, eco) => feetLeft({ speedFt: ctx.speedOf?.(actor) ?? 30, moveFt: eco.moveFt, dash: eco.dash });
+  function disengageText(actor, eco) {
+    const left = leftOf(actor, eco);
+    return left > 0 ? `${actor.name} se destraba: puedes moverte ${left} ft este turno sin provocar ataques de oportunidad.` : `${actor.name} se destraba, pero no te queda movimiento este turno.`;
+  }
+  /** Macros del jugador. kind: "dodge" | "disengage" (gastan la acción) | "disengage-bonus" (acción adicional, con un rasgo que lo permita; 1.1.20 #3). */
   async function defend(kind) {
-    const label = kind === "dodge" ? "Esquivar" : "Retirarse", actor = game.user.character;
+    const bonus = kind === "disengage-bonus", label = kind === "dodge" ? "Esquivar" : "Destrabarse", actor = game.user.character;
     const tok = actor ? ctx.tokensOfActor(actor).find((t) => inDungeon(t.parent)) : null, combat = tok ? ctx.combatOfToken(tok) : null;
     const cbt = combat?.combatants.find((c) => c.tokenId === tok.id);
     if (!combat?.started || combat.combatant?.id !== cbt?.id) { ui.notifications.warn(`${label}: solo en tu turno, dentro de un combate de la mazmorra.`); return null; }
     const eco = P.currentEconomy(cbt.getFlag(MOD, "economy"), { turnKey: ctx.turnKey(combat), isTurn: true });
-    const chk = P.economyCheck(eco, { activation: "action", isWeaponAttack: false }, { isTurn: true });
+    const feat = bonus ? bonusDisengage(list(actor.items).filter((i) => i.type === "feat").map((i) => ({ identifier: i.system?.identifier, name: i.name, originalName: i.flags?.babele?.originalName, rules: i.system?.source?.rules }))) : null;
+    if (bonus && !feat) { ui.notifications.warn(`${label}: necesitas un rasgo que lo permita como acción adicional (Acción astuta, Huida ágil…). Usa la macro de la acción.`); return null; }
+    if (kind !== "dodge" && eco.disengaged) { ui.notifications.info(`${label}: ya te has destrabado este turno. No has gastado nada más.`); return null; }
+    const chk = P.economyCheck(eco, { activation: bonus ? "bonus" : "action", isWeaponAttack: false }, { isTurn: true });
     if (!chk.ok && ctx.S("economyMode", "soft") !== "off") { ui.notifications.warn(`${label}: ${chk.why}.`); return null; }
     if (kind === "dodge") {
       const r = await ctx.net()?.request?.("dg.combat", { op: "dodge", actorUuid: actor.uuid }, 15000).catch((err) => ({ ok: false, why: err.message }));
       if (!r?.ok) { ui.notifications.warn(`${label}: ${r?.why ?? "sin respuesta"}. No se ha gastado la acción.`); return null; }
     }
-    await cbt.setFlag(MOD, "economy", { ...(chk.next ?? eco), ...(kind === "disengage" ? { disengaged: true } : {}) });
-    const txt = kind === "dodge" ? `${actor.name} esquiva: desventaja para quien le ataque y ventaja en Destreza hasta tu siguiente turno.` : `${actor.name} se retira: este turno tu movimiento no provoca ataques de oportunidad.`;
+    await cbt.setFlag(MOD, "economy", { ...(chk.next ?? eco), ...(kind !== "dodge" ? { disengaged: true } : {}) });
+    const txt = kind === "dodge" ? `${actor.name} esquiva: desventaja para quien le ataque y ventaja en Destreza hasta tu siguiente turno.` : disengageText(actor, eco);
     ui.notifications.info(txt);
+    if (kind !== "dodge") {
+      const left = leftOf(actor, eco);
+      ctx.net()?.request?.("dg.combat", { op: "pc-note", kind: "disengage", pc: actor.name, by: feat ?? "acción", leftFt: left }, 10000)?.catch?.(() => {});
+      ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, flags: { [MOD]: { notice: true } }, content: `<p><i><b>${esc(actor.name)}</b> se destraba${feat ? ` (${esc(feat)})` : ""}: puede moverse ${left} ft sin provocar ataques de oportunidad.</i></p>` })?.catch?.(() => {});
+    }
     return txt;
   }
 

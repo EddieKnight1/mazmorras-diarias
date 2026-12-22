@@ -76,7 +76,8 @@ export function validateAll(core, maxPlayers) {
   return templateScenes(core).map((s) => {
     const { problems, warnings } = validateTemplate(core, s, maxPlayers);
     const regions = core.encounterRegions(s).map((r) => `${r.region.name}${r.complete ? ` → ${core.MAP_STYLES[r.style].label}` : ""}`);
-    return { id: s.id, name: s.name, valid: !problems.length, problems, warnings, regions };
+    const diffs = core.encounterRegions(s).map((r) => Number(r.diff)).filter(Number.isFinite); // v1.1.20 (#12)
+    return { id: s.id, name: s.name, valid: !problems.length, problems, warnings, regions, diffs };
   }).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 }
 

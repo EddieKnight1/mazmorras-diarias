@@ -7,6 +7,7 @@
 // vale para todas, las pida quien las pida; el daño, en los hooks de Actor#applyDamage, venga del PJ, de un área o del GM.
 // Autoridad: las marcas, la Fortaleza y las cabezas las escribe el ejecutor; los hooks de tirada y daño corren en quien tira o aplica.
 
+import { hasEvasion } from "../rules/v1120.mjs"; // v1.1.20
 import * as R from "../rules/creature-rules.mjs";
 import { inInstance } from "../dungeon/scope.mjs";
 
@@ -102,7 +103,8 @@ export function initCreature(ctx) {
   }
   /** Resistencia mágica superior: un ataque de conjuro contra ella siempre falla. */
   const spellMisses = (actor, activity) => traits(actor).magicImmunity && activity?.item?.type === "spell";
-  const evades = (t) => !!t?.actor && traits(t.actor).evasion && !incap(t);
+  // v1.1.20: también la de los PJ (pícaro y monje de nivel 7).
+  const evades = (t) => !!t?.actor && !incap(t) && (ctx.isPC(t) ? hasEvasion([...(t.actor.items ?? [])].filter((i) => i.type === "feat").map((i) => ({ identifier: i.system?.identifier, name: i.name, originalName: i.flags?.babele?.originalName }))) : traits(t.actor).evasion);
 
   function onPreRollSave(config) {
     const actor = config?.subject;

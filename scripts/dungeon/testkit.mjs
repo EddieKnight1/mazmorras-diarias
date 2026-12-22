@@ -78,8 +78,11 @@ export const MACROS = [
   // v1.1.18 (#13)
   { name: "Mazmorra: esquivar (acción)", who: "jugador", img: "icons/svg/shield.svg",
     command: `await ${API}.combat.defend("dodge");` },
-  { name: "Mazmorra: retirarse (acción)", who: "jugador", img: "icons/svg/wing.svg",
+  // v1.1.20 (#3)
+  { name: "Mazmorra: destrabarse (acción)", who: "jugador", img: "icons/svg/wing.svg",
     command: `await ${API}.combat.defend("disengage");` },
+  { name: "Mazmorra: destrabarse (acción adicional)", who: "jugador", img: "icons/svg/wing.svg",
+    command: `await ${API}.combat.defend("disengage-bonus");` },
   // v1.1.3: soltar una criatura adherida (Estirge) de tu PJ o de otro a 5 ft (acción)
   { name: "Mazmorra: soltar criatura adherida", who: "jugador", img: "icons/svg/net.svg",
     command: `await ${API}.combat.detach();` },
@@ -165,7 +168,7 @@ export const MACROS = [
 ];
 
 /** v1.1.6 (#2): macros retiradas (se borran al volver a instalar). */
-export const RETIRED_MACROS = ["Mazmorras prueba · Crear plantilla de prueba", "Mazmorra: daño directo"]; // v1.1.7 (#21): daño directo
+export const RETIRED_MACROS = ["Mazmorras prueba · Crear plantilla de prueba", "Mazmorra: daño directo", "Mazmorra: retirarse (acción)"]; // v1.1.7 (#21): daño directo
 
 export async function installMacros() {
   const L = CONST.DOCUMENT_OWNERSHIP_LEVELS;

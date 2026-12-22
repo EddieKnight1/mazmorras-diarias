@@ -21,6 +21,7 @@ import { raysOf } from "../rules/v1115.mjs"; // v1.1.15
 import { charmEndsOnDamage } from "../rules/v1116.mjs";
 import * as V1113 from "../rules/v1113.mjs"; // v1.1.13 (CD única, recarga, uso de habilidades)
 import { interposeShieldOn } from "../combat/v1119.mjs"; // v1.1.19 (#9)
+import { rechargeFromText } from "../rules/v1120.mjs"; // v1.1.20 (#5)
 const MODID = "mazmorras-diarias"; // v1.1.19 (#10): marca de daño de ataque
 
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -98,6 +99,20 @@ export function initAiActions(ctx) {
     return out;
   }
 
+  /**
+   * v1.1.20 (#5): usos que lleva el módulo: un rasgo con «Recarga» en su texto y sin usos en la ficha, o uno cuyo gasto no se ha
+   * guardado. Sin esto se podían usar todos los turnos. `${actor}|${objeto}` → { min: resultado mínimo del d6, o null }
+   */
+  const spentHere = new Map();
+  const spentKey = (actor, item) => `${actor?.uuid ?? actor?.id}|${item?.id}`;
+  const rechargeText = (item) => (item?.type === "feat" || item?.type === "weapon" ? rechargeFromText(item.name, item.flags?.babele?.originalName, originalText(item), item.system?.description?.value) : null);
+  /** Para la tirada de recarga del principio del turno (main.mjs): { min, spent } o null. */
+  function moduleRecharge(actor, item) {
+    const s = spentHere.get(spentKey(actor, item));
+    return s?.min ? { on: "module", min: s.min, spent: 1 } : null;
+  }
+  const moduleRecharged = (actor, item) => { spentHere.delete(spentKey(actor, item)); };
+
   const usesLeft = (u) => (Number(u?.max) > 0 ? Math.max(0, Number(u.max) - (Number(u.spent) || 0)) : null);
 
   /**
@@ -120,10 +135,12 @@ export function initAiActions(ctx) {
         return null; // a voluntad
       }
     }
+    if (spentHere.has(spentKey(actor, item))) return { unavailable: "sin recargar" }; // v1.1.20 (#5)
     const au = usesLeft(activity?.uses);
     if (au !== null) return au > 0 ? { type: "activityUses" } : { unavailable: "sin usos de la actividad (o sin recargar)" };
     const iu = usesLeft(item?.system?.uses);
     if (iu !== null) return iu > 0 ? { type: "itemUses" } : { unavailable: "sin usos del objeto" };
+    { const min = rechargeText(item); if (min) return { type: "module", min }; } // v1.1.20 (#5)
     if (item?.type === "consumable") return Number(item.system?.quantity) > 0 ? { type: "quantity" } : { unavailable: "sin cantidad" };
     if (item?.type === "spell") {
       const level = Number(item.system?.level) || 0;
@@ -295,7 +312,19 @@ export function initAiActions(ctx) {
       return key;
     }
     if (c.type === "activityUses") { await item.update({ [`system.activities.${a.id}.uses.spent`]: (Number(a.uses?.spent) || 0) + 1 }); return "activityUses"; }
-    if (c.type === "itemUses") { await item.update({ "system.uses.spent": (Number(item.system?.uses?.spent) || 0) + 1 }); return "itemUses"; }
+    if (c.type === "module") { spentHere.set(spentKey(actor, item), { min: c.min }); return "module"; } // v1.1.20 (#5)
+    if (c.type === "itemUses") {
+      const before = Number(item.system?.uses?.spent) || 0;
+      await item.update({ "system.uses.spent": before + 1 });
+      // v1.1.20 (#5): si el gasto no se ha guardado, el rasgo queda bloqueado en esta criatura hasta que recargue.
+      const after = Number((actor.items?.get?.(item.id) ?? item).system?.uses?.spent) || 0;
+      pick.usesNote = `${before} → ${after} de ${item.system?.uses?.max}`;
+      if (after <= before) {
+        spentHere.set(spentKey(actor, item), { min: V1113.rechargeOf(item.system?.uses, a?.uses)?.min ?? null });
+        await ctx.addEvent({ type: "ai-uses-not-saved", npc: actor.name, trait: item.name, uses: pick.usesNote });
+      }
+      return "itemUses";
+    }
     if (c.type === "quantity") {
       const q = Number(item.system?.quantity) || 0;
       if (q <= 1) await item.delete(); else await item.update({ "system.quantity": q - 1 });
@@ -454,14 +483,20 @@ export function initAiActions(ctx) {
       // v1.1.2 (punto 12): salvación con estado que solo está en el texto (Encantar): si falla, el estado (con inmunidades).
       if (!effs.length && !success && pick.kind === "save" && !list(a.effects).length && (pick.conditions ?? []).length) effs = await applyConditions(t, pick.conditions, `${token.name}: ${pick.name}`, { token, item: pick.item });
       const svTxt = sv ? `${ability} ${sv.total ?? "?"}${dc ? ` vs CD ${dc}` : ""}${sv.by === "plazo" ? " (sola)" : ""} → ${success ? "salva" : "falla"}` : "";
-      results.push(`${t.name}: ${[svTxt, hasDamage ? `${dmg} de daño` : "", effs.length ? effs.join(", ") : ""].filter(Boolean).join(", ")}`);
+      results.push(`${t.name}: ${[svTxt, hasDamage ? (dmg > 0 && immuneTo(t, types) ? "inmune, 0 de daño" : `${dmg} de daño`) : "", effs.length ? effs.join(", ") : ""].filter(Boolean).join(", ")}`);
     }
-    await ctx.addEvent({ type: "ai-cast", npc: token.name, spell: pick.label, kind: pick.kind, family: pick.family ?? null, familyWhy: pick.familyWhy ?? null, level: prep.slotLevel, scaling: prep.scaling, paid, area: areaInfo ?? null,
+    await ctx.addEvent({ type: "ai-cast", npc: token.name, spell: pick.label, kind: pick.kind, family: pick.family ?? null, familyWhy: pick.familyWhy ?? null, level: prep.slotLevel, scaling: prep.scaling, paid, ...(pick.usesNote ? { uses: pick.usesNote } : {}), area: areaInfo ?? null,
       dc, dcFrom, ability: pick.kind === "save" ? ability : null, total, types, targets: results, reason, concentration: !!pick.concentration });
     await ctx.say(scene, `<p>${esc(token.name)} usa <b>${esc(pick.name)}</b>${lvTxt}${areaInfo ? ` (área: ${names.length} objetivo${names.length > 1 ? "s" : ""})` : ""}${hasDamage ? `, ${total} de daño${types.length ? ` ${esc([...new Set(types)].join("/"))}` : ""}` : ""}: ${esc(results.join("; "))}.</p>`);
     for (const { t, lost } of hurt) { try { await ctx.onPcHurt?.({ scene, attacker: token, target: t, lost }); } catch (err) { /* nada */ } }
     for (const t of targets) { try { await ctx.checkEndFor?.(t); } catch (err) { /* nada */ } }
     return "lanza";
+  }
+
+  /** v1.1.20 (#5): ¿es inmune a todos los tipos de este daño? Solo para el texto: el daño ya lo descuenta dnd5e. */
+  function immuneTo(t, types) {
+    const di = new Set([...(t.actor?.system?.traits?.di?.value ?? [])]);
+    return types.length > 0 && types.every((x) => di.has(x));
   }
 
   /** v1.1.13: ¿tiene la habilidad una segunda salvación programada por el módulo (actividad de seguimiento o dos fases)? */
@@ -553,7 +588,7 @@ export function initAiActions(ctx) {
       && /\b(disengage|retirar(?:se)?|destrabarse)\b/i.test(`${a.name ?? ""} ${it.name ?? ""} ${it.system?.description?.value ?? ""}`)));
   }
 
-  return { castOptions, prepareCast, payCost, beginConcentration, cast, freeSlots, areaOf, rangeOf, costOf, defenseOptions, hasBonusDisengage,
+  return { moduleRecharge, moduleRecharged, castOptions, prepareCast, payCost, beginConcentration, cast, freeSlots, areaOf, rangeOf, costOf, defenseOptions, hasBonusDisengage,
     familyOf, drainOptions, drainHeal, textConditionTrait, useConditionTrait, traitCanUse, // v1.1.2
     castOptionForFeature, originalText, // v1.1.12
     statusesOf }; // v1.1.13

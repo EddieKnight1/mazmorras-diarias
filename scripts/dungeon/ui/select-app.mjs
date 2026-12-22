@@ -4,6 +4,8 @@
 
 import { PHASE, MEMBER, todayUtc, membershipOf, playedToday, dailyCfg } from "../state.mjs";
 import { CODES } from "../net.mjs";
+import { STEP_LABELS, stepOfCode } from "../../rules/v111.mjs"; // v1.1.20 (#12)
+import { roomDifficulty } from "../../rules/v1120.mjs";
 
 const { ApplicationV2 } = foundry.applications.api;
 
@@ -151,6 +153,24 @@ export class DungeonSelectApp extends ApplicationV2 {
   static #onUnspectate() { return this.#send("dg.unspectate", {}, "Has dejado de mirar la partida."); }
   static #onRefresh() { this.message = null; this.check(); this.render(); }
 
+  /** v1.1.20 (#12): dificultad final (mapa más sala) y aviso si es de las más altas. Vacío si aún no se sabe (automático o mapa al azar). */
+  static finalDifficulty(templates, core, difficulty, template) {
+    const offset = difficulty === "auto" ? null : (core.SELECTOR ?? []).find((o) => String(o.value) === String(difficulty))?.offset ?? null;
+    const t = templates.find((x) => x.id === template);
+    if (offset === null) return `<p class="dg-hint">Dificultad automática: se ajusta al nivel del grupo y se suma a la del mapa.</p>`;
+    if (!t?.diffs?.length) return template === "random" ? `<p class="dg-hint">Con un mapa al azar, la dificultad final depende del mapa: la de la sala se suma a la suya.</p>` : "";
+    const d = roomDifficulty({ regions: t.diffs, offset, labels: STEP_LABELS, stepOf: stepOfCode });
+    return `<p class="dg-hint">Dificultad final (mapa + sala): <b>${esc(d.text)}</b>.</p>${d.warn ? `<p class="dg-msg dg-error"><b>Muy peligrosa:</b> los encuentros llegan al doble o más de lo que las reglas consideran difícil para vuestro nivel.</p>` : ""}`;
+  }
+  _onRender(...a) {
+    super._onRender?.(...a);
+    const root = this.element, box = root?.querySelector?.("[data-dg-final]");
+    if (!box) return;
+    const show = () => { box.innerHTML = DungeonSelectApp.finalDifficulty(this.ctx.store.get().templates, this.ctx.core, root.querySelector("[name=difficulty]")?.value, root.querySelector("[name=template]")?.value); };
+    for (const n of ["difficulty", "template"]) root.querySelector(`[name=${n}]`)?.addEventListener("change", show);
+    show();
+  }
+
   async _renderHTML() {
     return this.#html();
   }
@@ -236,6 +256,7 @@ export class DungeonSelectApp extends ApplicationV2 {
       : `<button type="button" data-action="leave" data-run="${esc(run.id)}"${this.pending ? " disabled" : ""}>Salir de la sala</button>`;
     return `<section><h3>Tu sala</h3>
       <p>Dificultad: <b>${esc(this.#diffName(run))}</b> · Mapa: <b>${esc(this.#templateName(s, run))}</b> · Modo: <b>${run.mode === "solo" ? "SOLO" : `con amigos (${run.members.length}/${run.maxPlayers})`}</b></p>
+      ${DungeonSelectApp.finalDifficulty(s.templates, this.ctx.core, run.difficulty, run.template)}
       <ul class="dg-members">${rows}</ul>
       <p class="dg-hint">${isCreator ? "Pulsa INICIAR cuando quieras (funciona aunque no se haya unido nadie)." : "Espera a que el creador pulse INICIAR. Puedes salir sin gastar la partida."} Puedes cerrar esta ventana: la sala sigue abierta.</p>
       <div class="dg-buttons">${btns}</div></section>`;
@@ -285,6 +306,7 @@ export class DungeonSelectApp extends ApplicationV2 {
       <div class="form-group"><label>Dificultad</label><select name="difficulty">${diffs}</select></div>
       <div class="form-group"><label>Mapa</label><select name="template">${maps}</select></div>
       <div class="form-group"><label>Modo</label><select name="mode"><option value="solo">SOLO</option><option value="group">Con amigos (hasta ${max})</option></select></div>
+      <div data-dg-final></div>
       <div class="dg-buttons"><button type="button" class="dg-primary" data-action="create"${this.pending ? " disabled" : ""}><i class="fa-solid fa-door-open"></i> Crear sala</button></div></section>`;
   }
 }

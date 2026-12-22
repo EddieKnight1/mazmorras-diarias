@@ -19,11 +19,43 @@ import * as V1110 from "../rules/v1110.mjs"; // v1.1.10 (#11)
 import * as V1112 from "../rules/v1112.mjs"; // v1.1.12 (#9)
 import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#3)
 import * as V1119 from "../rules/v1119.mjs"; // v1.1.19 (#21)
+import { withTimeout } from "../rules/v1120.mjs"; // v1.1.20 (#11)
 
 const SUMMARY_CAP = 300;
 const SETTING_CAP = 4000;
 const RETRY_PENDING_CAP = 2000; // v1.1.10 (#11): con más pendientes no se espera: modo antiguo
 const RECENT_CAP = 5000;
+export const UPLOAD_TIMEOUT_MS = 20000; // v1.1.20 (#11): una subida colgada bloqueaba las siguientes
+
+/**
+ * v1.1.20 (#11): copia de lo pendiente en el navegador (IndexedDB), para no perderlo si la pestaña muere (21/12, 21:44–21:46).
+ * @returns {{ put: (e: object) => number|null, drop: (keys: number[]) => Promise<void>, takeOld: () => Promise<object[]> }|null}
+ *   put: guarda un evento y devuelve su clave; takeOld: los que dejó una sesión anterior (y los quita)
+ */
+export function idbJournal(name) {
+  if (!globalThis.indexedDB) return null;
+  let next = Date.now() * 1000;
+  const first = next;
+  const db = new Promise((ok, no) => {
+    const r = indexedDB.open(`${name}-registro`, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("eventos");
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => no(r.error);
+  });
+  db.catch(() => {});
+  const store = async (mode) => (await db).transaction("eventos", mode).objectStore("eventos");
+  const done = (req) => new Promise((ok, no) => { req.onsuccess = () => ok(req.result); req.onerror = () => no(req.error); });
+  return {
+    put(e) { const k = next++; store("readwrite").then((s) => { s.put(e, k); }).catch(() => {}); return k; },
+    async drop(keys) { const s = await store("readwrite"); for (const k of keys) s.delete(k); },
+    async takeOld() {
+      const range = IDBKeyRange.upperBound(first, true);
+      const old = await done((await store("readonly")).getAll(range));
+      if (old.length) await done((await store("readwrite")).delete(range));
+      return old;
+    }
+  };
+}
 
 /**
  * @typedef {object} LogStoreDeps
@@ -38,6 +70,7 @@ const RECENT_CAP = 5000;
  * @property {(o: { dir: string, name: string, text: string, keepalive?: boolean }) => Promise<{ ok: boolean, status: number|null, message: string|null }>} [rawUpload]
  *   v1.1.11 (#3): subida directa a la ruta `upload` de Foundry (para saber el estado HTTP de un fallo y para el último lote
  *   al cerrar la pestaña). Sin ella (Node), no se usa.
+ * @property {ReturnType<typeof idbJournal>} [journal]  v1.1.20 (#11): copia de lo pendiente en el navegador
  */
 
 export class LogStore {
@@ -46,6 +79,8 @@ export class LogStore {
     this.d = deps;
     this.pending = [];
     this.recent = [];
+    this.keys = new Map(); // v1.1.20 (#11): evento → clave de su copia
+    this.recovered = false;
     this.seq = 0;
     this.dirs = new Set();
     this.queue = Promise.resolve();
@@ -76,9 +111,32 @@ export class LogStore {
   add(entry) {
     if (!V117.shouldLog(entry, this.config())) { this.stats.filtered++; return false; }
     this.pending.push(entry);
+    this.keep(entry);
     this.recent.push(entry);
     if (this.recent.length > RECENT_CAP) this.recent.splice(0, this.recent.length - RECENT_CAP);
     return true;
+  }
+
+  /** v1.1.20 (#11): copia en el navegador hasta que el evento esté guardado en el servidor. */
+  keep(entry) { try { const k = this.d.journal?.put(entry); if (k != null) this.keys.set(entry, k); } catch (err) { /* sin copia */ } }
+  /** Guardados en el servidor: se quita su copia. */
+  saved(batch) {
+    const ks = batch.map((e) => this.keys.get(e)).filter((k) => k != null);
+    for (const e of batch) this.keys.delete(e);
+    if (ks.length) this.d.journal?.drop(ks)?.catch?.(() => {});
+  }
+  /** Lo que una sesión anterior no llegó a guardar vuelve a la cola, una vez por sesión. @returns {Promise<number>} */
+  async recover() {
+    if (this.recovered || !this.d.journal) return 0;
+    this.recovered = true;
+    let old = [];
+    try { old = await withTimeout(this.d.journal.takeOld(), 10000, "IndexedDB"); } catch (err) { return 0; }
+    if (!old.length) return 0;
+    const e = { t: Date.now(), iso: new Date().toISOString(), type: "log-recovered", events: old.length, from: old[0]?.iso ?? null, to: old.at(-1)?.iso ?? null, note: "eventos que la sesión anterior de GM-Auto no llegó a guardar" };
+    for (const x of [...old, e]) this.keep(x);
+    this.recent.push(e);
+    this.pending.unshift(...old, e);
+    return old.length;
   }
 
   /** Eventos de esta sesión (memoria) más los pendientes: para el informe. */
@@ -131,14 +189,14 @@ export class LogStore {
     const text = V117.toJsonArray(batch);
     const file = new File([text], p.name, { type: "application/json" });
     let res;
-    try { res = await FP.upload("data", p.dayDir, file, {}, { notify: false }); } catch (err) { res = { status: "error", message: String(err?.message ?? err) }; }
+    try { res = await withTimeout(FP.upload("data", p.dayDir, file, {}, { notify: false }), this.d.uploadTimeoutMs ?? UPLOAD_TIMEOUT_MS, "la subida no responde"); } catch (err) { res = { status: "error", message: String(err?.message ?? err) }; }
     if (res === false || res?.status === "error") {
       // v1.1.11 (#3): FilePicker solo devuelve `false`; una subida directa del mismo lote dice el estado HTTP. Si esa
       // funciona, el lote queda guardado igualmente.
       let http = null;
       if (this.d.rawUpload) {
         try {
-          http = await this.d.rawUpload({ dir: p.dayDir, name: p.name, text });
+          http = await withTimeout(this.d.rawUpload({ dir: p.dayDir, name: p.name, text }), this.d.uploadTimeoutMs ?? UPLOAD_TIMEOUT_MS, "la subida no responde");
           if (http?.ok) { this.stats.chunks++; this.stats.rawSaves = (this.stats.rawSaves ?? 0) + 1; return; }
         } catch (err) { http = { ok: false, status: null, message: String(err?.message ?? err) }; }
       }
@@ -190,6 +248,7 @@ export class LogStore {
   /** Vuelca lo pendiente. Se encadena: nunca dos escrituras a la vez. */
   flush() {
     this.queue = this.queue.then(async () => {
+      if (this.d.isExecutor()) await this.recover(); // v1.1.20 (#11)
       if (!this.pending.length || !this.d.isExecutor()) return;
       const t0 = Date.now();
       let mode = await this.resolveMode();
@@ -246,6 +305,7 @@ export class LogStore {
           if (lost) this.recent.push({ t: Date.now(), iso: new Date().toISOString(), type: "log-trimmed", lost, note: "registro en el ajuste del mundo lleno: se pierden los más antiguos" });
         }
         this.stats.written += batch.length;
+        this.saved(batch); // v1.1.20 (#11)
       } catch (err) {
         this.stats.failures++;
         console.error(`${this.d.MOD} | no se pudo guardar el registro`, err);
