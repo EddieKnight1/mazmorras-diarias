@@ -36,6 +36,7 @@ import * as V119 from "../rules/v119.mjs"; // v1.1.9
 import * as Refunds from "./refunds.mjs"; // v1.1.9 (#1)
 import { penaltyOfText } from "../rules/creature-rules.mjs"; // v1.1.15
 import { interposeShieldOn } from "./v1119.mjs"; // v1.1.19 (#9)
+import * as V1121 from "../rules/v1121.mjs"; // v1.1.21
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const list = (coll) => (coll ? (Array.isArray(coll) ? coll : coll.contents ?? [...coll]) : []);
@@ -641,7 +642,8 @@ export function initCombat(ctx) {
         "usage-dialog": "pc-usage-dialog", "charmed-denied": "pc-charmed-denied", // v1.1.16
         "foreign-dialog": "pc-foreign-dialog", "rider-retarget": "pc-rider-retarget", // v1.1.17
         "cast-cost": "pc-cast-cost", "use-no-charges": "pc-use-no-charges", "use-warning": "pc-use-warning", "damage-type": "pc-damage-type", // v1.1.19
-        "turn-clock": "pc-turn-clock", disengage: "pc-disengage", "range-warning": "pc-range-warning", "oa-damage-late": "pc-oa-damage-late" }; // v1.1.19
+        "turn-clock": "pc-turn-clock", disengage: "pc-disengage", "range-warning": "pc-range-warning", "oa-damage-late": "pc-oa-damage-late",
+        zephyr: "pc-zephyr", "target-choice": "pc-target-choice" }; // v1.1.21 // v1.1.19
       // v1.1.6 (#3): una nota desconocida se registra (antes se descartaba sin rastro).
       const type = KINDS[data.kind] ?? "pc-note-unknown";
       const clean = {};
@@ -872,6 +874,7 @@ export function initCombat(ctx) {
       if (bypass.has(activity.uuid)) { bypass.delete(activity.uuid); return undefined; }
       const ec = economyContext(actor);
       if (!ec) return undefined;
+      const zephyr = V1121.isZephyr({ identifier: identifierOf(item), name: item?.name, originalName: item?.flags?.babele?.originalName }); // v1.1.21: es para uno mismo, esté marcado quien esté
       // v1.1.1 (punto 2): ataque de oportunidad lanzado por el módulo: es la reacción del PJ (fuera de su turno).
       if (oaUses.has(activity.uuid)) {
         oaUses.delete(activity.uuid);
@@ -895,7 +898,7 @@ export function initCombat(ctx) {
       {
         const tk = tokenOfActor(actor);
         const rg = activity.range ?? {};
-        if (inDungeon(tk?.parent) && V119.needsTarget({ affectsType: activity.target?.affects?.type ?? "", count: activity.target?.affects?.count ?? null,
+        if (!zephyr && inDungeon(tk?.parent) && V119.needsTarget({ affectsType: activity.target?.affects?.type ?? "", count: activity.target?.affects?.count ?? null,
           rangeUnits: rg.units ?? item?.system?.range?.units ?? "", template: activity.target?.template?.type ?? "", targets: game.user?.targets?.size ?? 0, activityType: activity.type })) {
           clientNote("no-target", { pc: actor.name, item: item?.name ?? null, activity: activity?.name ?? activity?.type, why: "sin objetivo marcado", mode });
           ui.notifications.warn(`${item?.name ?? "Acción"}: marca antes a quién va dirigido (si es para ti, márcate a ti mismo). No se ha gastado nada.`);
@@ -903,7 +906,7 @@ export function initCombat(ctx) {
         }
       }
       // v1.1.0 (punto 13): alcance, objetivo aliado y número de objetivos (mismo ajuste que la economía).
-      const vc = useCheck(activity, item, actor);
+      const vc = zephyr ? null : useCheck(activity, item, actor);
       if (vc && !vc.ok) {
         // v1.1.2 (punto 6): el aviso deja rastro en el log (motivo, distancia y de dónde sale el alcance).
         clientNote("use-blocked", { pc: actor.name, item: item?.name ?? null, activity: activity?.name ?? activity?.type, why: vc.why, distFt: vc.distFt ?? null, reachFt: vc.reach?.ft ?? null, reachSource: vc.reach?.source ?? null, mode });
@@ -918,7 +921,11 @@ export function initCombat(ctx) {
       }
       const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: ec.isTurn });
       // v1.1.10 (#15, log del 12/12 23:08:45): una poción cuenta como acción adicional (2024) aunque la ficha diga otra cosa.
-      const use = { activation: V1110.economyActivation({ activation: activity.activation?.type, itemType: item?.type, consumableType: item?.system?.type?.value }),
+      // v1.1.21 (#7): un conjuro cobra al menos su tiempo de lanzamiento (Golpe de céfiro salía gratis: su actividad es la del daño).
+      const consume = usage && typeof usage === "object" ? usage.consume : undefined;
+      const casts = zephyr || (activity.consumption?.spellSlot && consume !== false && consume?.spellSlot !== false) || list(activity.consumption?.targets).some((t) => ["itemUses", "activityUses"].includes(t?.type));
+      const activation = V1121.castActivation({ itemType: item?.type, level: item?.system?.level, activityActivation: activity.activation?.type ?? "", itemActivation: item?.system?.activation?.type ?? (zephyr ? "bonus" : ""), casts });
+      const use = { activation: V1110.economyActivation({ activation, itemType: item?.type, consumableType: item?.system?.type?.value }),
         isWeaponAttack: isWeaponAttack(activity, item) || !!V1111.unarmedOption({ itemIdentifier: identifierOf(item), itemName: `${item?.name ?? ""} ${item?.flags?.babele?.originalName ?? ""}`, activityName: activity?.name, activityIdentifier: activity?.identifier }), // v1.1.11 (#7)
         isLight: isLight(item), identifier: identifierOf(item) };
       // v1.1.19: el Arma de aliento 2024 sustituye a uno de los ataques de la acción de Atacar, no a la acción entera.
@@ -1012,17 +1019,22 @@ export function initCombat(ctx) {
     }
     // v1.0.0: una actividad de Correr (Dash, p. ej. en Acción astuta) duplica el movimiento del turno.
     // v1.0.2: también "esprintar"/"sprint".
-    if (P.isDashUse({ name: activity?.name, itemName: itemOf(activity)?.name, identifier: activity?.identifier })) p.next = { ...p.next, dash: (p.next.dash || 0) + 1 };
+    if (P.isDashUse({ name: activity?.name, itemName: itemOf(activity)?.name, identifier: activity?.identifier })) p.next = { ...p.next, dash: (p.next.dash || 0) + 1, ...(p.next.speedBonusFt ? { bonusDash: (p.next.bonusDash || 0) + 1 } : {}) };
     // v1.1.6 (#19): Esconderse de Acción astuta (o una actividad de Esconderse): la tirada de Sigilo que la sigue no se cobra otra vez.
     if (P116.isHideUse({ name: activity?.name, itemName: itemOf(activity)?.name })) p.next = { ...p.next, hidePaid: p.kind ?? "action" };
     // v1.1.0 (punto 8): Retirarse: este turno no provoca ataques de oportunidad.
     if (G.isDisengageUse({ name: activity?.name, itemName: itemOf(activity)?.name, identifier: itemOf(activity)?.system?.identifier })) p.next = { ...p.next, disengaged: true };
+    if (V1121.stepRider({ activityName: activity?.name })) p.next = { ...p.next, stepRiderUsed: true }; // v1.1.21 (#1)
     // v1.0.2: conjuro o actividad de teletransporte (Paso brumoso, Puerta dimensional…): el siguiente movimiento no cuenta.
     {
       const tpFt = P.teleportRangeFt({ type: activity?.type, name: activity?.name, itemName: itemOf(activity)?.name, identifier: itemOf(activity)?.system?.identifier,
         rangeFt: Number(activity?.range?.value ?? itemOf(activity)?.system?.range?.value) || null, units: activity?.range?.units ?? itemOf(activity)?.system?.range?.units });
       if (tpFt > 0) {
-        p.next = { ...p.next, teleportFt: tpFt };
+        // v1.1.21 (#1): el permiso sabe de dónde sale y si la animación ya movió el token antes de llegar aquí.
+        const tk = tokenOfActor(a), g = tk ? preGrants.get(tk.id) : null;
+        if (tk) preGrants.delete(tk.id);
+        p.next = { ...p.next, teleportFt: g?.movedAt ? 0 : tpFt, teleport: { ft: tpFt, x: g?.x ?? tk?.x ?? null, y: g?.y ?? tk?.y ?? null, movedAt: g?.movedAt ?? null },
+          ...(V1121.isMistyStep({ identifier: itemOf(activity)?.system?.identifier, name: `${itemOf(activity)?.name ?? ""} ${activity?.name ?? ""}` }) ? { mistyCast: true, stepRiderUsed: false } : {}) };
         ui.notifications.info(`${cbt.name}: mueve el token hasta ${tpFt} ft en línea recta; no gasta movimiento.`);
       }
     }
@@ -1109,6 +1121,17 @@ export function initCombat(ctx) {
 
   /* ======================= Movimiento en el turno (v1.0.0) ======================= */
   const FREE_MOVES = new Set(["teleport", "displace", "blink"]);
+  const preGrants = new Map(); // v1.1.21 (#1): tokenId → { ft, x, y, at, movedAt }: teletransporte que se está lanzando
+  /** Último hook antes de usar: el lanzamiento sigue adelante. Si después se cancela, no vale para andar: solo para el teletransporte. */
+  function onPreUseTeleport(activity) {
+    try {
+      const item = itemOf(activity), actor = activity?.actor ?? item?.actor;
+      if (game.user.isGM || actor?.type !== "character" || !actor.isOwner) return;
+      const tok = tokenOfActor(actor);
+      const ft = P.teleportRangeFt({ type: activity?.type, name: activity?.name, itemName: item?.name, identifier: item?.system?.identifier, rangeFt: Number(activity?.range?.value ?? item?.system?.range?.value) || null, units: activity?.range?.units ?? item?.system?.range?.units });
+      if (ft > 0 && inDungeon(tok?.parent)) preGrants.set(tok.id, { ft, x: tok.x, y: tok.y, at: Date.now(), movedAt: null });
+    } catch (err) { console.warn(`${MOD} | teletransporte`, err); }
+  }
   const pendingMove = new Map(); // tokenId → { cost, stood, over, limit, used, why }
 
   function speedFor(actor, action = "walk") {
@@ -1222,15 +1245,21 @@ export function initCombat(ctx) {
       if (!ec?.isTurn || !ec.combat.started) return null;
       const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: true });
       const { ft, free, action } = moveCostFt(doc, changes, options);
-      // v1.0.2: tras un conjuro de teletransporte (Paso brumoso…), el siguiente movimiento en línea recta hasta su alcance
-      // no cuenta (antes había que saber elegir la acción de movimiento de teletransporte del token).
-      if ((Number(eco.teleportFt) || 0) > 0) {
-        // v1.1.17 (#3): también si el movimiento ya viene como teletransporte (lo mueve la animación del conjuro). Antes salía de aquí
-        // sin avisar al ejecutor ni gastar el permiso: ataque de oportunidad, y el siguiente movimiento a pie salía gratis.
-        const tp = straightFt(doc, changes);
-        if (tp !== null && (free || tp <= eco.teleportFt + 0.01)) {
-          pendingMove.set(doc.id, { cost: 0, teleport: true, ft: tp, at: Date.now() });
-          if (options && typeof options === "object") options[MOD] = { ...(options[MOD] ?? {}), teleport: true }; // v1.1.2 (punto 27): el ejecutor no hace AO
+      // v1.1.21 (#1): un lanzamiento cubre todos sus movimientos hasta su alcance, contados desde donde se lanzó; y todo movimiento con la
+      // acción de teletransporte se marca para GM-Auto, aunque el permiso no se haya guardado todavía (lo mueve la animación).
+      {
+        const pre = preGrants.get(doc.id), early = pre && Date.now() - pre.at < 20000 ? pre : null;
+        const byProgram = options?.movement?.[doc.id]?.method === "api" || (!options?.movement?.[doc.id] && options?.animate === false);
+        const saved = eco.teleport?.ft ? eco.teleport : Number(eco.teleportFt) > 0 ? { ft: Number(eco.teleportFt), x: doc.x, y: doc.y, movedAt: null } : null;
+        const grant = early && (free || byProgram) ? early : saved;
+        const step = straightFt(doc, changes);
+        const from = grant && Number.isFinite(grant.x) && Number.isFinite(grant.y) ? straightFt({ parent: doc.parent, x: grant.x, y: grant.y }, { x: changes.x ?? doc.x, y: changes.y ?? doc.y }) : step;
+        const tm = V1121.teleportMove({ grant, fromOriginFt: from, stepFt: step, free });
+        if (tm.kind === "too-far") return { block: true, why: `No puedes moverte ahí: ${tm.why}. Elige una casilla más cercana.` };
+        if (tm.kind === "teleport") {
+          if (grant === early && early) early.movedAt ??= Date.now();
+          pendingMove.set(doc.id, { cost: 0, teleport: true, granted: !!saved && grant === saved, again: !!grant?.movedAt, ft: step, at: Date.now() });
+          if (options && typeof options === "object") options[MOD] = { ...(options[MOD] ?? {}), teleport: true };
           return null;
         }
       }
@@ -1241,7 +1270,7 @@ export function initCombat(ctx) {
         return null;
       }
       const speed = speedFor(actor, action);
-      const limit = speed * (1 + (eco.dash || 0));
+      const limit = V1121.moveLimit({ speed, dash: eco.dash, bonusFt: action === "walk" ? eco.speedBonusFt : 0, bonusDash: eco.bonusDash }); // v1.1.21 (#7)
       const prone = !!actor.statuses?.has?.("prone") && !eco.stood;
       const stand = prone ? Math.floor(speed / 2) : 0;
       const used = Number(eco.moveFt) || 0;
@@ -1281,7 +1310,7 @@ export function initCombat(ctx) {
       return;
     }
     if (p.teleport) {
-      try { await ec.cbt.setFlag(MOD, "economy", { ...eco, teleportFt: 0 }); } catch (err) { console.warn(`${MOD} | teletransporte: no se pudo anotar`, err); }
+      if (p.granted) try { await ec.cbt.setFlag(MOD, "economy", { ...eco, teleportFt: 0, teleport: eco.teleport ? { ...eco.teleport, movedAt: eco.teleport.movedAt ?? p.at } : null }); } catch (err) { console.warn(`${MOD} | teletransporte: no se pudo anotar`, err); }
       ChatMessage.implementation.create({ speaker: { alias: "Mazmorra" }, content: `<p><i>${esc(doc.name)} se teletransporta ${p.ft} ft (no gasta movimiento).</i></p>` });
       return;
     }
@@ -1305,7 +1334,7 @@ export function initCombat(ctx) {
     const eco = P.currentEconomy(ec.cbt.getFlag(MOD, "economy"), { turnKey: ec.turnKey, isTurn: true });
     const chk = P.economyCheck(eco, { activation: kind === "bonus" ? "bonus" : "action", isWeaponAttack: false }, { isTurn: true });
     if (!chk.ok && S("economyMode", "soft") !== "off") { ui.notifications.warn(`Correr: ${chk.why}.`); return null; }
-    const next = { ...(chk.next ?? eco), dash: (eco.dash || 0) + 1 };
+    const next = { ...(chk.next ?? eco), dash: (eco.dash || 0) + 1, ...(eco.speedBonusFt ? { bonusDash: (eco.bonusDash || 0) + 1 } : {}) };
     await ec.cbt.setFlag(MOD, "economy", next);
     const speed = speedFor(actor);
     const txt = `${actor.name} corre (${kind === "bonus" ? "acción adicional" : "acción"}): movimiento ${next.moveFt || 0}/${speed * (1 + next.dash)} ft.`;
@@ -1575,6 +1604,7 @@ export function initCombat(ctx) {
     // v1.1.3 (#6): el modo se decide DESPUÉS de la economía (onPreUse crea `pending` con lightExtra: ataque extra de arma
     // Ligera / Nick → "offhand"); antes se decidía antes y el ataque de Nick se preparaba como principal.
     Hooks.on("dnd5e.preUseActivity", (activity, usage) => onPreUseMode(activity, usage));
+    Hooks.on("dnd5e.preUseActivity", (activity) => { onPreUseTeleport(activity); }); // v1.1.21 (#1)
     Hooks.on("dnd5e.postUseActivity", (activity) => { onPostUse(activity); });
     Hooks.on("createChatMessage", (msg) => { try { rememberAttack(msg); } catch (err) { /* nada */ } });
     Hooks.on("dnd5e.preRollDamage", (config, dialog) => bonusCritDefault(config, dialog));
@@ -2059,7 +2089,7 @@ export function initCombat(ctx) {
       const speed = speedFor(actor);
       // v1.0.2: por qué la velocidad es menor que la de la ficha, y teletransporte pendiente.
       const why = P.speedExplain(speedBreakdown(actor));
-      const txt = `${ec.isTurn ? "Tu turno" : "No es tu turno"} · ${P.economyText(eco, { attacksPerAction: P.attacksPerAction(actorFeatureIds(actor)) })} · movimiento ${eco.moveFt || 0}/${speed * (1 + (eco.dash || 0))} ft`
+      const txt = `${ec.isTurn ? "Tu turno" : "No es tu turno"} · ${P.economyText(eco, { attacksPerAction: P.attacksPerAction(actorFeatureIds(actor)) })} · movimiento ${eco.moveFt || 0}/${V1121.moveLimit({ speed, dash: eco.dash, bonusFt: eco.speedBonusFt, bonusDash: eco.bonusDash })} ft`
         + `${eco.teleportFt > 0 ? ` · teletransporte pendiente: ${eco.teleportFt} ft` : ""}${why ? ` · ${why}` : ""}`;
       ui.notifications.info(txt);
       return txt;

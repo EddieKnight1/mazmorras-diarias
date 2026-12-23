@@ -2,6 +2,34 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/). Versiones con [SemVer](https://semver.org/lang/es/).
 
+## [1.1.21] - 2026-12-23
+
+Backlog 1.1.21 (`claude/backlog-1.1.21.md`), puntos 1 a 10. Arreglos de la partida del 22/12 con la 1.1.20. **Sin probar en Foundry.**
+
+### Added
+- ***Zephyr Strike* (Golpe de céfiro):** mientras te concentras, tu movimiento no provoca ataques de oportunidad. Antes de un ataque con
+  arma en tu turno, una ventana ofrece el golpe, una vez por lanzamiento: ventaja, +1d8 de fuerza si impacta (2d8 en un crítico) y +30 ft.
+- **CAT, Cauldron, Gambit's Premades y MISC** pueden seguir encendidos: no actúan sobre quien está dentro de la mazmorra. Se apartan por
+  actor y escena, sin cambiar sus ajustes. Si una versión no se puede apartar, sale un aviso al GM.
+- ***Hex*, *Hunter's Mark* y *Sneak Attack* de Cauldron** funcionan con la regla del módulo, sin modificar la ficha. Al entrar, el GM recibe
+  la lista de los demás objetos de Cauldron que no harán nada en la mazmorra.
+- *Misty Step* ofrece los efectos de *Steps of the Fey* al lanzarlo.
+
+### Changed
+- **Un ataque, un objetivo:** si atacas con varios marcados, eliges a quién. Antes el daño iba a todos.
+- *Taunting Step* y *Refreshing Step* se paran, sin gastar nada, si no has lanzado *Misty Step* en ese turno, y se ofrece lanzarlo.
+- La ventana de reacción avisa de que el ataque es crítico y dice qué hace cada opción. El chat dice si sigue siéndolo y por qué.
+- Un conjuro cobra al menos su tiempo de lanzamiento. *Zephyr Strike* salía gratis.
+- Un teletransporte más largo que su alcance se para con un aviso.
+
+### Fixed
+- *Hex* y *Hunter's Mark* no hacían daño al mover la marca con otra copia del conjuro de la misma ficha.
+- *Silvery Barbs* quitaba el crítico contra un objetivo paralizado o inconsciente a 5 ft.
+- Una criatura perdía su turno, y el combate se paraba unos 25 s, cuando otra moría en el suyo.
+- Un teletransporte que mueve el token en dos pasos, o antes de guardarse el permiso, provocaba un ataque de oportunidad.
+- Destrabarse, un teletransporte sin gastar o una Ráfaga de golpes a medias pasaban al turno siguiente.
+- Pociones bebidas como reacción: se aplican los efectos añadidos del Taller de pociones si este ofrece `applyConsumption`.
+
 ## [1.1.20] - 2026-12-22
 
 Backlog 1.1.20 (`claude/backlog-1.1.20.md`). Arreglos de las partidas del 21 y 22/12 con la 1.1.19. **Sin probar en Foundry.**

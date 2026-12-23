@@ -49,6 +49,7 @@ export function parseOrigin(origin) {
  * @returns {boolean}
  */
 export function markOnTarget({ targetEffects = [], casterId, itemIds = [], concentrations = [] } = {}) {
+  const concUuids = new Set(list(concentrations).map((c) => c?.uuid).filter(Boolean)); // v1.1.21 (#5)
   const items = new Set(list(itemIds).filter(Boolean));
   const liveConc = list(concentrations).filter((c) => c && (!items.size || items.has(c.itemId)));
   if (!liveConc.length) return false;
@@ -57,6 +58,7 @@ export function markOnTarget({ targetEffects = [], casterId, itemIds = [], conce
   for (const e of list(targetEffects)) {
     if (!e) continue;
     if (e.uuid && deps.has(e.uuid)) return true;
+    if (e.concOf && concUuids.has(e.concOf)) return true; // enlace que pone el módulo: vale aunque la marca venga de otra copia del conjuro
     const o = parseOrigin(e.origin);
     if (o.actorId && casterId && o.actorId !== casterId) continue;
     if (o.effectId && concIds.has(o.effectId)) return true;

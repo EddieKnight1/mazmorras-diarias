@@ -171,7 +171,7 @@ export function initV111(ctx) {
       for (const t of info.token.parent.tokens) {
         // v1.1.17 (#2): ni quien la lanza ni su concentración, que sale del mismo objeto (se borraba y la marca nueva moría con ella).
         if (!t.actor || t.actor.id === actor.id || t.actor.id === src.actor.id) continue;
-        const ids = list(t.actor.effects).filter((e) => e.origin === effect.origin && !effStatuses(e).includes("concentrating")).map((e) => e.id);
+        const ids = list(t.actor.effects).filter((e) => (e.origin === effect.origin || (effect.flags?.[MOD]?.concOf && e.flags?.[MOD]?.concOf === effect.flags[MOD].concOf)) && !effStatuses(e).includes("concentrating")).map((e) => e.id);
         if (ids.length) { await t.actor.deleteEmbeddedDocuments("ActiveEffect", ids, { [MOD]: { v111: true } }).catch(() => {}); removed.push(`${t.name} (${ids.length})`); }
       }
       // v1.1.9 (#10): un registro por movimiento (antes, uno por cada efecto «Maleficio: …» del nuevo objetivo).

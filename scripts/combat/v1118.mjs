@@ -6,6 +6,7 @@
 
 import * as V from "../rules/v1118.mjs";
 import { bonusDisengage, feetLeft } from "../rules/v1120.mjs";
+import { moveLimit } from "../rules/v1121.mjs";
 import * as P from "./pure.mjs";
 import { setTargets } from "./engine.mjs";
 import { inDungeon } from "../dungeon/scope.mjs";
@@ -125,7 +126,7 @@ export function initV1118(ctx) {
     await ctx.say(tok.parent, `<p><b>${esc(tok.name)}</b> esquiva hasta el inicio de su siguiente turno.</p>`);
     return { ok: true };
   }
-  const leftOf = (actor, eco) => feetLeft({ speedFt: ctx.speedOf?.(actor) ?? 30, moveFt: eco.moveFt, dash: eco.dash });
+  const leftOf = (actor, eco) => feetLeft({ speedFt: moveLimit({ speed: ctx.speedOf?.(actor) ?? 30, dash: eco.dash, bonusFt: eco.speedBonusFt, bonusDash: eco.bonusDash }), moveFt: eco.moveFt, dash: 0 }) // v1.1.21;
   function disengageText(actor, eco) {
     const left = leftOf(actor, eco);
     return left > 0 ? `${actor.name} se destraba: puedes moverte ${left} ft este turno sin provocar ataques de oportunidad.` : `${actor.name} se destraba, pero no te queda movimiento este turno.`;

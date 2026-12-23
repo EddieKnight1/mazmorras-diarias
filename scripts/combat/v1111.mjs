@@ -23,6 +23,7 @@
 import { saveDcOf } from "../rules/v1113.mjs"; // v1.1.13
 import { inDungeon } from "../dungeon/scope.mjs";
 import * as V1111 from "../rules/v1111.mjs";
+import * as V1121 from "../rules/v1121.mjs"; // v1.1.21
 import * as V1119 from "../rules/v1119.mjs"; // v1.1.19 (#1): pociones de reacción
 import { freeFeat } from "./v1119.mjs"; // v1.1.19 (#4)
 import * as V1112 from "../rules/v1112.mjs"; // v1.1.12
@@ -98,6 +99,7 @@ export function initV1111(ctx) {
   }
   async function spendResource(actor, res) {
     if (res.kind === "potion") {
+      await ctx.potionExtras?.(actor, res.item); // v1.1.21 (#4): antes de borrarla
       if (res.drink.remove) await actor.deleteEmbeddedDocuments("Item", [res.item.id], { [MOD]: { v1119: "potion" } });
       else await res.item.update(res.drink.update, { [MOD]: { v1119: "potion" } });
       return true;
@@ -213,7 +215,7 @@ export function initV1111(ctx) {
    * Un PNJ acierta a un PJ. Ofrece Shield (objetivo), Cutting Words y Silvery Barbs (cualquiera a 60 ft que vea al atacante).
    * @returns {Promise<{ hit: boolean, total: number, ac: number, used: string[] }>}
    */
-  async function onHit({ scene, attacker, target, total, ac, natural = null, execId, via = "midi" }) {
+  async function onHit({ scene, attacker, target, total, ac, natural = null, crit = false, autoCrit = false, execId, via = "midi" }) {
     attacker ??= { id: null, name: "el atacante", actor: null, noToken: true }; // v1.1.12 (#3): sin token del atacante, las reacciones del objetivo siguen ofreciéndose
     let state = { hit: true, total: Number(total) || 0, ac: Number(ac) || 10, used: [], natural: natural == null ? null : Number(natural) };
     if (!isExec() || !inDungeon(scene) || !ctx.isPC(target) || S("pcReactions", true) === false) return state;
@@ -223,9 +225,9 @@ export function initV1111(ctx) {
     for (const r of rs) {
       if (!state.hit) break;
       const isTarget = r.token.id === target.id;
-      const html = `<p><b>${esc(attacker.name)}</b> ${isTarget ? "te acierta" : `acierta a <b>${esc(target.name)}</b>`} con un ataque (<b>${state.total}</b> contra CA ${state.ac}).</p><p>¿Usas tu reacción?</p>`
-        + r.options.map((o) => `<p>· <b>${esc(labelOf(o))}</b>: ${esc(describe(o, r.actor))}</p>`).join("");
-      await ctx.addEvent({ type: "pc-reaction-offer", trigger: "impacto", pc: r.actor.name, attacker: attacker.name, target: target.name, offered: r.options.map((o) => o.rule.id), execId });
+      const html = `<p><b>${esc(attacker.name)}</b> ${isTarget ? "te acierta" : `acierta a <b>${esc(target.name)}</b>`} con un ataque${crit ? " <b>crítico</b>" : ""} (<b>${state.total}</b> contra CA ${state.ac}).</p><p>¿Usas tu reacción?</p>`
+        + r.options.map((o) => { const c = V1121.critNote(o.rule.id, { crit, auto: autoCrit }); return `<p>· <b>${esc(labelOf(o))}</b>: ${esc(describe(o, r.actor))}${c ? ` <i>${esc(c)}</i>` : ""}</p>`; }).join(""); // v1.1.21 (#2)
+      await ctx.addEvent({ type: "pc-reaction-offer", trigger: "impacto", ...(crit ? { crit: true } : {}), pc: r.actor.name, attacker: attacker.name, target: target.name, offered: r.options.map((o) => o.rule.id), execId });
       const ans = await ask(r, { title: "Reacción", html, combat });
       const opt = ans.answered ? r.options.find((o) => o.rule.id === ans.button) : null;
       if (!opt) { await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, used: false, decision: ans.answered ? (ans.closed ? "no (cierra la ventana)" : "no") : ans.timedOut ? "sin respuesta" : ans.why ?? "sin jugador", shown: ans.shown ?? null, ms: ans.ms ?? null, trigger: "impacto", execId }); continue; }
@@ -257,9 +259,13 @@ export function initV1111(ctx) {
       }
       state.hit = V1111.stillHits({ total: state.total, ac: state.ac, natural });
       state.used.push(opt.rule.id);
-      await ctx.addEvent({ type: "pc-reaction", pc: r.actor.name, feature: opt.rule.id, item: opt.item.name, used: true, trigger: "impacto", attacker: attacker.name, target: target.name,
+      // v1.1.21 (#2): si el ataque era crítico, se dice siempre en qué queda.
+      const wasCrit = crit, critNow = wasCrit && state.hit && (autoCrit || opt.rule.id !== "silvery-barbs" || natural === 20);
+      const critText = V1121.critOutcome({ wasCrit, hit: state.hit, crit: critNow, natural, auto: autoCrit });
+      await ctx.addEvent({ type: "pc-reaction", ...(wasCrit ? { critBefore: true, critAfter: critNow } : {}), pc: r.actor.name, feature: opt.rule.id, item: opt.item.name, used: true, trigger: "impacto", attacker: attacker.name, target: target.name,
         totalBefore: before, total: state.total, ac: state.ac, hit: state.hit, detail, resource: res.kind === "slot" ? `espacio ${res.key}` : res.kind === "none" ? null : `${res.item?.name ?? "usos"}`, via, execId });
-      await ctx.say(scene, `<p><i>${esc(r.actor.name)} usa ${esc(labelOf(opt))} (${esc(detail)}): el ataque de ${esc(attacker.name)} ${state.hit ? "sigue impactando" : "<b>falla</b>"}.</i></p>`);
+      await ctx.say(scene, `<p><i>${esc(r.actor.name)} usa ${esc(labelOf(opt))} (${esc(detail)}): el ataque de ${esc(attacker.name)} ${state.hit ? "sigue impactando" : "<b>falla</b>"}${critText ? ` y ${esc(critText)}` : ""}.</i></p>`);
+      if (wasCrit) crit = critNow;
     }
     return state;
   }
@@ -415,7 +421,12 @@ export function initV1111(ctx) {
           const attacker = attackerOf(wf, tDoc.parent); // v1.1.12 (#3)
           const natural = (() => { try { return wf.attackRoll?.d20?.total ?? wf.attackRoll?.dice?.[0]?.total ?? null; } catch (err) { return null; } })();
           const ac = Number(tDoc.actor.system?.attributes?.ac?.value) || 10;
-          const res = await onHit({ scene: tDoc.parent, attacker, target: tDoc, total: wf.attackTotal ?? wf.attackRoll?.total, ac, natural, execId: `${wf.id}|${tDoc.id}`, via: "midi" });
+          const res = await onHit({ scene: tDoc.parent, attacker, target: tDoc, total: wf.attackTotal ?? wf.attackRoll?.total, ac, natural, crit: !!wf.isCritical, execId: `${wf.id}|${tDoc.id}`, via: "midi" });
+          // v1.1.21 (#2): si resuelve Midi, Púas plateadas también quita el crítico (un solo objetivo: el crítico es de toda la tirada).
+          if (res.hit && wf.isCritical && res.used.includes("silvery-barbs") && Number(res.natural) < (Number(wf.activity?.attack?.critical?.threshold) || 20) && docsOf(wf.hitTargets).length === 1) {
+            wf.isCritical = false;
+            await ctx.addEvent({ type: "crit-cancelled", npc: attacker?.name ?? null, target: tDoc.name, why: `Púas plateadas: d20 ${res.natural}`, via: "midi" });
+          }
           if (!res.hit) {
             for (const set of [wf.hitTargets, wf.hitTargetsEC]) {
               if (!set) continue;

@@ -107,6 +107,11 @@ export function initV1119(ctx) {
     if (m.item.type === "feat" && m.item.system?.identifier === "shield-master" && ["save", "utility"].includes(activity.type)) return "el golpe de escudo te lo ofrece el módulo justo después de impactar cuerpo a cuerpo en tu turno (empujar 5 ft o derribar). No hace falta usarlo";
     const mark = !!ctx.v114()?.isMarkSpell(m.item);
     // Con el modo «si impacta», el daño de la marca lo suma el ejecutor en cada impacto (decisión del usuario, 18/12).
+    // v1.1.21 (#5): si el marcado no lleva la marca, se dice eso (a Xandor le decía «se suma solo» cuando no se sumaba).
+    if (activity.type === "damage" && mark && ctx.S("playerDamageMode", "hit") !== "off" && targets.length === 1 && !ctx.isPC(targets[0]) && !ctx.v114()?.markActiveOn(m.actor, targets[0], m.item)) {
+      const dead = ctx.v114()?.deadMark?.(m.actor, targets[0]);
+      return `${targets[0].name} no lleva tu marca${dead ? ` (${dead.why})` : ""}: lánzala o muévela a esa criatura`;
+    }
     if (activity.type === "damage" && mark && ctx.S("playerDamageMode", "hit") !== "off") return "su daño se suma solo en cada impacto contra la criatura marcada. No hace falta usarlo";
     if (activity.type === "utility" && !activity.target?.template?.type) {
       const cap = V.targetCap({ count: activity.target?.affects?.count ?? m.item.system?.target?.affects?.count, targets: targets.length, text: d.text, level: m.item.system?.level, mark });

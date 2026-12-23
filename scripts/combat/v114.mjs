@@ -25,6 +25,7 @@
 //        rememberAttacker(npc, pc), startByAttack(scene, pcTok, targets, user), tokenInRegion(t, region), notice(userIds, text) }
 
 import { lostEdgeText } from "./v1120.mjs"; // v1.1.20 (#9)
+import * as V1121 from "../rules/v1121.mjs"; // v1.1.21
 import * as V1113 from "../rules/v1113.mjs"; // v1.1.13
 import { saveDcOf } from "../rules/v1113.mjs";
 import { inDungeon, inInstance, dungeonSceneOfActor, isDungeonCombat, scopeSkips } from "../dungeon/scope.mjs"; // v1.1.6 (#1)
@@ -122,6 +123,18 @@ export function initV114(ctx) {
       return { effect: e, identifier: it?.system?.identifier ?? "", originItemId: it?.id ?? null, item: it };
     });
   }
+  const familyOf = (item) => (item ? V1121.markFamily({ identifier: item.system?.identifier, name: item.name, originalName: originalName(item) }) : null);
+  const copiesOf = (actor, item) => { const f = familyOf(item); return f ? list(actor?.items).filter((i) => i.type === item.type && familyOf(i) === f) : []; };
+  /** v1.1.21 (#5): el objetivo lleva una marca de este PJ que no cuenta: el motivo, para el registro y para el jugador. */
+  function deadMark(actor, target) {
+    for (const e of list(target?.actor?.effects)) {
+      const o = V117.parseOrigin(e.origin);
+      if (o.actorId !== actor?.id) continue;
+      const item = o.itemId ? actor.items?.get?.(o.itemId) : null;
+      if (item && isMarkSpell(item) && !markActiveOn(actor, target, item)) return { spell: item.name, why: concentrationsOf(actor).some((c) => familyOf(c.item) === familyOf(item)) ? "la marca no es de la concentración actual" : "ya no te concentras en el conjuro" };
+    }
+    return null;
+  }
   const isMarkSpell = (item) => HEX_IDS.includes(String(item?.system?.identifier ?? "").toLowerCase()) || /\b(hex|maleficio|hunter'?s mark|marca del cazador)\b/i.test(`${item?.name ?? ""} ${originalName(item)}`);
 
   /**
@@ -132,11 +145,13 @@ export function initV114(ctx) {
    * o las dependencias de esa concentración (`V117.markOnTarget`).
    */
   function markActiveOn(actor, targetTok, item) {
-    const conc = concentrationsOf(actor).filter((c) => (c.originItemId && c.originItemId === item?.id) || (isMarkSpell(c.item) && isMarkSpell(item)));
+    // v1.1.21 (#5): todas las copias del conjuro en la ficha (la gratuita y la de espacios) son la misma marca.
+    const fam = familyOf(item);
+    const conc = concentrationsOf(actor).filter((c) => (c.originItemId && c.originItemId === item?.id) || (fam ? familyOf(c.item) === fam : isMarkSpell(c.item) && isMarkSpell(item)));
     if (!conc.length) return false;
-    const concentrations = conc.map((c) => ({ id: c.effect.id, itemId: c.originItemId, dependents: list(c.effect.getFlag?.("dnd5e", "dependents") ?? c.effect.flags?.dnd5e?.dependents).map((d) => d?.uuid ?? d) }));
-    const itemIds = conc.map((c) => c.originItemId).filter(Boolean).concat(item?.id ? [item.id] : []);
-    const targetEffects = list(targetTok?.actor?.effects).map((e) => ({ id: e.id, uuid: e.uuid, origin: e.origin }));
+    const concentrations = conc.map((c) => ({ id: c.effect.id, uuid: c.effect.uuid, itemId: c.originItemId, dependents: list(c.effect.getFlag?.("dnd5e", "dependents") ?? c.effect.flags?.dnd5e?.dependents).map((d) => d?.uuid ?? d) }));
+    const itemIds = [...new Set(conc.map((c) => c.originItemId).filter(Boolean).concat(item?.id ? [item.id] : [], copiesOf(actor, item).map((i) => i.id)))];
+    const targetEffects = list(targetTok?.actor?.effects).map((e) => ({ id: e.id, uuid: e.uuid, origin: e.origin, concOf: e.flags?.[MOD]?.concOf ?? null }));
     return V117.markOnTarget({ targetEffects, casterId: actor.id, itemIds, concentrations: concentrations.map((c) => ({ ...c, itemId: c.itemId ?? item?.id ?? null })) });
   }
 
@@ -147,13 +162,13 @@ export function initV114(ctx) {
    */
   function markBearers(actor, concs, scene) {
     const concIds = new Set(concs.map((c) => c.effect.id));
-    const itemUuids = new Set(concs.map((c) => c.item?.uuid).filter(Boolean));
+    const itemUuids = new Set(concs.flatMap((c) => [c.item?.uuid, ...copiesOf(actor, c.item).map((i) => i.uuid)]).filter(Boolean)), concUuids = new Set(concs.map((c) => c.effect.uuid));
     const deps = new Set(concs.flatMap((c) => list(c.effect.getFlag?.("dnd5e", "dependents") ?? c.effect.flags?.dnd5e?.dependents).map((d) => d?.uuid ?? d)));
     const out = [];
     for (const t of scene?.tokens ?? []) {
       if (!t.actor || t.actor.id === actor.id) continue;
       const marked = list(t.actor.effects).some((e) => {
-        if (deps.has(e.uuid)) return true;
+        if (deps.has(e.uuid) || concUuids.has(e.flags?.[MOD]?.concOf)) return true;
         const o = V117.parseOrigin(e.origin);
         return (o.actorId === actor.id && o.effectId && concIds.has(o.effectId)) || [...itemUuids].some((u) => String(e.origin ?? "").startsWith(u));
       });
@@ -239,7 +254,8 @@ export function initV114(ctx) {
         targets: list(activity.consumption?.targets).map((t) => ({ type: t?.type ?? "", target: t?.target ?? "", value: t?.value ?? "" })), at: Date.now() });
       if (bypass.has(activity.uuid)) return undefined;
       const targets = [...(game.user?.targets ?? [])].map((t) => t.document).filter((t) => t?.parent?.id === scene.id);
-      const kind = activity.type;
+      // v1.1.21 (#7): Golpe de céfiro es para uno mismo, aunque su actividad sea la del daño.
+      const kind = V1121.isZephyr({ identifier: item?.system?.identifier, name: item?.name, originalName: originalName(item) }) ? "utility" : activity.type;
 
       // 22: arma con cargador vacía.
       const mag = magazineOfItem(item, activity);
@@ -1829,5 +1845,5 @@ export function initV114(ctx) {
   function guardConcentration(tok, ms = 60000) { if (tok?.actor && ctx.isPC(tok)) concGuard.set(tok.actor.id, Date.now() + ms); }
 
   return { registerSettings, clientInit, guardConcentration, executorHooks, handleRequest, OPS, onPcAttack, onPcHeal, afterNpcHit, holdConcentration, releaseConcentration, npcDamageMods, edgeMods, npcTurnStart,
-    reload, report: reportIssue, shortRest, zones, markActiveOn, isMarkSpell, pickFor, spendRider, riderCrit, onAttackConfirmed, marksOn, attacksText, bladeForOa, bladeForOaStart };
+    reload, report: reportIssue, shortRest, zones, markActiveOn, isMarkSpell, pickFor, spendRider, riderCrit, onAttackConfirmed, marksOn, deadMark, familyOf, copiesOf, concentrationsOf, markBearers, targetOnly, attacksText, bladeForOa, bladeForOaStart };
 }

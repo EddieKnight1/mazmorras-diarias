@@ -26,7 +26,10 @@ export function attacksPerAction(identifiers = []) {
 // v1.0.0: TODAS las claves del registro están aquí. El registro se guarda con setFlag, que fusiona con lo guardado: una
 // clave que faltase aquí (en la 0.7.0, lightExtraUsed) se quedaba pegada del turno anterior y bloqueaba Mella.
 export const freshEconomy = (turnKey) => ({ turnKey, actions: 0, attackAction: false, attacks: 0, bonus: 0, reaction: 0, extraActions: 0,
-  extraAttacks: 0, lightAttack: false, lightExtraUsed: false, cleaveTurn: null, overrides: 0, moveFt: 0, dash: 0, stood: false });
+  extraAttacks: 0, lightAttack: false, lightExtraUsed: false, cleaveTurn: null, overrides: 0, moveFt: 0, dash: 0, stood: false,
+  // v1.1.21: faltaban. Destrabarse, un teletransporte sin gastar o una Ráfaga a medias pasaban al turno siguiente.
+  disengaged: false, grants: [], freeStepPending: false, freeStepAt: null, hidePaid: null, hideAt: null,
+  teleportFt: 0, teleport: null, mistyCast: false, stepRiderUsed: false, speedBonusFt: 0, bonusDash: 0 });
 
 /**
  * Registro efectivo para el uso que se va a hacer: si el guardado es de otro turno y ahora es el turno del PJ, empieza

@@ -94,7 +94,7 @@ export function rewriteSceneUuids(data, oldId, newId) {
 }
 
 /** Datos de la escena instancia a partir de `template.toObject()`. Puro. */
-export function buildInstanceData(src, { mod, newId, name, folderId, runId, templateId }) {
+export function buildInstanceData(src, { mod, newId, name, folderId, runId, templateId, catAuras = false }) {
   const data = structuredClone(src);
   delete data._stats;
   data._id = newId;
@@ -107,6 +107,8 @@ export function buildInstanceData(src, { mod, newId, name, folderId, runId, temp
   for (const k of DROP_SCENE_FLAGS) delete f[k];
   // La visión se activa al empezar los encuentros (RUNNING): así nada dispara un combate mientras llegan los PJ.
   data.flags[mod] = { ...f, instance: runId, template: templateId, watch: false };
+  // v1.1.21 (#9): sin auras de CAT en la instancia. La plantilla no se toca y la marca se borra con la escena.
+  if (catAuras) data.flags.cat = { ...(data.flags.cat ?? {}), disableAuras: true };
   const { data: out, count } = rewriteSceneUuids(data, templateId, newId);
   return { data: out, uuidRefs: count };
 }
@@ -124,7 +126,7 @@ export async function ensureInstanceFolder(core) {
 export async function cloneTemplate(core, template, { sceneId, runId, name }) {
   const folder = await ensureInstanceFolder(core);
   const { data, uuidRefs } = buildInstanceData(template.toObject(), {
-    mod: core.MOD, newId: sceneId, name, folderId: folder?.id ?? null, runId, templateId: template.id
+    mod: core.MOD, newId: sceneId, name, folderId: folder?.id ?? null, runId, templateId: template.id, catAuras: !!core.game().modules?.get?.("cat")?.active
   });
   const scene = await core.game().scenes.documentClass.create(data, { keepId: true });
   return { scene, uuidRefs };

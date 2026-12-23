@@ -64,7 +64,8 @@ await t("4c caso negativo: el golpe adicional de Artes marciales no es un paquet
 });
 await t("4d el paquete caduca al terminar el turno (economía nueva)", () => {
   const eco = { ...P.currentEconomy(null, turn), grants: [{ key: "k", left: 1, total: 2 }] };
-  assert.equal(P.currentEconomy(eco, { turnKey: "c:2:a", isTurn: true }).grants, undefined);
+  // v1.1.21: la economía nueva trae todas sus claves vacías; antes faltaba esta y, al guardarla, el paquete viejo se quedaba en el flag.
+  assert.deepEqual(P.currentEconomy(eco, { turnKey: "c:2:a", isTurn: true }).grants, []);
 });
 
 /* ---------- 5: usos por turno y Atacante salvaje ---------- */

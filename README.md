@@ -65,6 +65,14 @@ Las actualizaciones aparecen en Foundry como cualquier otro módulo.
 - Si una versión futura de Midi-QOL no se puede apartar, sale un aviso al GM: Midi resuelve esas tiradas (nunca los dos) y las
   criaturas que dependen del motor propio no entran en combate.
 
+### CAT, Cauldron, Gambit's Premades y MISC (1.1.21)
+
+- Pueden seguir encendidos. **Dentro de la mazmorra no actúan; en la campaña, como siempre.** No se cambia ninguno de sus ajustes.
+- Si la versión instalada no se puede apartar, sale un aviso al GM al arrancar. También avisa si están encendidos el aviso de acciones
+  legendarias de CAT o `addActions` de Cauldron: el módulo no los usa.
+- **Objetos de Cauldron en la ficha:** *Hex*, *Hunter's Mark* y *Sneak Attack* funcionan con la regla del módulo. Los demás que dependan de
+  una macro no hacen nada dentro; al entrar el personaje, el GM recibe la lista. La ficha no se modifica.
+
 Armas con daño extra contra un tipo de criatura (por ejemplo, la *espada matadragones*): si el daño extra está como una
 parte más del daño, sin condición, se suma contra cualquier objetivo. Ponle una condición (daño condicional de Midi o una
 macro) para que solo cuente contra ese tipo.
@@ -253,6 +261,9 @@ Las peticiones al LLM salen **del navegador de GM-Servidor**, no del servidor de
   aunque la ficha diga otra cosa.
 - **Iniciativa (1.1.7):** se tira sola para todos (PJ y criaturas). Tienes ventaja si estás **escondido** (Sigilo) al
   empezar el combate, si lo empiezas atacando (1.1.18) o si te la da un rasgo, como *Assassinate* (1.1.17). Un PJ nunca tiene desventaja.
+- **Novedades 1.1.21:** si atacas con varios enemigos marcados, eliges a uno; *Zephyr Strike* funciona entero (no provocas; la ventaja, el
+  1d8 y los +30 ft se ofrecen antes de atacar); los efectos de *Steps of the Fey* se eligen al lanzar *Misty Step*, antes de mover el token;
+  la ventana de reacción dice si el ataque es crítico y qué opción lo quita.
 - **Novedades 1.1.20:** cerrar una ventana de decisión con la X cuenta como «no»; si el alcance largo va a anular tu ventaja, avisa antes
   de disparar; un conjuro con usos propios gasta el uso o un espacio; la recarga de las criaturas se tira a la vista.
 - **Novedades 1.1.19:** pociones de reacción como reacción; *Hunter's Mark* y *Hex* suman su daño solas en cada impacto; tipo de daño

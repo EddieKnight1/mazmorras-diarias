@@ -10,6 +10,7 @@
 
 import * as V1110 from "../rules/v1110.mjs";
 import * as V1111 from "../rules/v1111.mjs"; // v1.1.11 (#9, #15)
+import * as V1121 from "../rules/v1121.mjs"; // v1.1.21 (#10)
 import { inDungeon } from "../dungeon/scope.mjs";
 import { ownerUserOf } from "./prompt.mjs";
 
@@ -146,7 +147,10 @@ export function initV1110(ctx) {
   async function sheetCheck(actor, { run = null } = {}) {
     try {
       const sum = sheetSummary(actor);
-      const w = [...V1110.sheetWarnings(sum), ...V1111.sheetWarnings1111(sum)].slice(0, 16); // v1.1.11 (#9, #15)
+      // v1.1.21 (#10): objetos que ha sustituido Cauldron y que aquí no hacen nada: su macro no corre y no traen datos que leer.
+      const lost = V1121.lostAutomations(list(actor?.items).map((i) => ({ name: i.name, identifier: i.system?.identifier ?? "", flags: i.flags, effects: list(i.effects).length,
+        activities: list(i.system?.activities).map((a) => ({ type: a.type, effects: list(a.effects).length })) })));
+      const w = [...lost.slice(0, 8).map((x) => `${x.name}: es la versión de ${x.source === "chris-premades" ? "Cauldron" : x.source}, que funciona con una macro. En la mazmorra no hará nada`), ...V1110.sheetWarnings(sum), ...V1111.sheetWarnings1111(sum)].slice(0, 16); // v1.1.11 (#9, #15)
       if (!w.length) return [];
       await ctx.addEvent({ type: "dg-sheet-warnings", run, actor: actor.name, warnings: w });
       const gms = game.users.filter((u) => u.isGM && u.active && u.id !== game.user.id).map((u) => u.id);

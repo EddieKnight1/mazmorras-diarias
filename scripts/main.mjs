@@ -115,14 +115,17 @@ import * as V1115 from "./rules/v1115.mjs"; // v1.1.15
 import * as V1116 from "./rules/v1116.mjs"; // v1.1.16
 import { initWindows } from "./combat/windows.mjs"; // v1.1.16
 import * as V1117 from "./rules/v1117.mjs"; // v1.1.17
-import { initV1117, hasAssassinate, describe as describeItem } from "./combat/v1117.mjs"; // v1.1.17
+import { initV1117, hasAssassinate, classLevel, describe as describeItem } from "./combat/v1117.mjs"; // v1.1.17
 import { damageTaken } from "./rules/v1118.mjs"; // v1.1.18
 import { initV1118 } from "./combat/v1118.mjs"; // v1.1.18
 import * as V1119 from "./rules/v1119.mjs"; // v1.1.19
 import { initV1119 } from "./combat/v1119.mjs"; // v1.1.19
 import * as V1120 from "./rules/v1120.mjs"; // v1.1.20
 import { initV1120, lostEdges } from "./combat/v1120.mjs"; // v1.1.20
-import { installEngine, silenceConcentration, setOwner } from "./combat/engine.mjs"; // v1.1.15: motor propio
+import * as V1121 from "./rules/v1121.mjs"; // v1.1.21
+import { initV1121 } from "./combat/v1121.mjs"; // v1.1.21
+import { installStandaside, standasideEarly } from "./combat/standaside.mjs"; // v1.1.21 (#9)
+import { installEngine, setTargets, silenceConcentration, setOwner } from "./combat/engine.mjs"; // v1.1.15: motor propio
 import { initPcUse } from "./combat/pc-use.mjs"; // v1.1.15
 import { initV117 } from "./combat/v117.mjs"; // v1.1.7 (#22)
 import { initV118 } from "./combat/v118.mjs"; // v1.1.8 (#7, #13, #14)
@@ -144,7 +147,7 @@ import { lightActive, inLightCone, opensDoors, bonusDamageDecision, critExtraFor
 
 const MOD = "mazmorras-diarias";
 const MAX_EVENTS = 4000;
-const VERSION = "1.1.20";
+const VERSION = "1.1.21";
 
 const state = {
   startedAt: Date.now(),
@@ -2815,6 +2818,7 @@ function onPreRollAttack(config) {
     if (vex?.target === ctx.target.id) { m.advantage = true; m.why.push(`Hostigar (maestría) contra ${ctx.target.name}`); }
     applyFlagEdge(m, ctx.attacker, ctx.target, config?.subject); // v1.1.15
     applyRangedEdge(m, ctx.scene, ctx.attacker, ctx.target, config?.subject, config?.attackMode); // v1.1.17
+    if (v1121?.isArmed(config?.subject)) { m.advantage = true; m.why.push("Golpe de céfiro"); } // v1.1.21 (#7)
     { const lost = lostEdgeFor(ctx.attacker, ctx.target, config?.subject, config?.attackMode, { blind: true }); // v1.1.20 (#9)
       if (lost?.lost) lostEdges.set(ctx.target.id, { text: lost.text, at: Date.now() }); else lostEdges.delete(ctx.target.id); }
     if (!m.why.length) return;
@@ -2934,7 +2938,7 @@ async function driveTurn(combat, via) {
 
   // Tras recargar: si el flag dice que este turno ya empezó, no lo repetimos (pudo haber movido o atacado).
   const prev = combat.getFlag(MOD, "aiTurn");
-  if (prev?.key === key && !state.aiBusy.has(combat.id)) {
+  if (prev?.key === key && !state.aiBusy.has(combat.id) && !state.aiReplay?.has(key)) {
     state.aiDone.add(key);
     await addEvent({ type: "ai-turn-resumed", combat: combat.id, npc: cbt.name, note: "turno empezado antes de recargar: se pasa" });
     await passTurnIf(combat, key, "reanudado");
@@ -2945,7 +2949,7 @@ async function driveTurn(combat, via) {
   const timeoutMs = Math.max(5, game.settings.get(MOD, "aiTurnTimeoutSec")) * 1000;
   const deadline = Date.now() + timeoutMs;
   state.aiDeadline.set(combat.id, { key, deadline });
-  const t0 = Date.now();
+  const t0 = Date.now(), at0 = `${cbt.token?.x},${cbt.token?.y}`; // v1.1.21 (#6)
   let result = "?";
   try {
     await combat.setFlag(MOD, "aiTurn", { key, startedAt: t0, deadline });
@@ -3008,7 +3012,13 @@ async function driveTurn(combat, via) {
         if (attacked || V114.frustrationCounts(result)) noteFrustration(state.frustration ??= new Map(), cbt.tokenId, lt, attacked);
       }
     }
-    const passed = await passTurnIf(combat, key, result);
+    // v1.1.21 (#6): el combate cambió de turno antes de que hiciera nada: no cuenta como jugado y, si vuelve, se juega.
+    if (V1121.replayTurn({ result, acted: !!state.aiActedKeys?.has(key) || `${cbt.token?.x},${cbt.token?.y}` !== at0 || state.aiAbort.has(key), replays: state.aiReplay?.get(key) ?? 0 })) {
+      (state.aiReplay ??= new Map()).set(key, (state.aiReplay.get(key) ?? 0) + 1);
+      state.aiDone.delete(key);
+      await addEvent({ type: "ai-turn-replay", combat: combat.id, key, npc: cbt.name, why: "turno abortado sin moverse ni atacar" });
+    }
+    const passed = state.aiReplay?.has(key) && !state.aiDone.has(key) ? false : await passTurnIf(combat, key, result);
     // v1.1.7 (backlog 1.1.7 #20): si el turno no se pasó (p. ej. "abortado" con el turno ya movido), un vigilante comprueba
     // en 3 s que el combate sigue avanzando. Log del 07/12 (09:49:05): el combate de los súcubos se quedó 20 min parado.
     if (!passed) scheduleTurnProgress(combat.id, key, result);
@@ -3153,8 +3163,12 @@ async function passTurnIf(combat, key, why) {
   if (!c || turnKey(c) !== key) return false;
   state.passing.add(key);
   try {
+    await defeatsDone(); // v1.1.21 (#6)
+    if (turnKey(c) !== key || combatClosing(c)) return false;
     state.ownTurnChange = { combatId: c.id, at: Date.now() }; // v1.1.10 (#2): para `combat-turn-change`
     await c.nextTurn();
+    (state.lastPass ??= new Map()).set(c.id, { from: key, to: turnKey(c), toName: c.combatant?.name ?? null, fixes: 0 });
+    if (!globalThis.__MAZMORRA_TEST__) setTimeout(() => { fixTurnSlip(c, "comprobación").catch(() => {}); }, 800);
     await addEvent({ type: "ai-turn-passed", combat: c.id, key, why, now: c.combatant?.name ?? null, round: c.round });
     return true;
   } catch (err) {
@@ -3200,6 +3214,8 @@ function noteTurnChange(combat, changes, userId) {
     if (own && !backwards) return;
     addEvent({ type: "combat-turn-change", combat: combat.id, from: prev ? `r${prev.round} ${prev.name ?? "?"}` : null, to: `r${cur.round} ${cur.name ?? "?"}`,
       by: game.users.get(userId)?.name ?? userId ?? null, byExecutor: own, backwards });
+    if (own && backwards) setTimeout(() => { fixTurnSlip(combat, "vuelta atrás").catch((err) => addEvent({ type: "error", where: "turn-slip", msg: err.message })); }, 0); // v1.1.21 (#6)
+    if (!own) state.lastPass?.delete(combat.id); // lo ha movido un GM: se respeta
   } catch (err) { /* solo registro */ }
 }
 
@@ -3677,7 +3693,7 @@ async function npcTurn(combat, cbt, key) {
 /** v1.1.18 (#8): la criatura del turno acaba de atacar o de lanzar algo. */
 function noteActed(scene) {
   const c = ourCombat(scene?.id);
-  if (c && state.aiBusy.get(c.id) === turnKey(c)) (state.aiActed ??= new Map()).set(c.id, turnKey(c));
+  if (c && state.aiBusy.get(c.id) === turnKey(c)) { (state.aiActed ??= new Map()).set(c.id, turnKey(c)); (state.aiActedKeys ??= new Set()).add(turnKey(c)); }
 }
 
 async function runAttacks(scene, combat, key, cbt, token, grid, planList, preferred, pcs, walls) {
@@ -4682,7 +4698,7 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
   // v1.1.11 (#4): reacciones al impacto (Shield, Cutting Words, Silvery Barbs) en el plan B.
   const execIdB = `planB|${token.id}|${targetToken.id}|${Date.now()}`;
   if (isPC(targetToken) && v1111) {
-    const rh = await v1111.onHit({ scene, attacker: token, target: targetToken, total: roll.total, ac, natural: roll.d20?.total ?? null, execId: execIdB, via: "planB" })
+    const rh = await v1111.onHit({ scene, attacker: token, target: targetToken, total: roll.total, ac, natural: roll.d20?.total ?? null, crit, autoCrit: !!cond.autoCrit, execId: execIdB, via: "planB" })
       .catch((err) => { addEvent({ type: "error", where: "v1111-planB-hit", msg: err.message }); return null; });
     if (rh && !rh.hit) {
       await planB?.done();
@@ -4691,8 +4707,8 @@ async function doAttack(scene, token, targetToken, pick, { disadvantage = false,
     }
     // v1.1.19 (#19, log del 18/12 21:21:31): Púas plateadas cambia el d20; si ya no es un 20, el daño no es crítico.
     if (rh?.used?.includes?.("silvery-barbs") && crit) {
-      const still = V1119.critAfterReroll({ hit: rh.hit, natural: rh.natural, critRange: Number(activity?.attack?.critical?.threshold) || 20, autoCrit: !!autoCrit });
-      if (!still) { crit = false; await addEvent({ type: "crit-cancelled", npc: token.name, target: targetToken.name, why: `Púas plateadas: d20 ${rh.natural}` }); await say(scene, `<p><i>El d20 de ${token.name} pasa a ${rh.natural}: ya no es crítico.</i></p>`); }
+      const still = V1119.critAfterReroll({ hit: rh.hit, natural: rh.natural, critRange: Number(activity?.attack?.critical?.threshold) || 20, autoCrit: !!cond.autoCrit }); // v1.1.21 (#3): también si antes fue un 20
+      if (!still) { crit = false; await addEvent({ type: "crit-cancelled", npc: token.name, target: targetToken.name, why: `Púas plateadas: d20 ${rh.natural}` }); }
     }
   }
   // v1.1.2 (punto 26): Desviar ataques al impactar, antes de tirar el daño (plan B; con Midi lo hacen sus hooks).
@@ -6413,7 +6429,7 @@ async function onPcRollMessage(msg) {
   const mode = game.settings.get(MOD, "playerDamageMode");
   if (mode === "off") return;
   const actUuid = d.activity?.uuid ?? d.item?.uuid ?? "?";
-  const targets = d.targets;
+  let targets = d.targets;
   // v0.7.0: con Midi-QOL, Midi resuelve el impacto, el daño y las salvaciones del jugador: aplicarlo aquí lo duplicaría.
   // Solo se gasta Hostigar (maestría) al atacar; las maestrías las envía el cliente al terminar el uso de Midi.
   if (combatApi?.useMidi()) {
@@ -6439,6 +6455,8 @@ async function onPcRollMessage(msg) {
     const resolved = []; // v0.7.0: [{ token, hit }] para las maestrías
     const hitAt = Date.now();
     const actDoc = await fromUuid(d.activity?.uuid ?? "").catch(() => null);
+    targets = v1121?.limitTargets(actDoc, targets, { pc: actor.name }) ?? targets; // v1.1.21 (#8): un ataque, un objetivo
+    const strike = aTok ? await v1121?.strike(msg, actor, aTok, actDoc).catch((err) => { addEvent({ type: "error", where: "zephyr", msg: err.message }); return null; }) : null; // v1.1.21 (#7)
     const meleeAtk = (actDoc?.attack?.type?.value ?? "melee") === "melee";
     for (const t of targets) {
       const ac = t.ac ?? null;
@@ -6448,7 +6466,10 @@ async function onPcRollMessage(msg) {
       const tAct = tDoc instanceof Actor ? tDoc : tDoc?.actor ?? null;
       const tTok = (tDoc instanceof Actor ? null : scn?.tokens.get(tDoc?.id)) ?? tAct?.token ?? scn?.tokens.find((x) => x.actor?.id === tAct?.id) ?? null;
       // v1.1.19 (H): marcas (Marca del cazador, Maleficio) que ya llevaba el objetivo al atacarle. Una puesta después no cuenta.
-      const marks = hit && aTok && tTok && !isPC(tTok) ? v1119?.marksOn(actor, tTok) ?? [] : [];
+      const marks = hit && aTok && tTok && !isPC(tTok) ? [...(v1119?.marksOn(actor, tTok) ?? [])] : [];
+      // v1.1.21 (#5): lleva una marca de este PJ, pero no cuenta: queda escrito por qué.
+      if (hit && !marks.length && tTok && !isPC(tTok)) { const dead = v114?.deadMark(actor, tTok); if (dead) await addEvent({ type: "pc-mark-skip", pc: actor.name, target: t.name, ...dead }); }
+      if (strike && tTok && !isPC(tTok)) marks.push(strike);
       // v1.1.15 (T1): Resistencia mágica superior: los ataques de conjuro siempre fallan.
       const immune = hit && !!tAct && !!creature?.spellMisses(tAct, actDoc);
       if (immune) { hit = false; if (tTok) state.parried.set(`${actor.id}|${tTok.id}`, Date.now()); await say(scn, `<p><i>${esc(t.name)} es inmune a los ataques de conjuro: ${esc(actor.name)} falla.</i></p>`).catch(() => {}); }
@@ -6525,6 +6546,8 @@ async function onPcRollMessage(msg) {
   if (!parts.length) return;
   // v0.7.0: tipo de la actividad del daño (para el daño extra o directo sin tirada de ataque).
   const dmgActivity = d.activity?.uuid ? await fromUuid(d.activity.uuid).catch(() => null) : null;
+  // v1.1.21 (#8): el daño va a quien se atacó, aunque haya más marcados.
+  if (dmgActivity?.type === "attack") targets = v1121?.limitTargets(dmgActivity, targets.map((t) => ({ t, atk: state.pcAttacks.get(`${actUuid}|${t.uuid}`) })).sort((a, b) => Number(!!b.atk && !b.atk.used) - Number(!!a.atk && !a.atk.used)).map((x) => x.t), { pc: actor.name, what: "daño" }) ?? targets;
   const pushes = []; // v1.1.17 (#7): los que fallan la salvación de un conjuro que empuja; se mueven al final
   try {
   for (const t of targets) {
@@ -6642,6 +6665,43 @@ async function onPcRollMessage(msg) {
     for (const c of game.combats) if (c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tToken?.id)) await checkCombatEnd(c, "daño-jugador");
   }
   } finally { if (pushes.length) await pushAll(actor, pushes).catch((err) => addEvent({ type: "error", where: "pc-push", msg: err.message })); }
+}
+
+/**
+ * v1.1.21 (#10): Ataque furtivo de Cauldron. Su actividad no trae daño (lo ponía su macro): el navegador ha encontrado el impacto y pide
+ * aquí el daño. Se comprueba otra vez: impacto resuelto de este turno contra ese objetivo y una vez por turno.
+ */
+async function pcSneak(user, data) {
+  const actor = await fromUuid(data.actorUuid ?? "").catch(() => null), tok = await fromUuid(data.targetUuid ?? "").catch(() => null);
+  const item = actor?.items?.get?.(String(data.itemId ?? ""));
+  if (!actor || actor.type !== "character" || !actor.testUserPermission?.(user, "OWNER") || item?.system?.identifier !== "sneak-attack" || !tok?.actor || isPC(tok)) return { ok: false, why: "petición no válida" };
+  const c = game.combats.find((x) => x.getFlag(MOD, "encounter") && x.combatants.some((y) => y.tokenId === tok.id));
+  if (!c || combatClosing(c)) return { ok: false, why: "fuera de un encuentro de la mazmorra" };
+  await Promise.race([state.pcResolving.get(actor.id) ?? null, new Promise((r) => setTimeout(r, 5000))]);
+  const tk = turnKey(c), uk = `${tk}|${actor.id}|sneak-attack`;
+  const drop = async (why) => { await addEvent({ type: "pc-damage-ignored", pc: actor.name, target: tok.name, item: item.name, why }); return { ok: false, why }; };
+  if (state.riderUsed?.has(uk)) return drop("ya usado este turno");
+  const es = [tok.uuid, tok.actor.uuid].flatMap((u) => state.pcTurnHits?.get(`${actor.id}|${u}`) ?? []);
+  const pk = V1119.pickHit(es, { ruleId: "sneak-attack", turnKey: tk });
+  if (!pk.entry) return drop(pk.why ?? "sin ataque acertado este turno");
+  if (!isAlive(tok)) return drop("el objetivo ya está derrotado");
+  const formula = v1121.sneakFormula(actor, { crit: !!pk.entry.crit, combat: c });
+  if (!formula) return drop("no encuentro los dados en la ficha");
+  (state.riderUsed ??= new Set()).add(uk);
+  pk.entry.used.add("sneak-attack");
+  const roll = await new Roll(formula).evaluate(), before = hpOf(tok).value;
+  const type = ["piercing", "slashing", "bludgeoning"].includes(data.damageType) ? data.damageType : "piercing";
+  await tok.actor.applyDamage([{ value: Math.max(0, roll.total), type, properties: new Set() }], { dgCritical: !!pk.entry.crit });
+  await creature?.settle(tok.actor);
+  const after = hpOf(tok).value;
+  state.counters.pcDamage += 1;
+  await addEvent({ type: "pc-damage-applied", pc: actor.name, target: tok.name, item: item.name, raw: roll.total, formulas: [`${formula} = ${roll.total}`], hpBefore: before, hpAfter: after, crit: !!pk.entry.crit, linked: "Ataque furtivo (regla del módulo)" });
+  await say(tok.parent, `<p><i>${esc(actor.name)}: <b>${esc(item.name)}</b> → <b>${roll.total}</b> de daño a ${esc(tok.name)} (${esc(formula)}${pk.entry.crit ? ", crítico" : ""}).</i></p>`);
+  (state.pcDamageAt ??= new Map()).set(tok.id, Date.now());
+  (state.pcDamageHp ??= new Map()).set(tok.id, { before, after, at: Date.now() });
+  if (after !== null && after <= 0) await markDefeated(tok);
+  await checkCombatEnd(c, "daño-jugador");
+  return { ok: true, total: roll.total };
 }
 
 /** v1.1.17 (#7): empuje de un conjuro al fallar la salvación (Ola atronadora). Primero el más lejano, para que no se estorben. */
@@ -6818,7 +6878,17 @@ function bestMeleePick(actor) {
  */
 function teleportPending(combat, doc, from) {
   const cbt = combat.combatants.find((c) => c.tokenId === doc.id), eco = cbt?.getFlag?.(MOD, "economy"), g = gridInfo(doc.parent);
-  if (!(Number(eco?.teleportFt) > 0) || eco.turnKey !== turnKey(combat) || !g.ok) return false;
+  if (eco?.turnKey !== turnKey(combat) || !g.ok) return false;
+  // v1.1.21 (#1): el lanzamiento cubre todos sus movimientos durante unos segundos, contados desde donde se lanzó.
+  const tp = eco.teleport;
+  if (tp?.ft && Number.isFinite(tp.x) && (!tp.movedAt || Date.now() - tp.movedAt < V1121.TELEPORT_WINDOW_MS + 2000)) {
+    const o = { c: Math.round(tp.x / g.size), r: Math.round(tp.y / g.size) };
+    if (cellDistFt(o, cellOf(doc, g), g) <= Number(tp.ft) + 0.01) {
+      if (!tp.movedAt) setTimeout(() => { const now = cbt.getFlag?.(MOD, "economy"); if (now?.turnKey === eco.turnKey && now.teleport?.ft && !now.teleport.movedAt) cbt.setFlag(MOD, "economy", { ...now, teleportFt: 0, teleport: { ...now.teleport, movedAt: Date.now() } })?.catch?.(() => {}); }, 1500);
+      return true;
+    }
+  }
+  if (!(Number(eco?.teleportFt) > 0)) return false;
   const a = { c: Math.round(from.x / g.size), r: Math.round(from.y / g.size) };
   if (cellDistFt(a, cellOf(doc, g), g) > Number(eco.teleportFt) + 0.01) return false;
   // Si el navegador del jugador no lo gasta, se gasta aquí: el siguiente movimiento es a pie.
@@ -6839,6 +6909,7 @@ async function oaAgainstPc(doc, from, options) {
   const tele = options?.[MOD]?.teleport ? "teletransporte" : teleportPending(combat, doc, from) ? "teletransporte (permiso del conjuro)" : null;
   if (tele) { await addEvent({ type: "ai-oa-skip", target: doc.name, why: tele }); return; }
   if (combatApi?.pcDisengaged?.(doc)) return;
+  { const why = v1121?.noProvoke(doc); if (why) { await addEvent({ type: "ai-oa-skip", target: doc.name, why }); return; } } // v1.1.21 (#7): Golpe de céfiro
   const g = gridInfo(scene);
   if (!g.ok) return;
   const a = { c: Math.round(from.x / g.size), r: Math.round(from.y / g.size) };
@@ -6861,7 +6932,8 @@ async function oaAgainstPc(doc, from, options) {
     spendReaction(combat, h.id);
     // v1.1.2 (punto 9): el camino del PJ y la casilla donde sale del alcance, en el log y en el chat.
     const exit = path[i] ?? null;
-    await addEvent({ type: "ai-oa", npc: h.name, target: doc.name, from: a, to: b, reach, path: path.map(cellXY), exitCell: exit ? cellXY(exit) : null, exitIndex: i });
+    await addEvent({ type: "ai-oa", npc: h.name, target: doc.name, from: a, to: b, reach, moveAction: acts[0] ?? null, moveMethod: mv?.method ?? null, grant: combat.combatants.find((x) => x.tokenId === doc.id)?.getFlag?.(MOD, "economy")?.teleport ?? null, // v1.1.21
+      path: path.map(cellXY), exitCell: exit ? cellXY(exit) : null, exitIndex: i });
     await say(scene, `<p><i>${esc(h.name)} aprovecha que ${esc(doc.name)} se aleja: ataque de oportunidad${exit ? ` (al salir de su alcance en ${exit.c},${exit.r})` : ""}.</i></p>`);
     await doAttack(scene, h, doc, pick, {});
     if (!isAlive(doc) || await checkCombatEnd(combat, "oportunidad")) return;
@@ -7152,7 +7224,30 @@ async function onPcSaveUsage(msg) {
   }
 }
 
-async function markDefeated(tokenDoc) {
+// v1.1.21 (#6): mientras se marca a un muerto (Muerto, derrotado, oculto) no se pasa el turno: al ocultar su combatiente Foundry
+// reordena el combate y lo devolvía al muerto.
+function markDefeated(tokenDoc) {
+  const p = markDefeatedNow(tokenDoc), set = state.defeating ??= new Set();
+  set.add(p);
+  p.finally(() => set.delete(p));
+  return p;
+}
+const defeatsDone = async (ms = 4000) => { if (state.defeating?.size) await Promise.race([Promise.allSettled([...state.defeating]), new Promise((r) => setTimeout(r, ms))]); };
+/** v1.1.21 (#6): ¿el último paso de turno ha vuelto atrás, a un turno terminado? Se corrige en el acto. */
+async function fixTurnSlip(combat, via) {
+  const lp = state.lastPass?.get(combat.id), c = game.combats.get(combat.id);
+  if (!lp || !c?.started || !state.executor || combatClosing(c) || lp.fixes >= 3) return false;
+  const cur = turnKey(c), dead = !!c.combatant && !c.combatant.hasPlayerOwner && !!c.combatant.token?.actor && !isAlive(c.combatant.token);
+  if (!V1121.turnSlipped({ expected: lp.to, current: cur, endedKey: lp.from, currentDead: dead })) return false;
+  lp.fixes += 1;
+  await addEvent({ type: "combat-turn-slip", combat: c.id, expected: lp.toName, now: c.combatant?.name ?? null, via });
+  const { to, toName, fixes } = lp;
+  const ok = await passTurnIf(c, cur, "turno devuelto");
+  const after = state.lastPass.get(c.id);
+  if (after) Object.assign(after, { fixes, ...(turnKey(c) === to ? { toName } : {}) });
+  return ok;
+}
+async function markDefeatedNow(tokenDoc) {
   try {
     const combat = game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === tokenDoc.id));
     const cbt = combat?.combatants.find((x) => x.tokenId === tokenDoc.id);
@@ -7973,6 +8068,7 @@ let v1117 = null; // v1.1.17
 let v1118 = null; // v1.1.18
 let v1119 = null; // v1.1.19
 let v1120 = null; // v1.1.20
+let v1121 = null; // v1.1.21
 let v119 = null; // v1.1.9 (#4, #8, #13, #17)
 let v1110 = null; // v1.1.10 (#6, #16, #19)
 let v1111 = null; // v1.1.11 (#4: reacciones)
@@ -8227,7 +8323,7 @@ if (globalThis.__MAZMORRA_TEST__) globalThis.__mazmorra = { core, combatSides, a
   passTurnIf, checkStalledNpcTurns, noteTurnChange, getV119: () => v119, getV1110: () => v1110, approachAlly, // v1.1.10
   npcTurnStartRecover, // v1.1.13
   startInstanceEncounters, getWindows: () => windows, combatCtx, // v1.1.16
-  turnKey, getV1117: () => v1117, getV1118: () => v1118, getV1119: () => v1119, getV1120: () => v1120, lostEdgeFor, worldCopyOf, clockFor, seerFor, rollRecharges, migrateTurnWarn, getV1111: () => v1111, hpSource, checkStalledNpcTurns, pushToken, resolveHeldAttacks, runAttacks, npcTurn, checkStealth, getPcUse: () => pcUse, hasActed, onPreRollAttack, startByAttack, playableHere, noteLostSession }; // v1.1.17
+  turnKey, getV1117: () => v1117, getV1118: () => v1118, getV1119: () => v1119, getV1120: () => v1120, getV1121: () => v1121, ext, fixTurnSlip, markDefeated, lostEdgeFor, worldCopyOf, clockFor, seerFor, rollRecharges, migrateTurnWarn, getV1111: () => v1111, hpSource, checkStalledNpcTurns, pushToken, resolveHeldAttacks, runAttacks, npcTurn, checkStealth, getPcUse: () => pcUse, hasActed, onPreRollAttack, startByAttack, playableHere, noteLostSession }; // v1.1.17
 
 /* ======================= Init ======================= */
 
@@ -8235,6 +8331,7 @@ Hooks.once("init", () => {
   registerMigrationSetting(MOD); // v1.0.0
   setOwner(() => !combatApi?.useMidi?.()); // v1.1.15
   silenceConcentration(MOD); // v1.1.15
+  standasideEarly(); // v1.1.21 (#9): antes que los hooks de CAT
   Hooks.on("dnd5e.preRollAttack", (config) => onPreRollAttack(config));
   Hooks.on("dnd5e.preRollDamage", (config, dialog) => onPreRollDamage(config, dialog));
   Hooks.on("dnd5e.postDamageRollConfiguration", (rolls, config) => onPostDamageConfig(rolls, config));
@@ -8369,7 +8466,7 @@ Hooks.once("init", () => {
   // v0.7.0: combate (Midi-QOL, economía de acciones, maestrías, daño directo…). Ajustes aquí; hooks del cliente en ready.
   combatApi = initCombat(combatCtx);
   windows = initWindows({ MOD, addEvent: (e) => addEvent(e), isExecutor: () => state.executor, net: () => ext.net, charmersOf: (a) => v111?.charmersOf(a) ?? [] }); // v1.1.16
-  ext.combatRequest = (userId, data) => (data?.op === "dodge" ? v1118.handleDodge(game.users.get(userId), data) : data?.op === "preserve-life" ? v1117.handlePreserve(game.users.get(userId), data) : data?.op === "pc-use" ? pcUse.handle(game.users.get(userId), data) : data?.op === "pc-area-end" ? pcUse.endAreas(game.users.get(userId), data) : data?.op === "detach" && v113 ? v113.handleRequest(userId, data)
+  ext.combatRequest = (userId, data) => (data?.op === "mark-place" ? v1121.placeMark(game.users.get(userId), data) : data?.op === "sneak" ? pcSneak(game.users.get(userId), data) : data?.op === "dodge" ? v1118.handleDodge(game.users.get(userId), data) : data?.op === "preserve-life" ? v1117.handlePreserve(game.users.get(userId), data) : data?.op === "pc-use" ? pcUse.handle(game.users.get(userId), data) : data?.op === "pc-area-end" ? pcUse.endAreas(game.users.get(userId), data) : data?.op === "detach" && v113 ? v113.handleRequest(userId, data)
     : v114?.OPS?.has(data?.op) ? v114.handleRequest(userId, data) : combatApi.handleRequest(userId, data)); // v1.1.3, v1.1.4
   abilities = initAbilities({ MOD, addEvent: (e) => addEvent(e), useMidi: () => !!combatApi?.useMidi?.() }); // v1.1.12 (#11), v1.1.14
   aiActions = initAiActions({
@@ -8420,7 +8517,7 @@ Hooks.once("init", () => {
   v1111 = initV1111({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), hpOf: (t) => hpOf(t),
     isExecutor: () => state.executor, net: () => ext.net, combatApi: () => combatApi, turnKey: (c) => turnKey(c),
     tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), canSee: (sc, a, b) => canSee(sc, a, b), markDefeated: (t) => markDefeated(t),
-    extendAiDeadline: (id, ms) => (id ? extendAiDeadline(id, ms) : null),
+    extendAiDeadline: (id, ms) => (id ? extendAiDeadline(id, ms) : null), potionExtras: (actor, item) => v1121?.potionExtras(actor, item), // v1.1.21 (#4)
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   v1111.executorHooks();
   // v1.1.12 (#7, #8): guardia de visibilidad de los PJ y segunda tirada de iniciativa.
@@ -8481,6 +8578,17 @@ Hooks.once("init", () => {
     busy: () => watchedScenes().length > 0,
     combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   v1120.executorHooks();
+  // v1.1.21: Paso brumoso, Golpe de céfiro, un objetivo por ataque y objetos de Cauldron.
+  v1121 = initV1121({ MOD, S: (k, d) => S1(k, d), addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), net: () => ext.net, isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), isExecutor: () => state.executor,
+    turnKey: (c) => turnKey(c), tokensOfActor: (a) => tokensOfActor(a), tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), v111: () => v111, v114: () => v114, setTargets: (ids) => setTargets(ids),
+    classLevel: (a, id) => classLevel(a, id), hasAssassinate: (a) => hasAssassinate(a),
+    attackEdge: (from, to, activity) => {
+      const m = combinedMods(from.parent, from, to, null, { ability: activity?.ability ?? "" });
+      const why0 = new Set(m.why);
+      applyFlagEdge(m, from, to, activity); applyRangedEdge(m, from.parent, from, to, activity);
+      return { disadvantage: !!m.disadvantage, why: (m.why.length ? m.why : [...why0]).map(whyEs) };
+    },
+    combatOfToken: (t) => game.combats.find((c) => c.getFlag(MOD, "encounter") && c.combatants.some((x) => x.tokenId === t?.id)) ?? null });
   // v1.1.15 (lote 1): rasgos de criatura que tocan las tiradas y el daño recibido.
   creature = initCreature({ MOD, addEvent: (e) => addEvent(e), say: (sc, html) => say(sc, html), isPC: (t) => isPC(t), isAlive: (t) => isAlive(t), hpOf: (t) => hpOf(t),
     isExecutor: () => state.executor, tokensOfActor: (a) => tokensOfActor(a), tokenDistFt: (sc, a, b) => tokenDistFt(sc, a, b), inSun: (sc, t) => inSun(sc, t), inBright: (sc, t) => inBright(sc, t),
@@ -8652,15 +8760,18 @@ Hooks.once("ready", () => {
   // v0.7.0: hooks del cliente del combate (economía de acciones, crítico del daño extra, maestrías con Midi).
   // v1.1.15: primero se aparta a Midi; los hooks de después preguntan quién resuelve.
   const engine = installEngine();
+  const aside = installStandaside({ MOD, addEvent: (e) => (state.executor ? addEvent(e) : null) }); // v1.1.21 (#9)
   if (game.modules.get("midi-qol")?.active && globalThis.MidiQOL && !engine.diverted) {
     console.warn(`${MOD} | Midi-QOL ${game.modules.get("midi-qol")?.version}: no se ha podido desviar en la mazmorra`, engine);
     if (game.user.isGM) ui.notifications.warn(`Mazmorras diarias: esta versión de Midi-QOL no se puede apartar dentro de la mazmorra. Las criaturas que dependen del motor propio no entrarán en combate. Desactiva Midi-QOL o usa la 14.7.`, { permanent: true });
   }
+  v1121?.clientInitFirst(); // v1.1.21: antes que los avisos de objetivo y alcance
   windows?.clientInitFirst(); // v1.1.16: antes que la munición y la economía
   v1117?.clientInitFirst(); // v1.1.17
   v1118?.clientInit(ext.net); // v1.1.18
   v1119?.clientInitFirst(); // v1.1.19
   v1120?.clientInitFirst(ext.net); // v1.1.20
+  v1121?.clientInitStrike(); // v1.1.21
   windows?.executorInit();
   combatApi?.clientInit(ext.net);
   v111?.clientInit(ext.net); // v1.1.1
@@ -8675,6 +8786,7 @@ Hooks.once("ready", () => {
   creature?.clientInit(); // v1.1.15 (lote 1)
   v1119?.clientInit(); // v1.1.19 (#4): tras la economía y antes de decidir si sale la ventana de uso
   v1120?.clientInitLast(); // v1.1.20 (#6)
+  v1121?.clientInitLast(); // v1.1.21
   windows?.clientInitLast(); // v1.1.16
   trackTokenMoves(); // v1.1.9 (#16)
   // Atajos en la consola de los GM: poc, npc, enc, llm (sin tener que escribir game.modules.get(...).api).
@@ -8683,7 +8795,7 @@ Hooks.once("ready", () => {
   noteGmAuthority("arranque"); // v1.1.9 (#11)
   // v1.1.15: quién resuelve las tiradas en cada navegador (en el ejecutor, evento `engine`; en los demás, traza `engine`).
   {
-    const st = { midi: game.modules.get("midi-qol")?.active ? game.modules.get("midi-qol")?.version ?? "?" : null, resolves: combatApi?.useMidi?.() ? "Midi-QOL" : "módulo", diverted: engine.diverted, methods: engine.methods, types: engine.types.join(",") };
+    const st = { midi: game.modules.get("midi-qol")?.active ? game.modules.get("midi-qol")?.version ?? "?" : null, resolves: combatApi?.useMidi?.() ? "Midi-QOL" : "módulo", diverted: engine.diverted, methods: engine.methods, types: engine.types.join(","), aside: aside.summary() };
     if (state.executor) addEvent({ type: "engine", ...st });
     else if (!game.user.isGM) ext.net?.request?.("dg.trace", { step: "engine", ...st })?.catch?.(() => {});
   }

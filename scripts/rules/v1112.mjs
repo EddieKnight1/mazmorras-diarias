@@ -281,6 +281,7 @@ export function auditActor(actor = {}, { spellDc = null } = {}) {
     if (!["feat", "weapon", "spell", "consumable", "equipment"].includes(item?.type)) continue;
     // Los conjuros que dan las actividades «cast» se juzgan desde esa actividad (no son acciones sueltas).
     if (item.type === "spell" && item.flags?.dnd5e?.cachedFor) continue;
+    if (item.system?.identifier === "generic-actions") continue; // v1.1.21 (#9): lo añade «addActions» de Cauldron; no es de la criatura
     const acts = asArray(item.system?.activities);
     const original = item.flags?.babele?.originalPayload?.description ?? item.flags?.babele?.originalPayload?.system?.description?.value ?? "";
     const text = `${original} ${item.system?.description?.value ?? ""}`;

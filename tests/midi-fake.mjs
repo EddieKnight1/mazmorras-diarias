@@ -14,6 +14,9 @@ async function post(type, act, rolls, data = {}) {
   const msg = { id: F.nid("msg"), type, author: game.user, flags: {}, rolls, speaker: { scene: tok?.parent.id, token: tok?.id, actor: act.actor.id }, speakerActor: act.actor,
     system: { activity: { id: act.id, type: act.type, uuid: act.uuid, name: act.name }, item: { uuid: act.item.uuid, type: act.item.type, name: act.item.name }, targets: [...game.user.targets].map((t) => ({ actor: t.document.actor.uuid, token: t.document.uuid, name: t.document.name, ac: t.document.actor.system.attributes.ac.value })), ...data, ...(data.origin ? { origin: messages.get(data.origin) } : {}) }, // ForeignDocumentField: documento
     getAssociatedActivity: ({ scaled = false } = {}) => { scaledAsked.push(scaled); return act; }, async setFlag(m, k, v) { (this.flags[m] ??= {})[k] = v; } };
+  // v1.1.21: antes de crear la tarjeta, como Foundry (preCreateChatMessage con updateSource).
+  msg.updateSource = (u) => { for (const [k, v] of Object.entries(u)) { const ks = k.split("."); let o = msg; for (const x of ks.slice(0, -1)) o = o[x] ??= {}; o[ks.at(-1)] = v; } };
+  if (type !== "usage") Hooks.call("preCreateChatMessage", msg, {}, {}, game.user.id);
   messages.set(msg.id, msg);
   Hooks.callAll("createChatMessage", msg);
   return msg;
